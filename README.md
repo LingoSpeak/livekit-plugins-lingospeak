@@ -10,3 +10,10 @@ as a managed helper subprocess instead of an in-process extension.
 ```sh
 pip install livekit-plugins-lingospeak
 ```
+
+The Node sender package lives in
+[`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak). It
+numbers `0.1.0` to pair with the Python release, is sender-only (rendering
+stays in the Python worker), and is not yet published to npm: its
+`package.json` is `private: true` until the npm scope and publish tokens are
+chosen. Its README covers usage, the `lk.*` wire contract, and defaults.

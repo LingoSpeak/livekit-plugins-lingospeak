@@ -1,0 +1,45 @@
+{
+  "name": "@lingospeak/livekit-plugin-lingospeak",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Node LiveKit Agents avatar sender for LingoSpeak: streams TTS audio to the remote avatar worker over the standard lk.* DataStream/RPC wire protocol.",
+  "license": "MIT",
+  "author": "SHi-ON",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LingoSpeak/livekit-plugins-lingospeak.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@livekit/agents": "1.11.0",
+    "@livekit/rtc-node": "1.2.4",
+    "livekit-client": "2.26.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  }
+}
