@@ -82,7 +82,7 @@ def _to_stop_reason(value: object) -> StopReason:
             pass
         try:
             return StopReason[suffix.lower()]
-        except ValueError:
+        except (KeyError, ValueError):
             pass
         try:
             return StopReason[suffix.upper()]
@@ -187,19 +187,25 @@ def _parse_json_object(body: object) -> dict | None:
 def _extract_error_code(data: dict | None) -> str | None:
     if not data:
         return None
+    candidates: list[str] = []
     error = data.get("error")
     if isinstance(error, dict):
         for key in ("code", "error_code", "errorCode", "type"):
             value = error.get(key)
             if isinstance(value, str) and value:
-                return value
-    if isinstance(error, str) and error:
-        return error
+                candidates.append(value)
+    elif isinstance(error, str) and error:
+        candidates.append(error)
     for key in ("error_code", "code", "errorCode"):
         value = data.get(key)
         if isinstance(value, str) and value:
-            return value
-    return None
+            candidates.append(value)
+    # The service envelope carries both `type` and `code`; a known ERR_*
+    # code in either field wins over an unrecognised value in the other.
+    for candidate in candidates:
+        if candidate.upper() in _ERROR_CODE_REASONS:
+            return candidate
+    return candidates[0] if candidates else None
 
 
 def _stop_reason_from_body(body: object) -> StopReason:
