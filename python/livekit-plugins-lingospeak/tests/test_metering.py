@@ -661,6 +661,8 @@ def test_http_report_stop_status_mappings_pop_head():
         cases = [
             (409, b'{"error":{"code":"ERR_STALE_FENCE"}}', "stale_fence"),
             (409, b'{"error":{"code":"ERR_LEASE_TERMINAL"}}', "terminal"),
+            (409, b'{"error":{"type":"ERR_EXPIRED","code":"ERR_EXPIRED","message":"lease expired"}}', "expired"),
+            (409, b'{"error":{"type":"ERR_EXPIRED","code":"conflict","message":"lease expired"}}', "expired"),
             (402, b'{"error":{"code":"ERR_INSUFFICIENT_BALANCE"}}', "insufficient_balance"),
             (403, b"{}", "forbidden"),
             (401, b"{}", "unauthenticated"),
@@ -799,6 +801,10 @@ def test_http_renew_rejection_and_transient_failures():
         cases = [
             ((409, b'{"error":{"code":"ERR_LEASE_TERMINAL"}}'), StopReason.TERMINAL),
             ((409, b'{"error":{"code":"ERR_STALE_FENCE"}}'), StopReason.STALE_FENCE),
+            (
+                (409, b'{"error":{"type":"ERR_EXPIRED","code":"ERR_EXPIRED","message":"lease expired"}}'),
+                StopReason.EXPIRED,
+            ),
             ((402, b"{}"), StopReason.INSUFFICIENT),
             ((403, b"{}"), StopReason.FORBIDDEN),
             ((401, b"{}"), StopReason.UNAUTHENTICATED),
