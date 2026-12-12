@@ -1,0 +1,649 @@
+"""The LingoSpeak avatar for LiveKit Agents: a `VideoGenerator` and the sessions around it.
+
+Data flow, in the shape the Agents framework expects (see
+`livekit.agents.voice.avatar` in livekit-agents 1.9.2):
+
+- TTS audio arrives at the `VideoGenerator` through `push_audio`, as `rtc.AudioFrame`
+  segments from an `AudioReceiver` (in production a `DataStreamAudioReceiver` on the
+  worker's room). Samples are converted to float, buffered into 40 ms chunks, and fed to
+  the engine at the segment's own rate. The engine keeps its first rate for the reply and
+  aligns each output frame with exactly that frame's 40 ms of audio.
+- The generator's async iterator pumps the engine (on one serialized executor thread, the
+  only thread that touches the helper), and yields each drawn frame as an audio frame
+  resampled to the published 48 kHz track followed by its video frame. Between segments
+  it yields idle frames (the avatar at rest, package only) at the video rate, with no
+  audio, paced by wall clock.
+- `AvatarRunner` owns publishing and AV synchronization. This module subclasses it only
+  to set the video codec: H264 by default, the codec the hosted-render measurement in
+  lingospeak-ai found cheaper to encode at 512 px and hardware-decoded everywhere.
+  Bounds follow the same no-silent-staleness rule as the hosted renderer: the pending
+  frame queue is bounded and drops its oldest frame pair (video and its aligned audio
+  together, so sync is kept) when the engine runs ahead of the publisher.
+
+Interruption follows the framework contract. `clear_buffer` (fired when the agent's
+audio output is cleared, via the receiver's `clear_buffer` RPC) drops every queued frame
+and partial chunk, interrupts the engine, and makes the iterator emit
+`AudioSegmentEnd(interrupted=True)` instead of any stale mouth motion. A segment that
+ends normally flushes the engine tail and emits `AudioSegmentEnd(interrupted=False)`
+right after the frame that ends the reply, which is what makes the runner notify the
+agent that playback finished.
+
+Credentials are never minted or logged here. A worker/token pair is session config
+(`LingospeakAvatarConfig.url` / `.token`, falling back to the `LIVEKIT_URL` /
+`LIVEKIT_TOKEN` environment variable names): minting stays server-side, where the API
+secret belongs. The avatar package path, encoder resource path and helper binary path
+are likewise config or the `LINGOSPEAK_AVATAR_PACKAGE`,
+`LINGOSPEAK_ENCODER_RESOURCE` and `LINGOSPEAK_HELPER_BIN` environment names. Nothing in
+this package hardcodes a path or a credential, and no token value is ever logged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import time
+from array import array
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from livekit import rtc
+from livekit.agents.voice.avatar import (
+    AudioSegmentEnd,
+    AvatarOptions,
+    AvatarRunner,
+    DataStreamAudioOutput,
+    DataStreamAudioReceiver,
+    VideoGenerator,
+)
+from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
+
+from ._engine import Engine, EngineError, SubprocessEngine
+from ._resample import Resampler, float_to_int16_bytes, int16_to_float
+
+if TYPE_CHECKING:
+    from livekit.agents.voice.agent_session import AgentSession
+
+log = logging.getLogger("livekit.plugins.lingospeak")
+
+FRAME_SECONDS = 0.04
+OUTPUT_AUDIO_RATE = 48000
+DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
+
+
+@dataclass
+class LingospeakAvatarConfig:
+    """Everything a LingoSpeak avatar worker needs, with no path or credential baked in.
+
+    `avatar_package` is a `.lsavatar` file or folder. `encoder_resource` defaults to the
+    helper's own default location when omitted. `url` and `token` join the worker to its
+    room (minted server-side, passed in as config only). The remaining fields mirror the
+    engine and the published tracks: 512x512 video at 25 fps (the engine's frame period
+    is 40 ms), one 48 kHz audio track, H264 video, and a pending-frame queue bounded at
+    five seconds of frames, oldest dropped first.
+    """
+
+    avatar_package: str | Path = ""
+    encoder_resource: str | Path | None = None
+    helper_binary: str | Path | None = None
+    identity: str = DEFAULT_AVATAR_IDENTITY
+    sender_identity: str | None = None
+    url: str | None = None
+    token: str | None = None
+    width: int = 512
+    height: int = 512
+    fps: float = 25.0
+    audio_rate: int = OUTPUT_AUDIO_RATE
+    audio_channels: int = 1
+    codec: str = "h264"
+    max_queued_frames: int = 125
+
+    def resolved_url(self) -> str | None:
+        """The worker room URL from config, or the `LIVEKIT_URL` environment name."""
+        return self.url or os.environ.get("LIVEKIT_URL")
+
+    def resolved_token(self) -> str | None:
+        """The worker room token from config, or the `LIVEKIT_TOKEN` environment name.
+
+        The value is returned to the caller that will connect with it. It is never
+        logged by this package.
+        """
+        return self.token or os.environ.get("LIVEKIT_TOKEN")
+
+    def resolved_helper(self) -> Path:
+        """The helper binary path from config, `LINGOSPEAK_HELPER_BIN`, or PATH."""
+        candidate = (
+            self.helper_binary
+            or os.environ.get("LINGOSPEAK_HELPER_BIN")
+            or shutil.which("lingospeak-avatar-helper")
+        )
+        if not candidate:
+            raise ValueError(
+                "no lingospeak-avatar-helper binary configured: set "
+                "LingospeakAvatarConfig.helper_binary, the LINGOSPEAK_HELPER_BIN "
+                "environment variable, or put the binary on PATH (build it from the "
+                "lingospeak-runtime repository: cargo build -p lingospeak-avatar "
+                "--bin lingospeak-avatar-helper)"
+            )
+        return Path(candidate)
+
+    def create_engine(self) -> Engine:
+        """Starts the helper subprocess for this config's package."""
+        package = self.avatar_package or os.environ.get("LINGOSPEAK_AVATAR_PACKAGE", "")
+        if not package:
+            raise ValueError(
+                "an avatar package is required: set LingospeakAvatarConfig.avatar_package "
+                "or the LINGOSPEAK_AVATAR_PACKAGE environment variable"
+            )
+        encoder = self.encoder_resource or os.environ.get("LINGOSPEAK_ENCODER_RESOURCE")
+        return SubprocessEngine(self.resolved_helper(), package, encoder)
+
+    def avatar_options(self) -> AvatarOptions:
+        """The runner options for the published tracks."""
+        return AvatarOptions(
+            video_width=self.width,
+            video_height=self.height,
+            video_fps=self.fps,
+            audio_sample_rate=self.audio_rate,
+            audio_channels=self.audio_channels,
+        )
+
+
+def _bgra_to_rgba(bgra: bytes) -> bytes:
+    """Swaps the blue and red channels of one BGRA picture into RGBA order."""
+    rgba = bytearray(bgra)
+    rgba[0::4] = bgra[2::4]
+    rgba[2::4] = bgra[0::4]
+    return bytes(rgba)
+
+
+class LingospeakVideoGenerator(VideoGenerator):
+    """FeatherTalk frames for one avatar, driven by the Agents audio contract.
+
+    `push_audio` feeds the engine in 40 ms chunks on one serialized executor thread (the
+    helper owns the only other thread that touches the engine). The async iterator pumps
+    that same executor, paces yielded frames at the configured video rate, yields idle
+    frames while no reply is open, and ends each segment right after its last frame.
+    """
+
+    def __init__(self, config: LingospeakAvatarConfig, *, engine: Engine | None = None) -> None:
+        self._config = config
+        self._engine = engine if engine is not None else config.create_engine()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
+        self._closed = False
+        self._queue: deque = deque()
+        self.stats = {
+            "frames_yielded": 0,
+            "frames_dropped": 0,
+            "idle_frames": 0,
+            "segments": 0,
+            "interrupts": 0,
+            "engine_errors": 0,
+            "audio_frames_yielded": 0,
+            "audio_samples_yielded": 0,
+        }
+        self._inbuf = array("f")
+        self._inbuf_rate: int | None = None
+        self._segment_open = False
+        self._segment_flushed = False
+        self._segment_end_pending = False
+        self._segment_end_interrupted = False
+        self._out_resampler: Resampler | None = None
+        self._out_rate: int | None = None
+        self._next_due: float | None = None
+        self._epoch = 0
+        self._warmed = False
+
+    def _run_engine(self, fn, *args):
+        loop = asyncio.get_running_loop()
+        return loop.run_in_executor(self._executor, fn, *args)
+
+    async def push_audio(self, frame: rtc.AudioFrame | AudioSegmentEnd) -> None:
+        """Feeds one audio frame, or flushes/interrupts the segment on its end marker."""
+        if self._closed:
+            return
+        if isinstance(frame, AudioSegmentEnd):
+            if frame.interrupted:
+                self._interrupt_local()
+                await self._run_engine(self._engine.interrupt)
+            else:
+                await self._flush_input_buffer()
+                await self._run_engine(self._engine.flush_tail)
+                self._segment_flushed = True
+                if not self._segment_open:
+                    self._segment_end_pending = True
+                    self._segment_end_interrupted = False
+            return
+        samples = int16_to_float(frame.data.tobytes() if hasattr(frame.data, "tobytes") else bytes(frame.data))
+        if self._inbuf_rate is not None and frame.sample_rate != self._inbuf_rate:
+            await self._flush_input_buffer()
+        self._inbuf_rate = frame.sample_rate
+        self._inbuf.extend(samples)
+        if not self._segment_open:
+            self._segment_open = True
+            self._segment_flushed = False
+            self.stats["segments"] += 1
+        chunk = max(1, int(frame.sample_rate * FRAME_SECONDS))
+        while len(self._inbuf) >= chunk:
+            piece = self._inbuf[:chunk]
+            del self._inbuf[:chunk]
+            await self._run_engine(self._engine.feed, piece, frame.sample_rate)
+
+    async def _flush_input_buffer(self) -> None:
+        if self._inbuf and self._inbuf_rate is not None:
+            piece = self._inbuf[:]
+            rate = self._inbuf_rate
+            self._inbuf = array("f")
+            await self._run_engine(self._engine.feed, piece, rate)
+
+    def _interrupt_local(self) -> None:
+        """Drops all queued and partial audio locally. The engine interrupt is separate."""
+        self._epoch += 1
+        self._queue.clear()
+        self._inbuf = array("f")
+        self._inbuf_rate = None
+        self._out_resampler = None
+        self._out_rate = None
+        if self._segment_open or self._segment_flushed:
+            self.stats["interrupts"] += 1
+        self._segment_open = False
+        self._segment_flushed = False
+        self._segment_end_pending = True
+        self._segment_end_interrupted = True
+
+    def clear_buffer(self) -> None:
+        """Framework interruption hook: drop everything stale, interrupt the engine.
+
+        Runs synchronously on the event-loop thread, so the local drop is atomic with
+        respect to the iterator. The engine interrupt itself is queued on the same
+        single-thread executor as every feed and pump, so it cannot overtake audio that
+        was already handed to the engine before the interruption.
+        """
+        if self._closed:
+            return
+        self._interrupt_local()
+        future = self._executor.submit(self._engine.interrupt)
+        future.add_done_callback(_log_future_error)
+
+    async def aclose(self) -> None:
+        """Closes the engine and its executor thread. Safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        self._queue.clear()
+        try:
+            await self._run_engine(self._engine.close)
+        finally:
+            self._executor.shutdown(wait=True)
+
+    def __aiter__(self):
+        return self._generate()
+
+    async def _generate(self):
+        if not self._warmed and not self._closed:
+            self._warmed = True
+            try:
+                frames = await self._run_engine(self._engine.pump_frames)
+            except EngineError as e:
+                self.stats["engine_errors"] += 1
+                log.warning("lingospeak engine warmup failed: %s", e)
+            else:
+                if frames:
+                    self._enqueue(frames)
+        while not self._closed:
+            if self._segment_end_pending and not self._queue:
+                interrupted = self._segment_end_interrupted
+                self._segment_end_pending = False
+                self._segment_end_interrupted = False
+                self._segment_open = False
+                self._segment_flushed = False
+                self._out_resampler = None
+                self._out_rate = None
+                yield AudioSegmentEnd(interrupted=interrupted)
+                continue
+            if self._queue:
+                frame = self._queue.popleft()
+                await self._pace()
+                self.stats["frames_yielded"] += 1
+                audio = self._to_audio_frame(frame)
+                if audio is not None:
+                    self.stats["audio_frames_yielded"] += 1
+                    self.stats["audio_samples_yielded"] += audio.samples_per_channel
+                    yield audio
+                yield self._to_video_frame(frame)
+                if frame.ends_reply and self._segment_flushed:
+                    self._segment_end_pending = True
+                    self._segment_end_interrupted = False
+                continue
+            if self._segment_open or self._segment_flushed:
+                epoch = self._epoch
+                try:
+                    frames = await self._run_engine(self._engine.pump_frames)
+                except EngineError as e:
+                    self.stats["engine_errors"] += 1
+                    log.warning("lingospeak engine error: %s", e)
+                    self._queue.clear()
+                    self._segment_open = False
+                    self._segment_flushed = False
+                    self._segment_end_pending = True
+                    self._segment_end_interrupted = True
+                    continue
+                if epoch != self._epoch:
+                    continue
+                if frames:
+                    self._enqueue(frames)
+                    continue
+                await asyncio.sleep(0.005)
+                continue
+            epoch = self._epoch
+            try:
+                idle = await self._run_engine(self._engine.idle_frame)
+            except EngineError as e:
+                self.stats["engine_errors"] += 1
+                log.warning("lingospeak idle frame failed: %s", e)
+                await asyncio.sleep(0.05)
+                continue
+            if epoch != self._epoch or self._segment_open or self._segment_flushed:
+                continue
+            await self._pace()
+            self.stats["idle_frames"] += 1
+            yield self._to_video_frame(idle)
+
+    def _enqueue(self, frames: list) -> None:
+        for frame in frames:
+            self._queue.append(frame)
+            while len(self._queue) > self._config.max_queued_frames:
+                self._queue.popleft()
+                self.stats["frames_dropped"] += 1
+
+    async def _pace(self) -> None:
+        interval = 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
+        now = time.monotonic()
+        if self._next_due is None or self._next_due < now - 0.25:
+            self._next_due = now
+        delay = self._next_due - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+        self._next_due = max(self._next_due, time.monotonic()) + interval
+
+    def _to_video_frame(self, frame) -> rtc.VideoFrame:
+        return rtc.VideoFrame(
+            frame.width,
+            frame.height,
+            rtc.VideoBufferType.RGBA,
+            _bgra_to_rgba(frame.bgra),
+        )
+
+    def _to_audio_frame(self, frame) -> rtc.AudioFrame | None:
+        if frame.idle:
+            return None
+        if self._out_resampler is None or frame.audio_rate != self._out_rate:
+            self._out_resampler = Resampler(frame.audio_rate, self._config.audio_rate)
+            self._out_rate = frame.audio_rate
+        samples = self._out_resampler.process(frame.audio)
+        if frame.ends_reply:
+            samples.extend(self._out_resampler.finish())
+        data = float_to_int16_bytes(samples)
+        return rtc.AudioFrame(
+            data,
+            self._config.audio_rate,
+            self._config.audio_channels,
+            len(samples),
+        )
+
+
+def _log_future_error(future) -> None:
+    error = future.exception()
+    if error is not None:
+        log.warning("lingospeak engine interrupt failed: %s", error)
+
+
+class _CodecAvatarRunner(AvatarRunner):
+    """The framework runner, publishing video with an explicit codec and bitrate.
+
+    `AvatarRunner._publish_track` in livekit-agents 1.9.2 sets no `video_codec`, so this
+    subclass repeats its publish step with the codec and encoding the hosted-render
+    measurement chose (H264, 2.5 Mbit/s cap). The exact version pin in `pyproject.toml`
+    is what makes overriding this private step safe.
+    """
+
+    def __init__(self, *args, codec: str = "h264", **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._codec_name = codec.lower()
+
+    async def _publish_track(self) -> None:
+        async with self._lock:
+            await self._room_connected_fut
+            audio_track = rtc.LocalAudioTrack.create_audio_track("avatar_audio", self._audio_source)
+            audio_options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+            self._audio_publication = await self._room.local_participant.publish_track(
+                audio_track, audio_options
+            )
+            await self._audio_publication.wait_for_subscription()
+
+            video_track = rtc.LocalVideoTrack.create_video_track("avatar_video", self._video_source)
+            codec = rtc.VideoCodec.H264 if self._codec_name == "h264" else rtc.VideoCodec.VP8
+            encoding = rtc.VideoEncoding(
+                max_bitrate=2_500_000,
+                max_framerate=float(max(self._options.video_fps, 30)),
+            )
+            video_options = rtc.TrackPublishOptions(
+                source=rtc.TrackSource.SOURCE_CAMERA,
+                simulcast=False,
+                video_codec=codec,
+                video_encoding=encoding,
+            )
+            self._video_publication = await self._room.local_participant.publish_track(
+                video_track, video_options
+            )
+
+
+def _make_runner(
+    room: rtc.Room, config: LingospeakAvatarConfig, *, engine: Engine | None = None
+) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
+    receiver = DataStreamAudioReceiver(room, sender_identity=config.sender_identity)
+    generator = LingospeakVideoGenerator(config, engine=engine)
+    runner = _CodecAvatarRunner(
+        room,
+        audio_recv=receiver,
+        video_gen=generator,
+        options=config.avatar_options(),
+        codec=config.codec,
+    )
+    return runner, receiver, generator
+
+
+class LingospeakAvatarSession(_BaseAvatarSession):
+    """An in-process avatar session: the worker joining the agent's room as its own participant.
+
+    Construct a `AgentSession` with `session.create_audio_output(room)` as its audio
+    output, connect the agent's room, then `await session.start(agent_session, room=room)`
+    and `await session.wait_for_join()`. Starting opens a second room connection for the
+    avatar worker with the config's url/token (never minted here), receives the agent's
+    TTS segments over the data stream on that connection, and publishes the avatar tracks
+    from it. Call `aclose` (registered as a job shutdown callback when inside a job) to
+    release the runner, the generator, the engine helper and the worker connection.
+    """
+
+    def __init__(
+        self, config: LingospeakAvatarConfig | None = None, **config_kwargs
+    ) -> None:
+        super().__init__()
+        self._config = config if config is not None else LingospeakAvatarConfig(**config_kwargs)
+        self._worker_room: rtc.Room | None = None
+        self._runner: AvatarRunner | None = None
+        self._generator: LingospeakVideoGenerator | None = None
+        self._receiver: DataStreamAudioReceiver | None = None
+        self._started = False
+
+    @property
+    def config(self) -> LingospeakAvatarConfig:
+        return self._config
+
+    @property
+    def avatar_identity(self) -> str:
+        return self._config.identity
+
+    @property
+    def provider(self) -> str:
+        return "lingospeak"
+
+    def create_audio_output(
+        self, room: rtc.Room, *, sample_rate: int | None = None
+    ) -> DataStreamAudioOutput:
+        """The agent-side audio output that streams this session's TTS to the worker.
+
+        Buffering until the worker's video track is published is deliberate: no speech
+        segment is sent to an avatar that is not on screen yet.
+        """
+        return DataStreamAudioOutput(
+            room,
+            destination_identity=self.avatar_identity,
+            sample_rate=sample_rate,
+            wait_remote_track=rtc.TrackKind.KIND_VIDEO,
+            clear_buffer_timeout=None,
+            wait_playback_start=True,
+        )
+
+    async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
+        if self._started:
+            raise RuntimeError("LingospeakAvatarSession.start() may only be called once")
+        await super().start(agent_session, room)
+        url = self._config.resolved_url()
+        token = self._config.resolved_token()
+        if not url or not token:
+            raise ValueError(
+                "worker room url/token must be set on LingospeakAvatarConfig or the "
+                "LIVEKIT_URL / LIVEKIT_TOKEN environment names; tokens are minted "
+                "server-side and are never created by this plugin"
+            )
+        worker_room = rtc.Room()
+        self._worker_room = worker_room
+        try:
+            await worker_room.connect(url, token)
+            if self._config.sender_identity is None:
+                self._config = replace(
+                    self._config, sender_identity=room.local_participant.identity
+                )
+            self._runner, self._receiver, self._generator = _make_runner(
+                worker_room, self._config
+            )
+            await self._runner.start()
+            self._started = True
+        except BaseException:
+            await self._teardown_worker()
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            await self._teardown_worker()
+        finally:
+            await super().aclose()
+
+    async def _teardown_worker(self) -> None:
+        runner, self._runner = self._runner, None
+        generator, self._generator = self._generator, None
+        self._receiver = None
+        worker_room, self._worker_room = self._worker_room, None
+        self._started = False
+        if runner is not None:
+            await runner.aclose()
+        if generator is not None:
+            await generator.aclose()
+        if worker_room is not None and worker_room.isconnected():
+            await worker_room.disconnect()
+
+
+class AvatarWorker:
+    """A standalone avatar worker participant for one room, no AgentSession required.
+
+    For deployments that run the avatar apart from the agent (its own process or job):
+    `start()` joins the room with the config's url/token, receives the agent's streamed
+    segments, and publishes the avatar tracks. `wait_closed()` returns when the room
+    disconnects. `aclose()` releases the runner, generator, engine helper and connection
+    deterministically, and is safe to call more than once.
+    """
+
+    def __init__(
+        self, config: LingospeakAvatarConfig | None = None, **config_kwargs
+    ) -> None:
+        self._config = config if config is not None else LingospeakAvatarConfig(**config_kwargs)
+        self._room: rtc.Room | None = None
+        self._runner: AvatarRunner | None = None
+        self._generator: LingospeakVideoGenerator | None = None
+        self._receiver: DataStreamAudioReceiver | None = None
+        self._disconnected: asyncio.Event | None = None
+        self._started = False
+
+    @property
+    def config(self) -> LingospeakAvatarConfig:
+        return self._config
+
+    async def start(self, *, url: str | None = None, token: str | None = None) -> None:
+        if self._started:
+            raise RuntimeError("AvatarWorker.start() may only be called once")
+        resolved_url = url or self._config.resolved_url()
+        resolved_token = token or self._config.resolved_token()
+        if not resolved_url or not resolved_token:
+            raise ValueError(
+                "worker room url/token must be passed to start(), set on "
+                "LingospeakAvatarConfig, or set as LIVEKIT_URL / LIVEKIT_TOKEN; "
+                "tokens are minted server-side and are never created by this plugin"
+            )
+        room = rtc.Room()
+        self._room = room
+        self._disconnected = asyncio.Event()
+
+        def _on_connection_state_changed(state: rtc.ConnectionState.ValueType) -> None:
+            if state == rtc.ConnectionState.CONN_DISCONNECTED and self._disconnected is not None:
+                self._disconnected.set()
+
+        room.on("connection_state_changed", _on_connection_state_changed)
+        try:
+            await room.connect(resolved_url, resolved_token)
+            self._runner, self._receiver, self._generator = _make_runner(room, self._config)
+            await self._runner.start()
+            self._started = True
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def wait_closed(self) -> None:
+        """Waits until the worker's room connection drops."""
+        if self._disconnected is None:
+            raise RuntimeError("AvatarWorker is not started")
+        await self._disconnected.wait()
+
+    async def aclose(self) -> None:
+        """Releases the runner, generator, engine helper and room connection."""
+        runner, self._runner = self._runner, None
+        generator, self._generator = self._generator, None
+        self._receiver = None
+        room, self._room = self._room, None
+        self._started = False
+        if runner is not None:
+            await runner.aclose()
+        if generator is not None:
+            await generator.aclose()
+        if room is not None and room.isconnected():
+            await room.disconnect()
+
+
+async def run_avatar_worker(
+    config: LingospeakAvatarConfig | None = None,
+    *,
+    url: str | None = None,
+    token: str | None = None,
+    **config_kwargs,
+) -> None:
+    """Runs one `AvatarWorker` until its room disconnects, then releases everything."""
+    worker = AvatarWorker(config, **config_kwargs)
+    await worker.start(url=url, token=token)
+    try:
+        await worker.wait_closed()
+    finally:
+        await worker.aclose()
