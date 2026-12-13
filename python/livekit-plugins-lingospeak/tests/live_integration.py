@@ -9,14 +9,17 @@ three roles per room (test agent streaming TTS segments with
 reports what the subscriber actually received over a measured window. Rooms are
 deleted through the LiveKit API afterwards, pass or fail.
 
-Run under the Fort wrapper so the secrets arrive as environment names only, e.g.:
+Run under the Fort wrapper so the secrets arrive as environment names only, against
+an isolated dev or local SFU only (never the production host), e.g.:
 
-    fort run --repo lingospeak-web --env prod --mode env --ttl 10m \
+    fort run --repo lingospeak-web --env dev --mode env --ttl 10m \
       --keys LSW_LIVEKIT_AGENT_API_KEY,LSW_LIVEKIT_AGENT_API_SECRET,LSW_LIVEKIT_API_KEY,LSW_LIVEKIT_API_SECRET \
-      -- .venv/bin/python tests/live_integration.py --url wss://rtc.lingospeak.ai
+      -- .venv/bin/python tests/live_integration.py --url ws://127.0.0.1:7880
 
 with `LINGOSPEAK_AVATAR_PACKAGE` and `LINGOSPEAK_HELPER_BIN` set to the Maria
-package and the built helper binary. Exit status is nonzero on any failed check.
+package and the built helper binary. The URL is required (see `--url` /
+`LIVEKIT_URL`); there is no baked-in default, and the production host is refused
+before any network I/O. Exit status is nonzero on any failed check.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ import os
 import sys
 import time
 from array import array
+from urllib.parse import urlparse
 
 from livekit import rtc
 from livekit.agents.voice.avatar import DataStreamAudioOutput
@@ -274,7 +278,21 @@ def _result_failed(result: dict) -> bool:
     return bool(result.get("error") or result.get("failed_checks") or result.get("delete_error"))
 
 
+def _is_isolated_url(url: str) -> bool:
+    """True only for a loopback URL or a host with a dev label in its name."""
+    host = (urlparse(url).hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    return any("dev" in label for label in host.split("."))
+
+
 async def main_async(args) -> int:
+    if not args.url:
+        print("missing required --url / LIVEKIT_URL (isolated dev or local SFU only)", file=sys.stderr)
+        return 2
+    if not _is_isolated_url(args.url):
+        print(f"refusing non-isolated SFU --url (dev or loopback only): {args.url}", file=sys.stderr)
+        return 2
     agent_key = os.environ.get("LSW_LIVEKIT_AGENT_API_KEY", "")
     agent_secret = os.environ.get("LSW_LIVEKIT_AGENT_API_SECRET", "")
     api_key = os.environ.get("LSW_LIVEKIT_API_KEY", "")
@@ -347,7 +365,11 @@ async def main_async(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default=os.environ.get("LIVEKIT_URL", "wss://rtc.lingospeak.ai"))
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("LIVEKIT_URL", ""),
+        help="isolated dev or local SFU URL (required; no production default)",
+    )
     parser.add_argument("--package", default=None, help="defaults to LINGOSPEAK_AVATAR_PACKAGE")
     parser.add_argument("--solo", action="store_true", help="run only the single-room 10 s scenario")
     args = parser.parse_args()
