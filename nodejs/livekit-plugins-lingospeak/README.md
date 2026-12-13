@@ -6,7 +6,7 @@ synchronized video and speech audio tracks.
 
 Status: published to npm as
 [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak)
-(version `0.1.0`).
+(version `0.1.3`).
 
 ## Install
 
