@@ -2,6 +2,7 @@ import { AvatarSession, DataStreamAudioOutput } from "@livekit/agents";
 import type { AgentSession } from "@livekit/agents";
 import { TrackKind } from "@livekit/rtc-node";
 import type { Room } from "@livekit/rtc-node";
+import { registerPlaybackRpcHandlers } from "./playback-rpc.js";
 
 /**
  * Default avatar-worker participant identity. Matches the Python worker's
@@ -60,6 +61,11 @@ export interface LingospeakAvatarSessionOptions {
  *   has `room`, `destinationIdentity`, `sampleRate`, `waitRemoteTrack`,
  *   `waitPlaybackStart`. It has no `clearBufferTimeout` option (that is
  *   Python-only in 1.9.2); none is invented here.
+ * - Playback RPC registration in 1.11.0 is process-global (see
+ *   `src/playback-rpc.ts`), so `createAudioOutput` also registers the
+ *   `lk.playback_started` / `lk.playback_finished` handlers directly
+ *   on each room. Without that, a same-process rejoin streams audio
+ *   but never receives playback events.
  */
 export class LingospeakAvatarSession extends AvatarSession {
   readonly #destinationIdentity: string;
@@ -94,13 +100,20 @@ export class LingospeakAvatarSession extends AvatarSession {
 
   /** Builds the sender output for a room. Mirrors the Python `create_audio_output`. */
   createAudioOutput(room: Room): DataStreamAudioOutput {
-    return new DataStreamAudioOutput({
+    const output = new DataStreamAudioOutput({
       room,
       destinationIdentity: this.#destinationIdentity,
       sampleRate: this.#sampleRate,
       waitRemoteTrack: this.#waitRemoteTrack ?? undefined,
       waitPlaybackStart: this.#waitPlaybackStart,
     });
+    registerPlaybackRpcHandlers(
+      room,
+      output,
+      this.#destinationIdentity,
+      this.#waitPlaybackStart,
+    );
+    return output;
   }
 
   /**

@@ -57,6 +57,13 @@ exposes the output wired by `start()`, or `null` before start / after
 `aclose()`. `avatarIdentity` returns the destination identity and `provider`
 returns `"lingospeak"`, per the base `AvatarSession` contract.
 
+Disconnecting and rejoining (new room, new session) in the same Node process
+is supported: each `start()` / `createAudioOutput(room)` registers the
+playback RPC handlers on that room's local participant. In
+`@livekit/agents` 1.11.0 the SDK registers those handlers only once per
+process, so without per-room registration a rejoined session would stream
+audio but never receive `playbackStarted` / `playbackFinished`.
+
 ## Relation to the Python package
 
 The Python package exposes both sides: `LingospeakAvatarSession` (sender plus
