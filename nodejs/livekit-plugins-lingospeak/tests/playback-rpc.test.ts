@@ -11,25 +11,30 @@ import {
   createPlaybackFinishedHandler,
   createPlaybackStartedHandler,
   parsePlaybackFinishedPayload,
+  type PlaybackFinishedPayload,
   type PlaybackRpcHandler,
   type PlaybackRpcTarget,
 } from "../src/playback-rpc.js";
 
 class RecordingTarget implements PlaybackRpcTarget {
   readonly startedAt: number[] = [];
-  readonly finished: PlaybackFinishedEvent[] = [];
+  readonly finished: PlaybackFinishedPayload[] = [];
 
   onPlaybackStarted(createdAt: number): void {
     this.startedAt.push(createdAt);
   }
 
   onPlaybackFinished(options: PlaybackFinishedEvent): void {
-    this.finished.push({ ...options });
+    this.finished.push({ ...options } as PlaybackFinishedPayload);
   }
 }
 
+const RECEIVED_MS = 1111;
+const MONOTONIC_MS = 2222;
+const fixedClocks = [() => RECEIVED_MS, () => MONOTONIC_MS] as const;
+
 describe("parsePlaybackFinishedPayload", () => {
-  it("parses the snake_case wire payload", () => {
+  it("parses the snake_case wire payload and stamps receipt times", () => {
     expect(
       parsePlaybackFinishedPayload(
         JSON.stringify({
@@ -37,11 +42,14 @@ describe("parsePlaybackFinishedPayload", () => {
           interrupted: true,
           synchronized_transcript: "hello",
         }),
+        ...fixedClocks,
       ),
     ).toEqual({
       playbackPosition: 1.72,
       interrupted: true,
       synchronizedTranscript: "hello",
+      receivedAtMs: RECEIVED_MS,
+      monotonicMs: MONOTONIC_MS,
     });
   });
 
@@ -53,11 +61,14 @@ describe("parsePlaybackFinishedPayload", () => {
           interrupted: false,
           synchronizedTranscript: "hi",
         }),
+        ...fixedClocks,
       ),
     ).toEqual({
       playbackPosition: 0.5,
       interrupted: false,
       synchronizedTranscript: "hi",
+      receivedAtMs: RECEIVED_MS,
+      monotonicMs: MONOTONIC_MS,
     });
   });
 
@@ -66,10 +77,12 @@ describe("parsePlaybackFinishedPayload", () => {
       playbackPosition: 0,
       interrupted: false,
       synchronizedTranscript: undefined,
+      receivedAtMs: RECEIVED_MS,
+      monotonicMs: MONOTONIC_MS,
     };
-    expect(parsePlaybackFinishedPayload("not json")).toEqual(defaults);
-    expect(parsePlaybackFinishedPayload("")).toEqual(defaults);
-    expect(parsePlaybackFinishedPayload("null")).toEqual(defaults);
+    expect(parsePlaybackFinishedPayload("not json", ...fixedClocks)).toEqual(defaults);
+    expect(parsePlaybackFinishedPayload("", ...fixedClocks)).toEqual(defaults);
+    expect(parsePlaybackFinishedPayload("null", ...fixedClocks)).toEqual(defaults);
     expect(
       parsePlaybackFinishedPayload(
         JSON.stringify({
@@ -77,15 +90,59 @@ describe("parsePlaybackFinishedPayload", () => {
           interrupted: "yes",
           synchronized_transcript: 42,
         }),
+        ...fixedClocks,
       ),
     ).toEqual(defaults);
+  });
+
+  it("prefers worker-stamped wire timestamps over local receipt clocks", () => {
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({
+          playback_position: 1,
+          interrupted: false,
+          received_at_ms: 999000,
+          monotonic_ms: 888000,
+        }),
+        ...fixedClocks,
+      ),
+    ).toMatchObject({ receivedAtMs: 999000, monotonicMs: 888000 });
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({
+          playback_position: 1,
+          interrupted: false,
+          receivedAtMs: 777000,
+          monotonicMs: 666000,
+        }),
+        ...fixedClocks,
+      ),
+    ).toMatchObject({ receivedAtMs: 777000, monotonicMs: 666000 });
+  });
+
+  it("falls back to local clocks for wrong-typed wire timestamps", () => {
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({
+          playback_position: 1,
+          interrupted: false,
+          received_at_ms: "soon",
+          monotonic_ms: null,
+        }),
+        ...fixedClocks,
+      ),
+    ).toMatchObject({ receivedAtMs: RECEIVED_MS, monotonicMs: MONOTONIC_MS });
   });
 });
 
 describe("playback RPC handlers", () => {
   it("finished handler forwards the parsed payload and returns ok", async () => {
     const target = new RecordingTarget();
-    const handler = createPlaybackFinishedHandler(target, "lingospeak-avatar");
+    const handler = createPlaybackFinishedHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+    );
 
     const result = await handler({
       callerIdentity: "lingospeak-avatar",
@@ -94,7 +151,13 @@ describe("playback RPC handlers", () => {
 
     expect(result).toBe("ok");
     expect(target.finished).toEqual([
-      { playbackPosition: 0.8, interrupted: false, synchronizedTranscript: undefined },
+      {
+        playbackPosition: 0.8,
+        interrupted: false,
+        synchronizedTranscript: undefined,
+        receivedAtMs: RECEIVED_MS,
+        monotonicMs: MONOTONIC_MS,
+      },
     ]);
   });
 
