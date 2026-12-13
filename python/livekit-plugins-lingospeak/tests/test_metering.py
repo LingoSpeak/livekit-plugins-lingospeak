@@ -336,6 +336,34 @@ def test_accept_renewal_after_deadline_fails_closed():
     assert guard.lease is not None and guard.lease.fence == 1
 
 
+def test_correlation_id_roundtrips_and_survives_renewal():
+    clock = FakeClock(mono=100.0)
+    lease = HostedLease.from_dict(
+        {
+            "lease_id": "lease-1",
+            "epoch": 1,
+            "fence": 1,
+            "correlation_id": "corr-pre-dispatch-1",
+            "stop_after_ms": 60000,
+        }
+    )
+    assert lease.correlation_id == "corr-pre-dispatch-1"
+    guard = LeaseGuard(lease, enabled=True, clock=clock.monotonic, wall=clock.wall_time)
+    renewal = HostedLease.from_dict(
+        {"lease_id": "lease-1", "epoch": 1, "fence": 2, "stop_after_ms": 60000}
+    )
+    assert renewal.correlation_id == ""
+    assert guard.accept_renewal(renewal) is True
+    assert guard.lease is not None
+    assert guard.lease.correlation_id == "corr-pre-dispatch-1"
+    assert (
+        guard.accept_renewal(make_lease(fence=3, correlation_id="corr-other"))
+        is True
+    )
+    assert guard.lease is not None
+    assert guard.lease.correlation_id == "corr-other"
+
+
 def test_accumulator_counts_speech_idle_cadence_and_final():
     clock = FakeClock()
     emitted = []
@@ -867,6 +895,56 @@ def test_metering_session_acks_cadence_and_final_flush():
         assert payloads[1]["final"] is True
         assert payloads[1]["served_ms"] == 400
         await session.aclose(final=True)
+        assert session.stats["intervals_emitted"] == 2
+        assert len(transport.successful_interval_bodies()) == 2
+
+    asyncio.run(scenario())
+
+
+def test_final_interval_terminal_stop_race_settles_once():
+    def handler(method, url, headers, body):
+        payload = json.loads(body.decode("utf-8"))
+        if payload.get("final"):
+            return (
+                409,
+                b'{"error":{"type":"invalid_request","code":"ERR_LEASE_TERMINAL","message":"terminal"}}',
+            )
+        return (200, b"{}")
+
+    async def scenario() -> None:
+        clock = FakeClock()
+        transport = FakeTransport(handler=handler)
+        reporter = HttpServiceReporter(
+            "https://api.test", "token", max_attempts=1, transport=transport, sleep=FakeSleep()
+        )
+        guard = LeaseGuard(make_lease(), enabled=True, clock=clock.monotonic, wall=clock.wall_time)
+        session = MeteringSession(
+            guard,
+            reporter,
+            report_interval_s=1.0,
+            frame_s=0.04,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            poll_s=0.01,
+            renew_before_s=0.0,
+            drain_timeout_s=1.0,
+        )
+        await session.start()
+        for _ in range(25):
+            assert session.record_frame(speech=True, idle=False) is True
+        await wait_until(lambda: session.stats["intervals_acked"] >= 1)
+        for _ in range(10):
+            assert session.record_frame(speech=True, idle=False) is True
+        await session.aclose(final=True)
+        await session.aclose(final=True)
+        assert guard.stop_reason is StopReason.TERMINAL
+        final_attempts = [
+            call[3]
+            for call in transport.interval_calls()
+            if json.loads(call[3].decode("utf-8")).get("final")
+        ]
+        assert len(final_attempts) == 1
+        assert session.stats["intervals_acked"] == 1
 
     asyncio.run(scenario())
 

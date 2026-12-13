@@ -291,6 +291,7 @@ class HostedLease:
     rate_revision: str = ""
     expires_at_unix_ms: int | None = None
     stop_after_ms: int | None = None
+    correlation_id: str = ""
 
     @classmethod
     def from_dict(cls, data: Mapping) -> HostedLease:
@@ -319,6 +320,7 @@ class HostedLease:
             rate_revision=_optional_string(data, "rate_revision"),
             expires_at_unix_ms=_lease_expires_ms(data),
             stop_after_ms=_parse_optional_int(data.get("stop_after_ms")),
+            correlation_id=_optional_string(data, "correlation_id"),
         )
 
 
@@ -425,6 +427,10 @@ class LeaseGuard:
                 return False
         except (TypeError, ValueError):
             return False
+        if not getattr(new_lease, "correlation_id", "") and getattr(self.lease, "correlation_id", ""):
+            new_lease = dataclasses.replace(
+                new_lease, correlation_id=self.lease.correlation_id
+            )
         receipt_mono = self.clock()
         self.lease = new_lease
         self._deadline = self._compute_deadline(new_lease, receipt_mono)
