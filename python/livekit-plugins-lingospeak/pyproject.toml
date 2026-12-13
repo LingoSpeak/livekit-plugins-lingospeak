@@ -25,6 +25,7 @@ dependencies = [
 ]
 
 [project.urls]
+Homepage = "https://docs.lingospeak.ai"
 Repository = "https://github.com/LingoSpeak/livekit-plugins-lingospeak"
 
 [tool.hatch.version]
@@ -34,4 +35,4 @@ path = "livekit/plugins/lingospeak/version.py"
 packages = ["livekit"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/livekit"]
+include = ["/livekit", "/LICENSE", "/README.md"]
