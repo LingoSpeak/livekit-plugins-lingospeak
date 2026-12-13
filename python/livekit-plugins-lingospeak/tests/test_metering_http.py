@@ -53,7 +53,17 @@ INTERVAL_FIELDS = {
     "monotonic_ms",
     "final",
 }
-RENEW_FIELDS = {"lease_id", "epoch", "fence", "worker_id"}
+RENEW_FIELDS = {
+    "lease_id",
+    "epoch",
+    "fence",
+    "worker_id",
+    "room",
+    "dispatch_job_id",
+    "rate_revision",
+    "expected_expires_at_ms",
+}
+RENEW_EXTENSION_MS = 15000
 
 
 class FakeClock:
@@ -129,6 +139,12 @@ class StubState:
         self._drop_ack_once: set[tuple] = set()
         self._rows: list[dict] = []
         self._requests: list[RecordedRequest] = []
+        self.extension_ms = RENEW_EXTENSION_MS
+        self._suspended_leases: set[str] = set()
+        self._denied_leases: set[str] = set()
+        self._renew_ops: dict[str, tuple[str, dict]] = {}
+        self._renew_holds: dict[str, int] = {}
+        self._drop_renew_ack_once: set[str] = set()
 
     # -- programming interface used by tests ------------------------------
 
@@ -136,6 +152,7 @@ class StubState:
         with self._lock:
             self._leases[lease["lease_id"]] = dict(lease)
             self._current_fence[lease["lease_id"]] = int(lease["fence"])
+            self._renew_holds.setdefault(lease["lease_id"], 0)
 
     def bump_fence(self, lease_id: str) -> int:
         with self._lock:
@@ -149,6 +166,22 @@ class StubState:
     def drop_ack_once(self, key: tuple) -> None:
         with self._lock:
             self._drop_ack_once.add(key)
+
+    def suspend_lease(self, lease_id: str) -> None:
+        with self._lock:
+            self._suspended_leases.add(lease_id)
+
+    def deny_lease(self, lease_id: str) -> None:
+        with self._lock:
+            self._denied_leases.add(lease_id)
+
+    def drop_renew_ack_once(self, key: str) -> None:
+        with self._lock:
+            self._drop_renew_ack_once.add(key)
+
+    def renew_holds(self, lease_id: str) -> int:
+        with self._lock:
+            return int(self._renew_holds.get(lease_id, 0))
 
     # -- snapshot interface used by assertions ----------------------------
 
@@ -282,15 +315,45 @@ class StubState:
         if set(parsed) != RENEW_FIELDS:
             return 400, _error_body("ERR_VALIDATION", "renew fields mismatch"), False
         lease_id = parsed["lease_id"]
+        key = (
+            f"hosted-renew:{lease_id}:{parsed['epoch']}:{parsed['fence']}"
+            f":{parsed['expected_expires_at_ms']}"
+        )
+        payload_hash = _payload_hash(parsed)
         if lease_id not in self._leases:
             return 409, _error_body("ERR_NO_LEASE", "unknown lease"), False
-        if lease_id in self._expired_leases:
-            return 409, _error_body("ERR_EXPIRED", "lease expired"), False
+        stored = self._leases[lease_id]
+        if parsed["epoch"] != stored["epoch"]:
+            return 409, _error_body("ERR_STALE_FENCE", "stale epoch"), False
         if int(parsed["fence"]) != int(self._current_fence.get(lease_id, parsed["fence"])):
             return 409, _error_body("ERR_STALE_FENCE", "stale fence"), False
-        if parsed["epoch"] != self._leases[lease_id]["epoch"]:
-            return 409, _error_body("ERR_STALE_FENCE", "stale epoch"), False
-        return 200, dict(self._leases[lease_id]), False
+        for field in ("worker_id", "room", "dispatch_job_id", "rate_revision"):
+            if parsed[field] != stored.get(field):
+                return 409, _error_body("ERR_STOPPED", "renew binding mismatch"), False
+        if lease_id in self._suspended_leases or stored.get("mode") == "paid":
+            return 403, _error_body("ERR_FORBIDDEN", "lease not renewable"), False
+        if stored.get("terminal"):
+            return 409, _error_body("ERR_LEASE_TERMINAL", "lease terminal"), False
+        if lease_id in self._expired_leases:
+            return 409, _error_body("ERR_EXPIRED", "lease expired"), False
+        recorded = self._renew_ops.get(key)
+        if recorded is not None:
+            if recorded[0] == payload_hash:
+                return 200, dict(recorded[1]), False
+            return 409, _error_body("ERR_STOPPED", "renew payload conflict"), False
+        if parsed["expected_expires_at_ms"] != stored["expires_at_unix_ms"]:
+            return 409, _error_body("ERR_STOPPED", "renew expiry mismatch"), False
+        if lease_id in self._denied_leases:
+            return 402, _error_body("ERR_INSUFFICIENT_BALANCE", "insufficient balance"), False
+        stored["expires_at_unix_ms"] = int(stored["expires_at_unix_ms"]) + int(self.extension_ms)
+        stored["stop_after_ms"] = int(stored["stop_after_ms"]) + int(self.extension_ms)
+        self._renew_holds[lease_id] = int(self._renew_holds.get(lease_id, 0)) + 1
+        response = dict(stored)
+        self._renew_ops[key] = (payload_hash, dict(response))
+        if key in self._drop_renew_ack_once:
+            self._drop_renew_ack_once.discard(key)
+            return 200, response, True
+        return 200, response, False
 
 
 class _StubHandler(BaseHTTPRequestHandler):
@@ -595,8 +658,14 @@ def test_http_renew_expired_raises_lease_rejected_expired(stub_server):
         "epoch": 1,
         "fence": 1,
         "worker_id": "worker-http",
+        "room": "room-http",
+        "dispatch_job_id": "dispatch-http",
+        "rate_revision": "rev-1",
+        "expected_expires_at_ms": client["expires_at_unix_ms"],
     }
-    assert _header_value(attempts[0].headers, "Idempotency-Key") == f"hosted-renew:{lease_id}:1:1"
+    assert _header_value(attempts[0].headers, "Idempotency-Key") == (
+        f"hosted-renew:{lease_id}:1:1:{client['expires_at_unix_ms']}"
+    )
 
 
 def test_http_session_watchdog_renew_expiry_stops_guard_expired(stub_server):
@@ -695,11 +764,204 @@ def test_http_env_lease_privacy_no_fence_in_logs(stub_server, monkeypatch, caplo
         renewed = await reporter.renew(resolved)
         assert renewed is not None
         assert renewed.fence == SENTINEL_FENCE
-        assert renewed.expires_at_unix_ms == env_lease["expires_at_unix_ms"]
-        assert renewed.stop_after_ms == env_lease["stop_after_ms"]
+        assert renewed.expires_at_unix_ms == env_lease["expires_at_unix_ms"] + RENEW_EXTENSION_MS
+        assert renewed.stop_after_ms == env_lease["stop_after_ms"] + RENEW_EXTENSION_MS
 
     asyncio.run(scenario())
 
     assert [row["seq"] for row in stub_server.state.snapshot_rows(lease_id)] == [1]
     assert len(stub_server.state.renew_attempts(lease_id)) == 1
     assert str(SENTINEL_FENCE) not in caplog.text
+
+
+def test_http_watchdog_extends_four_generations_on_one_fence(stub_server):
+    clock = FakeClock()
+    lease_id = unique_lease_id("fourgen")
+    client = lease_dict(clock, lease_id, fence=7, stop_after_ms=12000, expires_in_ms=12000)
+    stub_server.state.register_lease(client)
+    guard = make_guard(client, clock)
+    reporter = make_reporter(stub_server)
+    session = make_session(guard, reporter, clock)
+    initial_expires = int(client["expires_at_unix_ms"])
+
+    async def scenario() -> None:
+        await session.start()
+        try:
+            record_frames(session, 5)
+            await wait_until(lambda: session.stats["intervals_acked"] >= 1)
+            assert stub_server.state.renew_attempts(lease_id) == []
+            for generation in range(1, 5):
+                remaining = guard.remaining_s()
+                assert remaining is not None
+                clock.advance(remaining - 0.4)
+                target = initial_expires + generation * RENEW_EXTENSION_MS
+                await wait_until(lambda: guard.expected_expires_at_ms == target)
+                assert guard.is_valid() is True
+                assert session.record_frame(speech=True, idle=False) is True
+                assert stub_server.state.renew_holds(lease_id) == generation
+            clock.advance(float(guard.remaining_s() or 0.0) + 1.0)
+            assert session.record_frame(speech=True, idle=False) is False
+            assert guard.stop_reason is StopReason.EXPIRED
+            await asyncio.sleep(0.15)
+        finally:
+            await session.aclose(final=False)
+
+    asyncio.run(scenario())
+
+    assert stub_server.state.renew_holds(lease_id) == 4
+    attempts = stub_server.state.renew_attempts(lease_id)
+    assert len(attempts) == 4
+    for index, attempt in enumerate(attempts):
+        parsed = _parsed_body(attempt)
+        assert set(parsed) == RENEW_FIELDS
+        assert parsed["fence"] == 7
+        expected = initial_expires + index * RENEW_EXTENSION_MS
+        assert parsed["expected_expires_at_ms"] == expected
+        assert _header_value(attempt.headers, "Idempotency-Key") == (
+            f"hosted-renew:{lease_id}:1:7:{expected}"
+        )
+        assert attempt.status == 200
+
+
+def test_http_renew_lost_ack_replays_without_extra_hold(stub_server):
+    clock = FakeClock()
+    lease_id = unique_lease_id("renewlost")
+    client = lease_dict(clock, lease_id, fence=3)
+    stub_server.state.register_lease(client)
+    initial_expires = int(client["expires_at_unix_ms"])
+    key = f"hosted-renew:{lease_id}:1:3:{initial_expires}"
+    stub_server.state.drop_renew_ack_once(key)
+    reporter = make_reporter(stub_server)
+    lease = HostedLease.from_dict(client)
+
+    async def scenario() -> None:
+        renewed = await reporter.renew(lease, remaining_s=30.0)
+        assert renewed is not None
+        assert renewed.expires_at_unix_ms == initial_expires + RENEW_EXTENSION_MS
+        cached = await reporter.renew(lease, remaining_s=30.0)
+        assert cached is renewed
+
+    asyncio.run(scenario())
+
+    attempts = stub_server.state.renew_attempts(lease_id)
+    assert len(attempts) == 2
+    assert attempts[0].dropped is True
+    assert attempts[0].raw_body == attempts[1].raw_body
+    assert attempts[1].status == 200
+    assert stub_server.state.renew_holds(lease_id) == 1
+
+    fresh = make_reporter(stub_server)
+
+    async def replay() -> None:
+        renewed = await fresh.renew(lease)
+        assert renewed is not None
+        assert renewed.expires_at_unix_ms == initial_expires + RENEW_EXTENSION_MS
+
+    asyncio.run(replay())
+    assert stub_server.state.renew_holds(lease_id) == 1
+    assert len(stub_server.state.renew_attempts(lease_id)) == 3
+
+
+def test_http_renew_changed_payload_conflicts_without_extra_hold(stub_server):
+    clock = FakeClock()
+    lease_id = unique_lease_id("renewchanged")
+    client = lease_dict(clock, lease_id, fence=1)
+    stub_server.state.register_lease(client)
+    reporter = make_reporter(stub_server)
+    lease = HostedLease.from_dict(client)
+
+    async def scenario() -> None:
+        renewed = await reporter.renew(lease)
+        assert renewed is not None
+        changed = dataclasses.replace(lease, room="room-other")
+        with pytest.raises(LeaseRejected) as raised:
+            await reporter.renew(changed)
+        assert raised.value.reason is StopReason.STOPPED
+
+    asyncio.run(scenario())
+
+    assert stub_server.state.renew_holds(lease_id) == 1
+    attempts = stub_server.state.renew_attempts(lease_id)
+    assert len(attempts) == 2
+    keys = {_header_value(attempt.headers, "Idempotency-Key") for attempt in attempts}
+    assert keys == {f"hosted-renew:{lease_id}:1:1:{client['expires_at_unix_ms']}"}
+    assert attempts[0].raw_body != attempts[1].raw_body
+    assert attempts[1].status == 409
+
+
+def test_http_watchdog_denied_hold_stops_guard(stub_server):
+    clock = FakeClock()
+    lease_id = unique_lease_id("denied")
+    client = lease_dict(clock, lease_id, fence=1, stop_after_ms=2000, expires_in_ms=2000)
+    stub_server.state.register_lease(client)
+    stub_server.state.deny_lease(lease_id)
+    guard = make_guard(client, clock)
+    reporter = make_reporter(stub_server)
+    session = make_session(guard, reporter, clock)
+
+    async def scenario() -> None:
+        await session.start()
+        try:
+            clock.advance(1.6)
+            await wait_until(lambda: guard.stop_reason is StopReason.INSUFFICIENT)
+            assert session.record_frame(speech=True, idle=False) is False
+        finally:
+            await session.aclose(final=False)
+
+    asyncio.run(scenario())
+
+    attempts = stub_server.state.renew_attempts(lease_id)
+    assert len(attempts) == 1
+    assert attempts[0].status == 402
+    assert set(_parsed_body(attempts[0])) == RENEW_FIELDS
+    assert stub_server.state.renew_holds(lease_id) == 0
+
+
+def test_http_watchdog_suspension_stops_guard(stub_server):
+    clock = FakeClock()
+    lease_id = unique_lease_id("suspended")
+    client = lease_dict(clock, lease_id, fence=1, stop_after_ms=2000, expires_in_ms=2000)
+    stub_server.state.register_lease(client)
+    stub_server.state.suspend_lease(lease_id)
+    guard = make_guard(client, clock)
+    reporter = make_reporter(stub_server)
+    session = make_session(guard, reporter, clock)
+
+    async def scenario() -> None:
+        await session.start()
+        try:
+            clock.advance(1.6)
+            await wait_until(lambda: guard.stop_reason is StopReason.FORBIDDEN)
+            assert session.record_frame(speech=True, idle=False) is False
+        finally:
+            await session.aclose(final=False)
+
+    asyncio.run(scenario())
+
+    attempts = stub_server.state.renew_attempts(lease_id)
+    assert len(attempts) == 1
+    assert attempts[0].status == 403
+    assert stub_server.state.renew_holds(lease_id) == 0
+
+
+def test_http_renew_stale_epoch_rejected(stub_server):
+    clock = FakeClock()
+    lease_id = unique_lease_id("staleepoch")
+    client = lease_dict(clock, lease_id, fence=1)
+    stub_server.state.register_lease(client)
+    reporter = make_reporter(stub_server)
+    stale = dataclasses.replace(HostedLease.from_dict(client), epoch=2)
+
+    async def scenario() -> None:
+        with pytest.raises(LeaseRejected) as raised:
+            await reporter.renew(stale)
+        assert raised.value.reason is StopReason.STALE_FENCE
+
+    asyncio.run(scenario())
+
+    attempts = stub_server.state.renew_attempts(lease_id)
+    assert len(attempts) == 1
+    assert attempts[0].status == 409
+    assert attempts[0].response_body is not None
+    assert attempts[0].response_body["error"]["code"] == "ERR_STALE_FENCE"
+    assert stub_server.state.renew_holds(lease_id) == 0

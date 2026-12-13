@@ -373,6 +373,14 @@ class LeaseGuard:
             return None
         return self._deadline
 
+    @property
+    def expected_expires_at_ms(self) -> int | None:
+        """Expiry the next renewal must expect: claim expiry, then the latest accepted extension."""
+        if self.lease is None:
+            return None
+        value = getattr(self.lease, "expires_at_unix_ms", None)
+        return int(value) if _is_int(value) else None
+
     def is_valid(self) -> bool:
         """Return validity without firing the stop callback."""
         if not self.enabled:
@@ -426,10 +434,26 @@ class LeaseGuard:
         if getattr(new_lease, "epoch", None) != self.lease.epoch:
             return False
         try:
-            if int(getattr(new_lease, "fence")) < int(getattr(self.lease, "fence")):
-                return False
+            new_fence = int(getattr(new_lease, "fence"))
+            current_fence = int(getattr(self.lease, "fence"))
         except (TypeError, ValueError):
             return False
+        if new_fence < current_fence:
+            return False
+        current_expires = getattr(self.lease, "expires_at_unix_ms", None)
+        if not _is_int(current_expires):
+            current_expires = None
+        new_expires = getattr(new_lease, "expires_at_unix_ms", None)
+        if not _is_int(new_expires):
+            new_expires = None
+        if current_expires is not None and new_expires is None:
+            return False
+        if current_expires is not None and new_expires is not None:
+            if int(new_expires) <= int(current_expires):
+                return False
+        elif current_expires is None and new_expires is None:
+            if new_fence <= current_fence:
+                return False
         if not getattr(new_lease, "correlation_id", "") and getattr(self.lease, "correlation_id", ""):
             new_lease = dataclasses.replace(
                 new_lease, correlation_id=self.lease.correlation_id
@@ -504,7 +528,14 @@ class IntervalReporter(Protocol):
     async def report(self, interval: MeterInterval) -> ReportOutcome:
         ...
 
-    async def renew(self, lease: HostedLease) -> HostedLease | None:
+    async def renew(
+        self,
+        lease: HostedLease,
+        *,
+        expected_expires_at_ms: int | None = None,
+        remaining_s: float | None = None,
+        clock=None,
+    ) -> HostedLease | None:
         ...
 
 
@@ -514,7 +545,14 @@ class NullReporter:
     async def report(self, interval: MeterInterval) -> ReportOutcome:
         return ReportOutcome(status="ack")
 
-    async def renew(self, lease: HostedLease) -> HostedLease | None:
+    async def renew(
+        self,
+        lease: HostedLease,
+        *,
+        expected_expires_at_ms: int | None = None,
+        remaining_s: float | None = None,
+        clock=None,
+    ) -> HostedLease | None:
         return None
 
 
@@ -544,6 +582,10 @@ class HttpServiceReporter:
         self._pending: collections.deque[MeterInterval] = collections.deque()
         self.dropped = 0
         self._lock = asyncio.Lock()
+        self._renew_lock = asyncio.Lock()
+        self._renew_cache_key: tuple[str, str] | None = None
+        self._renew_cached_lease: HostedLease | None = None
+        self._renew_cached_reason: StopReason | None = None
 
     @property
     def pending_count(self) -> int:
@@ -562,12 +604,15 @@ class HttpServiceReporter:
                 payload = b""
             return int(exc.code), payload or b""
 
-    async def _call_transport(self, method: str, url: str, headers: dict, body: bytes) -> tuple[int, bytes]:
+    async def _call_transport(
+        self, method: str, url: str, headers: dict, body: bytes, timeout: float | None = None
+    ) -> tuple[int, bytes]:
+        effective_timeout = self.timeout_s if timeout is None else float(timeout)
         if self._transport is None:
             return await asyncio.to_thread(
-                self._urllib_transport, method, url, headers, body, self.timeout_s
+                self._urllib_transport, method, url, headers, body, effective_timeout
             )
-        result = self._transport(method, url, headers, body, self.timeout_s)
+        result = self._transport(method, url, headers, body, effective_timeout)
         result = await _maybe_await(result)
         status, payload = result
         return int(status), payload
@@ -684,62 +729,155 @@ class HttpServiceReporter:
                 return ReportOutcome(status="ack")
             return await self._drain_locked(attempts_per_interval=1)
 
-    async def renew(self, lease: HostedLease) -> HostedLease | None:
+    async def renew(
+        self,
+        lease: HostedLease,
+        *,
+        expected_expires_at_ms: int | None = None,
+        remaining_s: float | None = None,
+        clock=None,
+    ) -> HostedLease | None:
+        expected = expected_expires_at_ms
+        if expected is None:
+            expected = getattr(lease, "expires_at_unix_ms", None)
+        if not _is_int(expected):
+            log.warning(
+                "hosted renew missing expected expiry lease_id=%s",
+                getattr(lease, "lease_id", ""),
+            )
+            raise LeaseRejected(
+                StopReason.STOPPED,
+                "hosted renew requires expected_expires_at_ms from the claim or the latest accepted extension",
+            )
+        expected = int(expected)
         body = json.dumps(
             {
                 "lease_id": lease.lease_id,
                 "epoch": lease.epoch,
                 "fence": lease.fence,
                 "worker_id": lease.worker_id,
+                "room": lease.room,
+                "dispatch_job_id": lease.dispatch_job_id,
+                "rate_revision": lease.rate_revision,
+                "expected_expires_at_ms": expected,
             },
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
+        payload_hash = hashlib.sha256(body).hexdigest()
+        idempotency_key = (
+            f"hosted-renew:{lease.lease_id}:{lease.epoch}:{lease.fence}:{expected}"
+        )
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
-            "Idempotency-Key": f"hosted-renew:{lease.lease_id}:{lease.epoch}:{lease.fence}",
+            "Idempotency-Key": idempotency_key,
         }
         url = f"{self.base_url}/v1/service/hosted/renew"
-        try:
-            status, response_body = await self._call_transport("POST", url, headers, body)
-        except (OSError, TimeoutError):
+        cache_key = (idempotency_key, payload_hash)
+        async with self._renew_lock:
+            if self._renew_cache_key == cache_key:
+                if self._renew_cached_reason is not None:
+                    raise LeaseRejected(self._renew_cached_reason)
+                return self._renew_cached_lease
+            clock_fn = clock if clock is not None else time.monotonic
+            budget_end: float | None = None
+            attempts = 1
+            if remaining_s is not None:
+                try:
+                    budget_end = float(clock_fn()) + max(0.0, float(remaining_s))
+                    attempts = max(1, int(self.max_attempts))
+                except (TypeError, ValueError):
+                    budget_end = None
+                    attempts = 1
+            for attempt in range(attempts):
+                timeout = self.timeout_s
+                if budget_end is not None:
+                    left_s = budget_end - float(clock_fn())
+                    if left_s <= 0:
+                        return None
+                    timeout = min(timeout, left_s)
+                status: int | None = None
+                response_body: object = b""
+                try:
+                    status, response_body = await asyncio.wait_for(
+                        self._call_transport("POST", url, headers, body, timeout=timeout),
+                        timeout=timeout,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    status = None
+                    response_body = b""
+                if status is not None and 200 <= status < 300:
+                    data = _payload_fields(_parse_json_object(response_body) or {})
+                    merged: dict = {
+                        "lease_id": lease.lease_id,
+                        "epoch": lease.epoch,
+                        "fence": lease.fence,
+                        "room": lease.room,
+                        "session_id": lease.session_id,
+                        "worker_id": lease.worker_id,
+                        "dispatch_job_id": lease.dispatch_job_id,
+                        "rate_revision": lease.rate_revision,
+                        "expires_at_unix_ms": expected,
+                    }
+                    if lease.stop_after_ms is not None:
+                        merged["stop_after_ms"] = lease.stop_after_ms
+                    merged.update(data)
+                    try:
+                        renewed_lease = HostedLease.from_dict(merged)
+                    except (ValueError, TypeError):
+                        log.warning(
+                            "hosted renew invalid lease lease_id=%s status=%s",
+                            lease.lease_id,
+                            status,
+                        )
+                    else:
+                        self._renew_cache_key = cache_key
+                        self._renew_cached_lease = renewed_lease
+                        self._renew_cached_reason = None
+                        return renewed_lease
+                elif status == 409:
+                    reason = _stop_reason_from_body(response_body)
+                    self._renew_cache_key = cache_key
+                    self._renew_cached_lease = None
+                    self._renew_cached_reason = reason
+                    raise LeaseRejected(reason)
+                elif status == 402:
+                    self._renew_cache_key = cache_key
+                    self._renew_cached_lease = None
+                    self._renew_cached_reason = StopReason.INSUFFICIENT
+                    raise LeaseRejected(StopReason.INSUFFICIENT)
+                elif status == 403:
+                    self._renew_cache_key = cache_key
+                    self._renew_cached_lease = None
+                    self._renew_cached_reason = StopReason.FORBIDDEN
+                    raise LeaseRejected(StopReason.FORBIDDEN)
+                elif status == 401:
+                    self._renew_cache_key = cache_key
+                    self._renew_cached_lease = None
+                    self._renew_cached_reason = StopReason.UNAUTHENTICATED
+                    raise LeaseRejected(StopReason.UNAUTHENTICATED)
+                elif status is not None and 400 <= status < 500 and status != 429:
+                    self._renew_cache_key = cache_key
+                    self._renew_cached_lease = None
+                    self._renew_cached_reason = StopReason.STOPPED
+                    raise LeaseRejected(StopReason.STOPPED)
+                if attempt + 1 >= attempts:
+                    break
+                delay = self.backoff_s * (2**attempt)
+                if budget_end is not None:
+                    left_s = budget_end - float(clock_fn())
+                    if left_s <= 0 or delay >= left_s:
+                        break
+                try:
+                    await self._sleep_delay(delay)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    break
             return None
-        if 200 <= status < 300:
-            data = _payload_fields(_parse_json_object(response_body) or {})
-            merged: dict = {
-                "lease_id": lease.lease_id,
-                "epoch": lease.epoch,
-                "fence": lease.fence,
-                "room": lease.room,
-                "session_id": lease.session_id,
-                "worker_id": lease.worker_id,
-                "dispatch_job_id": lease.dispatch_job_id,
-                "rate_revision": lease.rate_revision,
-            }
-            if lease.expires_at_unix_ms is not None:
-                merged["expires_at_unix_ms"] = lease.expires_at_unix_ms
-            if lease.stop_after_ms is not None:
-                merged["stop_after_ms"] = lease.stop_after_ms
-            merged.update(data)
-            try:
-                return HostedLease.from_dict(merged)
-            except (ValueError, TypeError):
-                log.warning("hosted renew invalid lease lease_id=%s status=%s", lease.lease_id, status)
-                return None
-        if status == 409:
-            raise LeaseRejected(_stop_reason_from_body(response_body))
-        if status == 402:
-            raise LeaseRejected(StopReason.INSUFFICIENT)
-        if status == 403:
-            raise LeaseRejected(StopReason.FORBIDDEN)
-        if status == 401:
-            raise LeaseRejected(StopReason.UNAUTHENTICATED)
-        if status == 429 or status >= 500:
-            return None
-        if 400 <= status < 500:
-            raise LeaseRejected(StopReason.STOPPED)
-        return None
 
 
 class IntervalAccumulator:
@@ -1025,6 +1163,31 @@ class MeteringSession:
             finally:
                 self._queue.task_done()
 
+    async def _call_renew(self, lease: HostedLease):
+        renew = getattr(self.reporter, "renew", None)
+        if not callable(renew):
+            return None
+        kwargs: dict = {}
+        try:
+            parameters = inspect.signature(renew).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        has_var_keyword = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
+        def wants(name: str) -> bool:
+            return has_var_keyword or name in parameters
+
+        if wants("expected_expires_at_ms"):
+            kwargs["expected_expires_at_ms"] = self.guard.expected_expires_at_ms
+        if wants("remaining_s"):
+            kwargs["remaining_s"] = self.guard.remaining_s()
+        if wants("clock"):
+            kwargs["clock"] = getattr(self.guard, "clock", time.monotonic)
+        return await _maybe_await(renew(lease, **kwargs))
+
     async def _watchdog_loop(self) -> None:
         last_attempt_mono: float | None = None
         while self.guard.stop_reason is None:
@@ -1038,7 +1201,7 @@ class MeteringSession:
                         renew = getattr(self.reporter, "renew", None)
                         if callable(renew):
                             try:
-                                new_lease = await _maybe_await(renew(self.guard.lease))
+                                new_lease = await self._call_renew(self.guard.lease)
                             except LeaseRejected as exc:
                                 self.guard.stop(exc.reason)
                                 break
