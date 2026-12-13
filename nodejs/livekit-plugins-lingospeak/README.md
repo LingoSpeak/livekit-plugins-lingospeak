@@ -1,13 +1,8 @@
 # @lingospeak/livekit-plugin-lingospeak (Node)
 
-Node sender for the LingoSpeak LiveKit Agents avatar plugin. It wires an
-`AgentSession`'s audio output to the remote avatar worker over the standard
-LiveKit DataStream/RPC wire protocol (`lk.audio_stream`, `lk.clear_buffer`,
-`lk.playback_started`, `lk.playback_finished`). Rendering stays in the remote
-worker: the Python package (`python/livekit-plugins-lingospeak` in this
-repository) runs the FeatherTalk engine and publishes the synchronized H264
-video and speech audio tracks. There is no private transport and no Node-side
-renderer in this package.
+LingoSpeak avatar plugin for LiveKit Agents (Node): send the agent's speech
+audio to the avatar and get a lip-synced talking avatar participant out, with
+synchronized video and speech audio tracks.
 
 Status: published to npm as
 [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak)
