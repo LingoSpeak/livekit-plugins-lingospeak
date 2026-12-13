@@ -102,6 +102,33 @@ export class LingospeakAvatarSession extends AvatarSession {
     });
   }
 
+  /**
+   * Waits for the avatar participant via the base class. On timeout, the
+   * error names the configured `destinationIdentity` and the identities the
+   * supported publishers use, since a mismatched identity is the usual cause.
+   */
+  override async waitForJoin(options?: {
+    timeout?: number | null;
+  }): Promise<void> {
+    try {
+      await super.waitForJoin(options);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.includes("timed out waiting for avatar participant")
+      ) {
+        throw new Error(
+          `${error.message}: check destinationIdentity against the publisher ` +
+            `publishing the avatar video (configured: ${this.#destinationIdentity}). ` +
+            `The Python worker publishes as lingospeak-avatar; the default ` +
+            `destinationIdentity is hosted-render-publisher.`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+
   override async start(agentSession: AgentSession, room: Room): Promise<void> {
     if (this.#started) {
       throw new Error("LingospeakAvatarSession.start() may only be called once");
