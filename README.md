@@ -5,11 +5,11 @@ lip-synced talking avatar participant out, with synchronized video and speech
 audio tracks.
 
 The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak);
-its README covers install, usage, credential rules, and why the Rust engine runs
-as a managed helper subprocess instead of an in-process extension.
+its README covers install, usage, credential rules, and how the companion
+renderer program is installed separately and selected by config.
 
-The Python package is on PyPI: install version 0.1.1 with
-`pip install livekit-plugins-lingospeak==0.1.1` — see the Install section
+The Python package is on PyPI: install version 0.1.2 with
+`pip install livekit-plugins-lingospeak==0.1.2` — see the Install section
 of the [Python package README](python/livekit-plugins-lingospeak/README.md#install).
 The same `v0.1.0` wheel from the GitHub Release, with SHA-256 verification,
 remains there as the alternative/offline path.
@@ -19,7 +19,7 @@ The Node sender package lives in
 is sender-only (rendering stays in the Python worker) and is published to
 npm as [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak):
 install it with `npm install @lingospeak/livekit-plugin-lingospeak`. Its
-README covers install, usage, the `lk.*` wire contract, and defaults.
+README covers install, usage, options, and defaults.
 
 Node `0.1.0` shipped via npm from `main`; the GitHub `v0.1.0` tag predates
 the Node package, so the next tagged cut (`v0.2.0`) will be the first tagged
