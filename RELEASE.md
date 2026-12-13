@@ -1,0 +1,284 @@
+# Releasing livekit-plugins-lingospeak
+
+Exact procedure for the next cut of this repository
+(`LingoSpeak/livekit-plugins-lingospeak`). It consolidates the only existing
+runbooks: `lingospeak-ai/docs/RELEASES.md` sections 5 and 7 (programme policy,
+read-only reference) and the install/development sections of the package
+READMEs in this repository. Anything not directly evidenced in those sources
+or in the published `v0.1.0` GitHub Release is marked `[INFERENCE]`.
+
+There is no release script and no CI workflow in this repository; every step
+below is run by hand from a clean checkout.
+
+## Artifacts in one cut
+
+| Artifact | Built from | Naming |
+| --- | --- | --- |
+| Python wheel | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>-py3-none-any.whl` |
+| Python sdist | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>.tar.gz` |
+| macOS helper tarball | `lingospeak-runtime` crate `lingospeak-avatar`, binary `lingospeak-avatar-helper` | `lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz` |
+| Node tarball `[INFERENCE]` | `nodejs/livekit-plugins-lingospeak/` via `npm pack`; attached to the GitHub Release until npm publish is unblocked (RELEASES.md §7.3: hold at tarball + GitHub Release) | `@lingospeak/livekit-plugin-lingospeak` scoped tarball name from `npm pack` |
+| `SHA256SUMS` | hashes of the exact files above | `SHA256SUMS` |
+
+`<VERSION>` is the bare SemVer string with no `v` prefix (RELEASES.md §2);
+the `v` belongs only to the tag and release name. The `v0.1.0` cut shipped
+the wheel, sdist and helper tarball with recorded sizes and SHA-256 hashes in
+its release notes; the Node package did not exist in that cut.
+
+## Version literals (one release commit)
+
+Both literals carry the same version string and are edited in the same
+release-prep commit, with no other version surface hand-edited (RELEASES.md
+§2; root README: the Node package "numbers `0.1.0` to pair with the Python
+release"):
+
+1. `python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py`
+   — `__version__ = "<VERSION>"`. This is the Python source of truth:
+   `pyproject.toml` declares `dynamic = ["version"]` and hatch reads this
+   file, so there is no literal version in `pyproject.toml`.
+2. `nodejs/livekit-plugins-lingospeak/package.json` — `"version": "<VERSION>"`.
+
+Cut rules (RELEASES.md §2): a minor release bumps `MINOR` and resets
+`PATCH` to `0` (e.g. `0.1.0` -> `0.2.0`); only minor versions are tagged.
+Corrective patch exception: if a published minor is defective, fix forward
+on the same minor line, the fix commit's `PATCH` bump becomes the release
+(`v0.1.1`), and the defective release is marked superseded (§5.7/§2).
+
+**Never reuse a tag.** Tags are never moved, deleted, or re-tagged with
+different content. `v0.1.0` in particular must never be reused.
+
+## Preflight
+
+```sh
+cd <PLUGIN>                       # fresh clone or the main checkout, on main
+git fetch origin && git checkout main && git pull --ff-only
+git status --porcelain            # must be empty
+git tag -l                        # confirm v<VERSION> does not already exist
+git rev-parse HEAD                # record as BUILD_COMMIT (after the version commit, below)
+gh release view v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak   # must fail: not yet published
+```
+
+Gates that must be green before building (RELEASES.md §5.1, §7.3; package
+README Development sections):
+
+```sh
+# Python (from the repository root, per python README "Development")
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python pytest build twine
+uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
+.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
+
+# Node (nodejs/livekit-plugins-lingospeak/)
+npm install                       # exact pins in package.json
+npm run typecheck                 # tsc --noEmit, src + tests
+npm test                          # vitest run
+npm run build                     # tsc -> dist/
+npm pack --dry-run                # tarball allowlist: dist, README.md, LICENSE (+ package.json)
+```
+
+Record the runtime commit the helper will be built from:
+`git -C <RUNTIME> rev-parse HEAD` -> `RUNTIME_COMMIT`. The `v0.1.0` notes
+record the runtime commit, the exact build command, and rustc version this
+way.
+
+## Step 1: version commit
+
+Edit exactly the two literals above to `<VERSION>`, run the gates again,
+and commit on `main` as the release-prep commit. That commit is
+`BUILD_COMMIT`. Nothing is built before this commit exists, and nothing is
+rebuilt after tagging.
+
+## Step 2: Python wheel + sdist (temp venv, from BUILD_COMMIT)
+
+Per RELEASES.md §5.3, with `uv` venvs as in the Python README:
+
+```sh
+BUILD_VENV="$(mktemp -d)/venv"
+uv venv --python 3.12 "$BUILD_VENV"
+uv pip install --python "$BUILD_VENV/bin/python" build twine
+cd python/livekit-plugins-lingospeak
+"$BUILD_VENV/bin/python" -m build --outdir dist   # wheel + sdist; version dynamic from version.py via hatch
+"$BUILD_VENV/bin/twine" check dist/*
+```
+
+Contents proof (must hold before hashing): the wheel contains
+`livekit/plugins/lingospeak/` plus the license file under `.dist-info/`;
+the sdist contains `livekit/`, `LICENSE` and `README.md` at its root
+(`pyproject.toml` `[tool.hatch.build.targets.sdist] include`). List both
+and eyeball them:
+
+```sh
+"$BUILD_VENV/bin/python" -c "import zipfile; print('\n'.join(zipfile.ZipFile('dist/livekit_plugins_lingospeak-<VERSION>-py3-none-any.whl').namelist()))"
+tar -tzf dist/livekit_plugins_lingospeak-<VERSION>.tar.gz
+```
+
+Clean-install verification in a second temp venv (RELEASES.md §5.4,
+wheel only, never the sdist):
+
+```sh
+VERIFY_VENV="$(mktemp -d)/venv"
+uv venv --python 3.12 "$VERIFY_VENV"
+uv pip install --python "$VERIFY_VENV/bin/python" python/livekit-plugins-lingospeak/dist/livekit_plugins_lingospeak-<VERSION>-py3-none-any.whl
+"$VERIFY_VENV/bin/python" -c "import livekit.plugins.lingospeak; print(livekit.plugins.lingospeak.__version__)"
+```
+
+Expected: the import succeeds and prints `<VERSION>`. Any failure stops
+the release: fix forward on `main`, new version commit, restart here.
+Never edit `dist/` by hand. The optional live-SFU smoke
+(`tests/live_integration.py`, Python README Development) needs
+server-minted credentials by name via Fort (`LIVEKIT_URL`,
+`LSW_LIVEKIT_AGENT_API_KEY`, `LSW_LIVEKIT_AGENT_API_SECRET`,
+`LSW_LIVEKIT_API_KEY`, `LSW_LIVEKIT_API_SECRET`); values are never printed
+`[INFERENCE: RELEASES.md §5.4 describes a scaffolded smoke module behind the
+same Fort-name pattern; the concrete entry point is the README's
+`live_integration.py`]`.
+
+## Step 3: Node tarball (temp consumer proof)
+
+```sh
+cd nodejs/livekit-plugins-lingospeak
+npm pack --dry-run                # file list must be dist + package.json + README.md + LICENSE only; a leak fails the release
+npm pack                          # produces the scoped .tgz in this directory
+mkdir -p /tmp/node-consumer && cd /tmp/node-consumer
+npm init -y && npm install <PLUGIN>/nodejs/livekit-plugins-lingospeak/lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz
+node -e "import('@lingospeak/livekit-plugin-lingospeak').then(() => console.log('import ok'))"
+```
+
+(Pattern from RELEASES.md §7.3 steps 2-3, paths adjusted to this
+repository's `nodejs/` layout; npm derives the tarball filename
+`lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz` from the scoped name.) Note `package.json` is currently
+`"private": true`; removing that flag is part of the npm-publish step
+below, not of the GitHub-Release step `[INFERENCE: npm refuses to publish a
+private package]`.
+
+## Step 4: helper tarball (macOS universal, from RUNTIME_COMMIT)
+
+The helper source is `crates/lingospeak-avatar/src/bin/lingospeak-avatar-helper.rs`
+in `lingospeak-runtime` (length-prefixed stdio subprocess protocol; the
+Python package never downloads or embeds it, per the Python README). The
+`v0.1.0` tarball contains a single universal (arm64 + x86_64) binary,
+lipo-merged from separately built `aarch64-apple-darwin` and
+`x86_64-apple-darwin` release binaries.
+
+```sh
+cd <RUNTIME>                      # lingospeak-runtime checkout
+git fetch origin && git checkout main && git pull --ff-only
+git rev-parse HEAD                # must equal recorded RUNTIME_COMMIT
+rustup target add aarch64-apple-darwin x86_64-apple-darwin   # [INFERENCE: target installs not recorded for v0.1.0]
+CARGO_TARGET_DIR="$(mktemp -d)" cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --target aarch64-apple-darwin
+CARGO_TARGET_DIR=... cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --target x86_64-apple-darwin
+```
+
+`[INFERENCE: the per-target `--target` flags and a dedicated
+`CARGO_TARGET_DIR` are reconstructed from the v0.1.0 notes, which record the
+plain `cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper`
+command, `CARGO_TARGET_DIR=/tmp/ls-release-cargo-target`, and the two slice
+names; the exact historical shell history is not recorded.] Then merge and
+pack:
+
+```sh
+STAGE="$(mktemp -d)"
+lipo -create \
+  "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/lingospeak-avatar-helper" \
+  "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/lingospeak-avatar-helper" \
+  -output "$STAGE/lingospeak-avatar-helper"
+lipo -archs "$STAGE/lingospeak-avatar-helper"          # must list both: arm64 x86_64
+shasum -a 256 "$STAGE/lingospeak-avatar-helper"       # record: binary SHA-256 (v0.1.0 notes record this)
+tar -czf lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz -C "$STAGE" lingospeak-avatar-helper
+tar -tzf lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz   # exactly one entry: lingospeak-avatar-helper
+```
+
+macOS only: speech rendering requires the Core ML loader, so the helper
+renders speech on Apple platforms (Python README platform note). No Linux
+helper is shipped until a portable loader lands.
+
+## Step 5: hash recording
+
+Hash the exact files that will be attached — never rebuild after this point
+(RELEASES.md §5.3/§5.5):
+
+```sh
+cd python/livekit-plugins-lingospeak
+shasum -a 256 dist/* <path-to>/lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz \
+  <path-to>/lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz | tee SHA256SUMS
+```
+
+`[INFERENCE: extending the §5.3 `shasum dist/* | tee SHA256SUMS` recipe to the
+helper and Node tarballs; v0.1.0 recorded all three hashes (and the inner
+binary hash) in its release notes instead of shipping a SHA256SUMS asset.]`
+Record alongside: `BUILD_COMMIT`, `RUNTIME_COMMIT`, the helper binary
+SHA-256 from Step 4, and each artifact's byte size.
+
+## Step 6: tag and GitHub Release
+
+```sh
+git tag -a v<VERSION> -m "livekit-plugins-lingospeak v<VERSION>" "$BUILD_COMMIT"
+git push origin main v<VERSION>
+gh release create v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak \
+  --title "livekit-plugins-lingospeak v<VERSION>" \
+  --notes-file release-notes-v<VERSION>.md \
+  python/livekit-plugins-lingospeak/dist/* \
+  lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz \
+  lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz SHA256SUMS
+gh release view v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak --json tagName,assets,targetCommitish
+```
+
+Tag form: the published `v0.1.0` is an annotated tag (tag object at the
+release commit) even though RELEASES.md §5.5 shows a bare `git tag`; this
+runbook follows the `v0.1.0` precedent. Release notes must contain
+(RELEASES.md §6): changes since the previous tag; artifact names, sizes
+and SHA-256 for every asset (including the inner helper binary hash);
+`BUILD_COMMIT` and `RUNTIME_COMMIT`; platforms/slices (e.g. "macOS, arm64 +
+x86_64 helper") and known non-goals; a Supersedes line if this replaces a
+defective release. After creating the release, re-download one asset and
+re-hash it against `SHA256SUMS` before announcing (RELEASES.md §5.5). If
+release creation fails after the tag is pushed, do not move or delete the
+tag; fix the release creation instead `[INFERENCE]`.
+
+## Step 7: PyPI publish (gated — token does not exist yet)
+
+PyPI is optional and gated on the owner creating the PyPI account/project
+and storing `PYPI_API_TOKEN` in Fort (name only; it has not been
+provisioned yet). Until then the GitHub Release is the complete release —
+installable from its assets — and the tag must not be blocked on PyPI
+setup (RELEASES.md §5.6). When the token exists, upload the recorded
+assets with no rebuild:
+
+```sh
+fort run --repo lingospeak-web --env prod --keys PYPI_API_TOKEN --mode env -- \
+  sh -c 'TWINE_USERNAME=__token__ TWINE_PASSWORD="$PYPI_API_TOKEN" \
+         "$BUILD_VENV/bin/twine" upload dist/*'
+```
+
+(Verbatim pattern from RELEASES.md §5.6, path-adjusted.) Then verify from a
+clean venv: `pip install livekit-plugins-lingospeak==<VERSION>` and import
+prints `<VERSION>`.
+
+## Step 8: npm publish (gated — token does not exist yet)
+
+npm publish is gated the same way: `NPM_TOKEN` must exist in Fort
+(owner-provisioned at publish time; name only, never value — RELEASES.md
+§7.3 step 5). Until then, hold at the tarball attached to the GitHub
+Release. When the token exists: remove `"private": true` from
+`package.json` in the release commit `[INFERENCE: npm refuses private
+packages]`, confirm the scoped name `@lingospeak/livekit-plugin-lingospeak`
+(§7.1 preferred path; already the name in `package.json`), then publish the
+recorded tarball:
+
+```sh
+fort run --repo lingospeak-web --env prod --keys NPM_TOKEN --mode env -- \
+  sh -c 'NODE_AUTH_TOKEN="$NPM_TOKEN" npm publish --access public <tarball>'
+```
+
+`[INFERENCE: the `NODE_AUTH_TOKEN` mapping and publishing the packed tarball
+directly; RELEASES.md §7.3 shows bare `npm publish --access public` behind
+the Fort gate without naming the env mapping.]` Verify with a clean
+consumer install from the registry. Never publish under both the scoped
+and unscoped names.
+
+## Step 9: corrective releases
+
+Defective release -> fix forward on `main`, bump `PATCH` in both literals
+(`version.py` and `package.json`), rerun Steps 1-8 as the next `vX.Y.Z`.
+The defective release stays published, gains a "superseded by" line, and
+its tag is never moved (RELEASES.md §5.7, §2).

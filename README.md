@@ -7,9 +7,11 @@ The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugin
 its README covers install, usage, credential rules, and why the Rust engine runs
 as a managed helper subprocess instead of an in-process extension.
 
-```sh
-pip install livekit-plugins-lingospeak
-```
+The Python package is **not on PyPI yet**: install the `v0.1.0` wheel from
+the GitHub Release with SHA-256 verification first — see the Install section
+of the [Python package README](python/livekit-plugins-lingospeak/README.md#install).
+A bare `pip install livekit-plugins-lingospeak` will not find it until PyPI
+publication, gated on the `PYPI_API_TOKEN` Fort secret (see `RELEASE.md`).
 
 The Node sender package lives in
 [`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak). It
