@@ -15,6 +15,17 @@ from .avatar import (
     LingospeakVideoGenerator,
     run_avatar_worker,
 )
+from .metering import (
+    HostedLease,
+    HttpServiceReporter,
+    IntervalReporter,
+    LeaseGuard,
+    MeterInterval,
+    MeteringSession,
+    NullReporter,
+    ReportOutcome,
+    StopReason,
+)
 
 from .version import __version__
 
@@ -23,8 +34,17 @@ AvatarSession = LingospeakAvatarSession
 __all__ = [
     "AvatarSession",
     "AvatarWorker",
+    "HostedLease",
+    "HttpServiceReporter",
+    "IntervalReporter",
+    "LeaseGuard",
     "LingospeakAvatarConfig",
     "LingospeakAvatarSession",
     "LingospeakVideoGenerator",
+    "MeterInterval",
+    "MeteringSession",
+    "NullReporter",
+    "ReportOutcome",
+    "StopReason",
     "run_avatar_worker",
 ]

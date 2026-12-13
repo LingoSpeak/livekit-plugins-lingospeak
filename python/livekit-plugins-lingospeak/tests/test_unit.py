@@ -18,9 +18,12 @@ from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
 from livekit.plugins.lingospeak import (
+    HttpServiceReporter,
+    LeaseGuard,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
     LingospeakVideoGenerator,
+    MeteringSession,
 )
 from livekit.plugins.lingospeak._engine import EngineError, EngineFrame, SubprocessEngine
 from livekit.plugins.lingospeak._resample import Resampler, float_to_int16_bytes
@@ -303,3 +306,558 @@ def test_subprocess_engine_refuses_a_binary_that_exits_before_ready():
 
     with pytest.raises(EngineError, match="cannot start"):
         SubprocessEngine("/nonexistent/lingospeak-avatar-helper", "unused.lsavatar")
+
+
+import inspect
+
+from livekit.plugins.lingospeak import HostedLease, ReportOutcome
+
+
+class RecordingReporter:
+    """Records reported intervals and acks every report and renewal."""
+
+    def __init__(self) -> None:
+        self.intervals = []
+        self.raw_reports = []
+        self.renewals = []
+        self.calls = []
+
+    def _ack(self):
+        for kwargs in ({"accepted": True}, {"ok": True}, {"status": "accepted"}):
+            try:
+                return ReportOutcome(**kwargs)
+            except Exception:
+                continue
+        mapping = {
+            "accepted": True,
+            "ok": True,
+            "success": True,
+            "delivered": True,
+            "acknowledged": True,
+            "acked": True,
+            "status": "accepted",
+            "outcome": "accepted",
+            "result": "accepted",
+            "charged_mc": 0,
+            "charge_mc": 0,
+            "cost_mc": 0,
+            "balance_mc": 10**12,
+            "remaining_mc": 10**12,
+            "remaining_balance_mc": 10**12,
+            "balance": 10**12,
+            "lease_id": "lease-test-1",
+            "epoch": 1,
+            "fence": 1,
+            "expires_at_unix_ms": 4102444800000,
+            "stop_after_ms": 3600000,
+        }
+        kwargs = {}
+        try:
+            parameters = inspect.signature(ReportOutcome).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        for name, parameter in parameters.items():
+            if parameter.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                continue
+            if name in mapping:
+                kwargs[name] = mapping[name]
+            elif parameter.default is inspect.Parameter.empty:
+                kwargs[name] = 0
+        try:
+            return ReportOutcome(**kwargs)
+        except Exception:
+            pass
+        lease = SimpleNamespace(**mapping)
+        return SimpleNamespace(
+            **mapping,
+            lease=lease,
+            room="room-test",
+            session_id="session-test",
+            worker_id="worker-test",
+            dispatch_job_id="job-test",
+            rate_revision=1,
+        )
+
+    def _envelope(self, value):
+        if isinstance(value, dict):
+            for key in ("interval", "envelope", "body", "payload"):
+                nested = self._envelope(value.get(key)) if key in value else None
+                if nested is not None:
+                    return nested
+            return dict(value)
+        for name in ("to_dict", "as_dict", "dict"):
+            method = getattr(value, name, None)
+            if callable(method):
+                try:
+                    result = method()
+                except Exception:
+                    continue
+                if isinstance(result, dict):
+                    return result
+        for name in ("envelope", "body", "interval"):
+            attr = getattr(value, name, None)
+            if isinstance(attr, dict):
+                return dict(attr)
+        asdict = getattr(value, "_asdict", None)
+        if callable(asdict):
+            try:
+                result = asdict()
+            except Exception:
+                result = None
+            if isinstance(result, dict):
+                return result
+        fields = (
+            "lease_id",
+            "epoch",
+            "fence",
+            "seq",
+            "served_ms",
+            "speaking_ms",
+            "worker_id",
+            "room",
+            "dispatch_job_id",
+            "rate_revision",
+            "occurred_at_ms",
+            "monotonic_ms",
+            "final",
+            "charged_mc",
+        )
+        collected = {name: getattr(value, name) for name in fields if hasattr(value, name)}
+        if collected:
+            return collected
+        try:
+            values = vars(value)
+        except TypeError:
+            return None
+        if isinstance(values, dict) and values:
+            return dict(values)
+        return None
+
+    def _record(self, name, args, kwargs):
+        self.calls.append((name, args, kwargs))
+        if name == "report":
+            self.raw_reports.append((args, kwargs))
+        if name in ("renew", "renew_lease"):
+            self.renewals.append((args, kwargs))
+        candidates = list(args) + list(kwargs.values())
+        for candidate in candidates:
+            envelope = self._envelope(candidate)
+            if envelope is not None and ("served_ms" in envelope or "seq" in envelope):
+                self.intervals.append(envelope)
+                break
+
+    async def report(self, *args, **kwargs):
+        self._record("report", args, kwargs)
+        return self._ack()
+
+    async def renew(self, *args, **kwargs):
+        self._record("renew", args, kwargs)
+        return self._ack()
+
+    async def renew_lease(self, *args, **kwargs):
+        self._record("renew_lease", args, kwargs)
+        return self._ack()
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        async def _recorded_call(*args, **kwargs):
+            self._record(name, args, kwargs)
+            return self._ack()
+
+        return _recorded_call
+
+
+class TestHostedMetering:
+    """Hosted metering integration against a fake engine and a recording reporter."""
+
+    @staticmethod
+    def _clear_env(monkeypatch) -> None:
+        for name in (
+            "LINGOSPEAK_HOSTED_BILLING",
+            "LINGOSPEAK_HOSTED_LEASE_JSON",
+            "LINGOSPEAK_BILLING_SERVICE_URL",
+            "LINGOSPEAK_SERVICE_TOKEN",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+    @staticmethod
+    def _lease_dict(**overrides):
+        payload = {
+            "lease_id": "lease-test-1",
+            "epoch": 1,
+            "fence": 1,
+            "room": "room-test",
+            "session_id": "session-test",
+            "worker_id": "worker-test",
+            "dispatch_job_id": "job-test",
+            "rate_revision": 1,
+            "expires_at_unix_ms": 4102444800000,
+            "stop_after_ms": 60000,
+        }
+        payload.update(overrides)
+        return payload
+
+    @staticmethod
+    def _lease(**overrides) -> HostedLease:
+        return HostedLease.from_dict(TestHostedMetering._lease_dict(**overrides))
+
+    @staticmethod
+    def _metered_generator(fake, reporter, **config_overrides):
+        config_overrides.setdefault("fps", 50.0)
+        config_overrides.setdefault("interval_reporter", reporter)
+        config = LingospeakAvatarConfig(
+            avatar_package="unused",
+            hosted_billing=True,
+            **config_overrides,
+        )
+        return LingospeakVideoGenerator(config, engine=fake)
+
+    @staticmethod
+    def _stat(session, name):
+        stats = getattr(session, "stats", None)
+        if isinstance(stats, dict):
+            return stats.get(name)
+        if stats is not None:
+            return getattr(stats, name, None)
+        return getattr(session, name, None)
+
+    @staticmethod
+    def _value_from(source, names, scale=1.0):
+        if source is None:
+            return None
+        for name in names:
+            if isinstance(source, dict):
+                if name in source:
+                    return source[name] * scale
+            elif hasattr(source, name):
+                return getattr(source, name) * scale
+        return None
+
+    @staticmethod
+    def _total_served_s(session):
+        direct = TestHostedMetering._value_from(
+            session, ("total_served_s", "served_s")
+        )
+        if direct is not None:
+            return direct
+        from_stats = TestHostedMetering._value_from(
+            getattr(session, "stats", None),
+            ("total_served_s", "served_s", "total_served_seconds"),
+        )
+        if from_stats is not None:
+            return from_stats
+        from_stats_ms = TestHostedMetering._value_from(
+            getattr(session, "stats", None), ("total_served_ms", "served_ms")
+        )
+        if from_stats_ms is not None:
+            return from_stats_ms / 1000.0
+        for attr in ("accumulator", "_accumulator"):
+            accumulator = getattr(session, attr, None)
+            found = TestHostedMetering._value_from(
+                accumulator, ("total_served_s", "served_s", "total_served_seconds")
+            )
+            if found is not None:
+                return found
+            found_ms = TestHostedMetering._value_from(
+                accumulator, ("total_served_ms", "served_ms")
+            )
+            if found_ms is not None:
+                return found_ms / 1000.0
+        return None
+
+    def test_default_config_has_no_metering_and_flow_unchanged(self, monkeypatch):
+        self._clear_env(monkeypatch)
+
+        async def scenario() -> None:
+            fake = FakeEngine()
+            gen = make_generator(fake)
+            try:
+                assert gen.metering is None
+                assert gen.stats["lease_stops"] == 0
+                assert gen.stats["lease_dropped_audio"] == 0
+                for frame in tone_frames(24000, 1.0):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+                items = await collect_until_segment_end(gen.__aiter__())
+                videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+                assert len(videos) == 25
+                assert isinstance(items[-1], AudioSegmentEnd)
+                assert items[-1].interrupted is False
+            finally:
+                await gen.aclose()
+
+        asyncio.run(scenario())
+
+    def test_metered_segment_reports_intervals_without_charged_mc(self, monkeypatch):
+        self._clear_env(monkeypatch)
+
+        async def scenario() -> None:
+            fake = FakeEngine()
+            reporter = RecordingReporter()
+            gen = self._metered_generator(
+                fake,
+                reporter,
+                hosted_lease=self._lease(),
+                meter_report_interval_s=0.2,
+            )
+            agen = gen.__aiter__()
+            try:
+                for frame in tone_frames(24000, 1.0):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+                items = await collect_until_segment_end(agen)
+                assert isinstance(items[-1], AudioSegmentEnd)
+                assert items[-1].interrupted is False
+            finally:
+                await aclose_quietly(agen)
+                await gen.aclose()
+            assert gen.metering is not None
+            emitted = self._stat(gen.metering, "intervals_emitted")
+            assert len(reporter.intervals) >= 1
+            assert emitted is None or emitted >= 1
+            total_served = sum(env.get("served_ms") or 0 for env in reporter.intervals)
+            assert total_served > 0
+            for env in reporter.intervals:
+                assert (env.get("speaking_ms") or 0) <= (env.get("served_ms") or 0)
+                assert env.get("charged_mc") is None
+            seqs = [env["seq"] for env in reporter.intervals if "seq" in env]
+            if seqs:
+                assert seqs[0] == 1
+                assert all(
+                    later - earlier == 1
+                    for earlier, later in zip(seqs, seqs[1:])
+                )
+
+        asyncio.run(scenario())
+
+    def test_billing_without_lease_fails_at_construction(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        with pytest.raises(RuntimeError, match="no hosted lease"):
+            self._metered_generator(
+                FakeEngine(),
+                RecordingReporter(),
+                hosted_lease=None,
+                meter_report_interval_s=0.2,
+            )
+
+        async def scenario() -> None:
+            fake = FakeEngine()
+            reporter = RecordingReporter()
+            session = MeteringSession(LeaseGuard(None, enabled=True), reporter)
+            config = LingospeakAvatarConfig(
+                avatar_package="unused", fps=50.0, hosted_billing=True
+            )
+            gen = LingospeakVideoGenerator(config, engine=fake, metering=session)
+            try:
+                assert gen.metering is not None
+                assert gen.metering.enabled
+                for frame in tone_frames(24000, 1.0):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+                async def drain():
+                    return [item async for item in gen.__aiter__()]
+
+                items = await asyncio.wait_for(drain(), timeout=2)
+                assert items == []
+                assert len(fake.pending) == 0
+                assert fake.pump_frames() == []
+                assert reporter.intervals == []
+            finally:
+                await gen.aclose()
+
+        asyncio.run(scenario())
+
+    def test_generator_construction_failure_spawns_no_engine(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        spawns = []
+
+        def counting_create_engine(_config):
+            spawns.append(1)
+            return FakeEngine()
+
+        monkeypatch.setattr(
+            LingospeakAvatarConfig, "create_engine", counting_create_engine
+        )
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            LingospeakVideoGenerator(config)
+        assert spawns == []
+
+    def test_validate_treats_passed_stop_after_as_expired(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        for stop_after_ms in (0, -5):
+            config = LingospeakAvatarConfig(
+                avatar_package="unused",
+                hosted_lease=self._lease(stop_after_ms=stop_after_ms),
+                interval_reporter=RecordingReporter(),
+            )
+            with pytest.raises(RuntimeError, match="already expired"):
+                config.validate_hosted_start()
+
+    def test_expiry_mid_stream_ends_iteration_without_hanging(self, monkeypatch):
+        self._clear_env(monkeypatch)
+
+        async def scenario() -> None:
+            fake = FakeEngine()
+            reporter = RecordingReporter()
+            gen = self._metered_generator(
+                fake,
+                reporter,
+                fps=1000.0,
+                hosted_lease=self._lease(stop_after_ms=1),
+                meter_report_interval_s=5.0,
+            )
+            try:
+                for frame in tone_frames(24000, 1.0):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+                async def drain():
+                    return [item async for item in gen.__aiter__()]
+
+                items = await asyncio.wait_for(drain(), timeout=5)
+                assert isinstance(items, list)
+                assert (
+                    gen.stats["lease_stops"] >= 1
+                    or gen.stats["lease_dropped_audio"] >= 1
+                )
+                for env in reporter.intervals:
+                    assert (env.get("speaking_ms") or 0) <= (env.get("served_ms") or 0)
+            finally:
+                await gen.aclose()
+
+        asyncio.run(scenario())
+
+    def test_interruption_queued_frames_are_not_counted(self, monkeypatch):
+        self._clear_env(monkeypatch)
+
+        async def scenario() -> None:
+            fake = FakeEngine()
+            reporter = RecordingReporter()
+            gen = self._metered_generator(
+                fake,
+                reporter,
+                fps=1000.0,
+                hosted_lease=self._lease(),
+                meter_report_interval_s=5.0,
+            )
+            agen = gen.__aiter__()
+            try:
+                for frame in tone_frames(24000, 1.0):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+                for _ in range(6):
+                    await agen.__anext__()
+                gen.clear_buffer()
+            finally:
+                await aclose_quietly(agen)
+                await gen.aclose()
+            total_served = self._total_served_s(gen.metering)
+            if total_served is None:
+                total_served = (
+                    sum(env.get("served_ms") or 0 for env in reporter.intervals)
+                    / 1000.0
+                )
+            expected = gen.stats["frames_yielded"] * 0.04
+            assert total_served <= expected + 0.04
+            assert total_served >= expected - 0.04
+            assert total_served < 0.5
+
+        asyncio.run(scenario())
+
+    def test_hosted_billing_env_kill_switch_and_start_validation(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        config = LingospeakAvatarConfig(avatar_package="unused", hosted_billing=True)
+        monkeypatch.setenv("LINGOSPEAK_HOSTED_BILLING", "off")
+        assert config.hosted_billing_enabled() is False
+        config.validate_hosted_start()
+        monkeypatch.setenv("LINGOSPEAK_HOSTED_BILLING", "on")
+        assert config.hosted_billing_enabled() is True
+        with pytest.raises(RuntimeError, match="no hosted lease"):
+            config.validate_hosted_start()
+        monkeypatch.delenv("LINGOSPEAK_HOSTED_BILLING")
+        leased = LingospeakAvatarConfig(
+            avatar_package="unused",
+            hosted_lease=self._lease(),
+            interval_reporter=RecordingReporter(),
+        )
+        assert leased.hosted_billing_enabled() is True
+        leased.validate_hosted_start()
+        expired = LingospeakAvatarConfig(
+            avatar_package="unused",
+            hosted_lease=self._lease(expires_at_unix_ms=1),
+        )
+        with pytest.raises(RuntimeError, match="already expired"):
+            expired.validate_hosted_start()
+
+    def test_enabled_without_reporter_or_service_env_fails_loudly(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.validate_hosted_start()
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.create_metering_session()
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            LingospeakVideoGenerator(config, engine=FakeEngine())
+
+    def test_enabled_with_service_env_pair_builds_http_reporter(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("LINGOSPEAK_BILLING_SERVICE_URL", "https://service.test")
+        monkeypatch.setenv("LINGOSPEAK_SERVICE_TOKEN", "synthetic-token-for-test")
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        config.validate_hosted_start()
+        session = config.create_metering_session()
+        assert session is not None
+        assert isinstance(session.reporter, HttpServiceReporter)
+
+    def test_partial_service_env_fails_loudly(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("LINGOSPEAK_BILLING_SERVICE_URL", "https://service.test")
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.validate_hosted_start()
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.create_metering_session()
+
+    def test_disabled_with_lease_and_no_reporter_stays_noop(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("LINGOSPEAK_HOSTED_BILLING", "off")
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        config.validate_hosted_start()
+        assert config.create_metering_session() is None
+
+    def test_resolved_hosted_lease_env_json_and_invalid_json(self, monkeypatch):
+        import json
+
+        self._clear_env(monkeypatch)
+        config = LingospeakAvatarConfig(avatar_package="unused")
+        assert config.resolved_hosted_lease() is None
+        monkeypatch.setenv(
+            "LINGOSPEAK_HOSTED_LEASE_JSON", json.dumps(self._lease_dict())
+        )
+        lease = config.resolved_hosted_lease()
+        assert lease is not None
+        assert lease.lease_id == "lease-test-1"
+        assert config.hosted_billing_enabled() is True
+        monkeypatch.setenv("LINGOSPEAK_HOSTED_LEASE_JSON", "{not json")
+        with pytest.raises(ValueError):
+            config.resolved_hosted_lease()
+        monkeypatch.setenv("LINGOSPEAK_HOSTED_LEASE_JSON", "{}")
+        with pytest.raises(ValueError):
+            config.resolved_hosted_lease()

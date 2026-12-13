@@ -40,6 +40,7 @@ this package hardcodes a path or a credential, and no token value is ever logged
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -63,12 +64,26 @@ from livekit.agents.voice.avatar import (
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
 
 from ._engine import Engine, EngineError, SubprocessEngine
+from .metering import (
+    HostedLease,
+    HttpServiceReporter,
+    IntervalReporter,
+    LeaseGuard,
+    MeteringSession,
+)
 from ._resample import Resampler, float_to_int16_bytes, int16_to_float
 
 if TYPE_CHECKING:
     from livekit.agents.voice.agent_session import AgentSession
 
 log = logging.getLogger("livekit.plugins.lingospeak")
+
+_REPORTER_NOT_CONFIGURED = (
+    "hosted billing is enabled but no metering reporter is configured: set "
+    "LingospeakAvatarConfig.interval_reporter or the "
+    "LINGOSPEAK_BILLING_SERVICE_URL and LINGOSPEAK_SERVICE_TOKEN environment "
+    "variables. Refusing to discard usage reports."
+)
 
 FRAME_SECONDS = 0.04
 OUTPUT_AUDIO_RATE = 48000
@@ -85,6 +100,10 @@ class LingospeakAvatarConfig:
     engine and the published tracks: 512x512 video at 25 fps (the engine's frame period
     is 40 ms), one 48 kHz audio track, H264 video, and a pending-frame queue bounded at
     five seconds of frames, oldest dropped first.
+
+    Hosted billing is off unless `hosted_billing` is set, a hosted lease is
+    supplied, or `LINGOSPEAK_HOSTED_BILLING` forces it on. The lease and the
+    interval reporter are metering inputs only and carry no room credential.
     """
 
     avatar_package: str | Path = ""
@@ -101,6 +120,10 @@ class LingospeakAvatarConfig:
     audio_channels: int = 1
     codec: str = "h264"
     max_queued_frames: int = 125
+    hosted_billing: bool = False
+    hosted_lease: HostedLease | None = None
+    interval_reporter: IntervalReporter | None = None
+    meter_report_interval_s: float = 5.0
 
     def resolved_url(self) -> str | None:
         """The worker room URL from config, or the `LIVEKIT_URL` environment name."""
@@ -113,6 +136,108 @@ class LingospeakAvatarConfig:
         logged by this package.
         """
         return self.token or os.environ.get("LIVEKIT_TOKEN")
+
+    def resolved_hosted_lease(self) -> HostedLease | None:
+        """The configured lease, or the lease JSON in `LINGOSPEAK_HOSTED_LEASE_JSON`.
+
+        An invalid environment lease is a misconfiguration and raises instead of
+        silently falling back to unbilled media.
+        """
+        if self.hosted_lease is not None:
+            return self.hosted_lease
+        raw = os.environ.get("LINGOSPEAK_HOSTED_LEASE_JSON")
+        if not raw:
+            return None
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("LINGOSPEAK_HOSTED_LEASE_JSON is not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("LINGOSPEAK_HOSTED_LEASE_JSON must be a JSON object")
+        try:
+            return HostedLease.from_dict(payload)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(
+                "LINGOSPEAK_HOSTED_LEASE_JSON is not a valid hosted lease"
+            ) from exc
+
+    def hosted_billing_enabled(self) -> bool:
+        """Whether hosted metering applies.
+
+        `LINGOSPEAK_HOSTED_BILLING=off` is a kill switch and `=on` forces
+        billing on. Otherwise the config flag or a resolved lease enables it.
+        """
+        setting = (os.environ.get("LINGOSPEAK_HOSTED_BILLING") or "").strip().lower()
+        if setting == "off":
+            return False
+        if setting == "on":
+            return True
+        return bool(self.hosted_billing or self.resolved_hosted_lease() is not None)
+
+    def validate_hosted_start(self) -> None:
+        """Fails before any media when hosted billing is on without a live lease."""
+        if not self.hosted_billing_enabled():
+            return
+        lease = self.resolved_hosted_lease()
+        if lease is None:
+            raise RuntimeError(
+                "hosted billing is enabled but no hosted lease was provided: "
+                "media will not start"
+            )
+        expires = getattr(lease, "expires_at_unix_ms", None)
+        if expires is not None and expires <= time.time() * 1000:
+            raise RuntimeError("hosted lease already expired: media will not start")
+        stop_after = getattr(lease, "stop_after_ms", None)
+        if stop_after is not None and stop_after <= 0:
+            raise RuntimeError("hosted lease already expired: media will not start")
+        if not self._reporter_configured():
+            raise RuntimeError(_REPORTER_NOT_CONFIGURED)
+
+    def _reporter_configured(self) -> bool:
+        """True when an injected reporter or the service env pair is present."""
+        if self.interval_reporter is not None:
+            return True
+        return bool(
+            os.environ.get("LINGOSPEAK_BILLING_SERVICE_URL")
+            and os.environ.get("LINGOSPEAK_SERVICE_TOKEN")
+        )
+
+    def create_metering_session(self) -> MeteringSession | None:
+        """Builds the hosted metering session for this config, or `None` when off."""
+        if not self.hosted_billing_enabled():
+            return None
+        lease = self.resolved_hosted_lease()
+        reporter = self.interval_reporter
+        if reporter is None:
+            service_url = os.environ.get("LINGOSPEAK_BILLING_SERVICE_URL")
+            service_token = os.environ.get("LINGOSPEAK_SERVICE_TOKEN")
+            if service_url and service_token:
+                reporter = HttpServiceReporter(service_url, service_token)
+            else:
+                raise RuntimeError(_REPORTER_NOT_CONFIGURED)
+        if lease is not None and not getattr(lease, "worker_id", None):
+            lease = replace(lease, worker_id=self.identity)
+
+        def _on_stop(*args, **kwargs) -> None:
+            candidate = kwargs.get("reason")
+            if candidate is None and args:
+                candidate = args[0]
+            reason = getattr(candidate, "stop_reason", candidate)
+            reason = getattr(reason, "value", reason)
+            lease_id = getattr(lease, "lease_id", None) if lease is not None else None
+            log.warning(
+                "hosted metering stopped: reason=%s lease_id=%s", reason, lease_id
+            )
+
+        guard = LeaseGuard(lease, enabled=True)
+        return MeteringSession(
+            guard,
+            reporter,
+            report_interval_s=self.meter_report_interval_s,
+            on_stop=_on_stop,
+        )
 
     def resolved_helper(self) -> Path:
         """The helper binary path from config, `LINGOSPEAK_HELPER_BIN`, or PATH."""
@@ -170,8 +295,19 @@ class LingospeakVideoGenerator(VideoGenerator):
     frames while no reply is open, and ends each segment right after its last frame.
     """
 
-    def __init__(self, config: LingospeakAvatarConfig, *, engine: Engine | None = None) -> None:
+    def __init__(
+        self,
+        config: LingospeakAvatarConfig,
+        *,
+        engine: Engine | None = None,
+        metering: MeteringSession | None = None,
+    ) -> None:
         self._config = config
+        if metering is not None:
+            self.metering = metering
+        else:
+            config.validate_hosted_start()
+            self.metering = config.create_metering_session()
         self._engine = engine if engine is not None else config.create_engine()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
         self._closed = False
@@ -185,6 +321,8 @@ class LingospeakVideoGenerator(VideoGenerator):
             "engine_errors": 0,
             "audio_frames_yielded": 0,
             "audio_samples_yielded": 0,
+            "lease_stops": 0,
+            "lease_dropped_audio": 0,
         }
         self._inbuf = array("f")
         self._inbuf_rate: int | None = None
@@ -206,6 +344,13 @@ class LingospeakVideoGenerator(VideoGenerator):
         """Feeds one audio frame, or flushes/interrupts the segment on its end marker."""
         if self._closed:
             return
+        if (
+            self.metering is not None
+            and self.metering.enabled
+            and not self.metering.guard.check()
+        ):
+            self.stats["lease_dropped_audio"] += 1
+            return
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
                 self._interrupt_local()
@@ -213,6 +358,8 @@ class LingospeakVideoGenerator(VideoGenerator):
             else:
                 await self._flush_input_buffer()
                 await self._run_engine(self._engine.flush_tail)
+                if self.metering is not None:
+                    self.metering.flush(final=False)
                 self._segment_flushed = True
                 if not self._segment_open:
                     self._segment_end_pending = True
@@ -269,12 +416,28 @@ class LingospeakVideoGenerator(VideoGenerator):
         future = self._executor.submit(self._engine.interrupt)
         future.add_done_callback(_log_future_error)
 
+    async def _lease_stop_pending_end(self) -> bool:
+        """Stops locally for a dead lease and reports whether a segment end is owed."""
+        self.stats["lease_stops"] += 1
+        was_segment_open = self._segment_open or self._segment_flushed
+        self._interrupt_local()
+        future = self._executor.submit(self._engine.interrupt)
+        future.add_done_callback(_log_future_error)
+        if self.metering is not None:
+            self.metering.flush(final=True)
+        return was_segment_open
+
     async def aclose(self) -> None:
         """Closes the engine and its executor thread. Safe to call more than once."""
         if self._closed:
             return
         self._closed = True
         self._queue.clear()
+        if self.metering is not None:
+            try:
+                await self.metering.aclose()
+            except Exception as exc:
+                log.warning("hosted metering close failed: %s", exc)
         try:
             await self._run_engine(self._engine.close)
         finally:
@@ -284,6 +447,11 @@ class LingospeakVideoGenerator(VideoGenerator):
         return self._generate()
 
     async def _generate(self):
+        if self.metering is not None and self.metering.enabled:
+            await self.metering.start()
+            if not self.metering.guard.check():
+                self.stats["lease_stops"] += 1
+                return
         if not self._warmed and not self._closed:
             self._warmed = True
             try:
@@ -309,6 +477,16 @@ class LingospeakVideoGenerator(VideoGenerator):
                 frame = self._queue.popleft()
                 await self._pace()
                 self.stats["frames_yielded"] += 1
+                ok = True
+                if self.metering is not None:
+                    ok = self.metering.record_frame(
+                        speech=bool(getattr(frame, "is_speech", False)),
+                        idle=bool(getattr(frame, "idle", False)),
+                    )
+                if not ok:
+                    if await self._lease_stop_pending_end():
+                        yield AudioSegmentEnd(interrupted=True)
+                    return
                 audio = self._to_audio_frame(frame)
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
@@ -351,6 +529,12 @@ class LingospeakVideoGenerator(VideoGenerator):
                 continue
             await self._pace()
             self.stats["idle_frames"] += 1
+            if self.metering is not None:
+                ok = self.metering.record_frame(speech=False, idle=True)
+                if not ok:
+                    if await self._lease_stop_pending_end():
+                        yield AudioSegmentEnd(interrupted=True)
+                    return
             yield self._to_video_frame(idle)
 
     def _enqueue(self, frames: list) -> None:
@@ -521,6 +705,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
                 "LIVEKIT_URL / LIVEKIT_TOKEN environment names; tokens are minted "
                 "server-side and are never created by this plugin"
             )
+        self._config.validate_hosted_start()
         worker_room = rtc.Room()
         self._worker_room = worker_room
         try:
@@ -594,6 +779,7 @@ class AvatarWorker:
                 "LingospeakAvatarConfig, or set as LIVEKIT_URL / LIVEKIT_TOKEN; "
                 "tokens are minted server-side and are never created by this plugin"
             )
+        self._config.validate_hosted_start()
         room = rtc.Room()
         self._room = room
         self._disconnected = asyncio.Event()
