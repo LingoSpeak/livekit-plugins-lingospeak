@@ -8,7 +8,13 @@ binary (see "Why a helper binary" below).
 
 ## Install
 
-`livekit-plugins-lingospeak` is **not on PyPI yet**. Install the `v0.1.0`
+Install version 0.1.0 from PyPI:
+
+```sh
+pip install livekit-plugins-lingospeak==0.1.0
+```
+
+As an alternative (for example, offline installs), install the same `v0.1.0`
 wheel from the GitHub Release and verify its SHA-256 before installing
 (hashes also recorded in `lingospeak-ai/docs/RELEASES.md` and on the docs
 page <https://docs.lingospeak.ai/platforms/python>):
@@ -19,11 +25,6 @@ shasum -a 256 livekit_plugins_lingospeak-0.1.0-py3-none-any.whl
 # expected: 4e48f8eef2b77a5db9f811dbe4aade2ba3256459f1eb3774f010850c8ead816c
 pip install ./livekit_plugins_lingospeak-0.1.0-py3-none-any.whl
 ```
-
-PyPI publication is a future step, gated on the owner provisioning
-`PYPI_API_TOKEN` in Fort (see `RELEASE.md` at the repository root). After
-that gate is met, `pip install livekit-plugins-lingospeak` will work; until
-then it will not find this package.
 
 The wheel is pure Python and pins `livekit-agents==1.9.2` and `livekit==1.2.1`.
 The Rust helper binary is a separate, versioned artifact built from the runtime
