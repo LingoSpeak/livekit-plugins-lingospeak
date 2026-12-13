@@ -206,4 +206,47 @@ describe("LingospeakAvatarSession", () => {
     expect(agent.output.audio).toBe(replacement);
     expect(session.audioOutput).toBeNull();
   });
+
+  it("same-process rejoin: second and third sessions on new rooms receive playback RPCs", async () => {
+    // No resetSdkRpcStatics() between joins: the first join sets the
+    // SDK's process-global registration flags, which is exactly the
+    // @livekit/agents 1.11.0 rejoin defect (second room never calls
+    // registerRpcMethod). Each join uses a new room and a new session,
+    // like a disconnect + rejoin in one Node process.
+    for (let join = 1; join <= 3; join++) {
+      const room = new FakeRoom("lingospeak-avatar");
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+
+      await session.start(asAgentSession(agent), asRoom(room));
+      const output = session.audioOutput;
+      expect(output).not.toBeNull();
+      const events: string[] = [];
+      output!.on("playbackStarted", () => events.push("started"));
+      output!.on(
+        "playbackFinished",
+        (ev: { playbackPosition: number; interrupted: boolean }) =>
+          events.push(`finished:${ev.playbackPosition}:${ev.interrupted}`),
+      );
+
+      await output!.captureFrame(
+        new AudioFrame(new Int16Array(480).fill(5), 48000, 1, 480),
+      );
+      output!.flush();
+      await nextTick();
+
+      await expect(room.receiver.notifyPlaybackStarted()).resolves.toBe("ok");
+      await expect(room.receiver.notifyPlaybackFinished(0.8, false)).resolves.toBe("ok");
+      expect(events).toEqual(["started", "finished:0.8:false"]);
+
+      const sdk = DataStreamAudioOutput as unknown as {
+        _playbackFinishedRpcRegistered: boolean;
+        _playbackStartedRpcRegistered: boolean;
+      };
+      expect(sdk._playbackFinishedRpcRegistered).toBe(true);
+      expect(sdk._playbackStartedRpcRegistered).toBe(true);
+
+      await session.aclose();
+    }
+  });
 });
