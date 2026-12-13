@@ -30,9 +30,8 @@ import { LingospeakAvatarSession } from "@lingospeak/livekit-plugin-lingospeak";
 
 const room = /* your connected @livekit/rtc-node Room */;
 const avatar = new LingospeakAvatarSession({
-  // The Python worker publishes as `lingospeak-avatar`. The default is
-  // `hosted-render-publisher`, so override it for the Python worker.
-  destinationIdentity: "lingospeak-avatar",
+  // No override needed for the Python worker: the default destination
+  // identity is `lingospeak-avatar`, matching its published identity.
 });
 const session = new AgentSession({ /* ... your STT/LLM/TTS ... */ });
 await avatar.start(session, room); // before session.start()
@@ -47,7 +46,7 @@ matching the Node SDK's own avatar session pattern in `@livekit/agents`
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `destinationIdentity` | `hosted-render-publisher` | Remote avatar worker participant identity. Use `lingospeak-avatar` for the Python worker. |
+| `destinationIdentity` | `lingospeak-avatar` | Remote avatar worker participant identity. Use `hosted-render-publisher` for a hosted-render deployment. |
 | `sampleRate` | segment frames' own rate | Sample rate declared to the output constructor. |
 | `waitPlaybackStart` | `true` | Defer the `playbackStarted` event until the worker signals that playback has started (real playout timing). Mirrors Python `LingospeakAvatarSession.create_audio_output`. |
 | `waitRemoteTrack` | `TrackKind.KIND_VIDEO` | Remote track kind to wait for before streaming starts. Pass `null` to stream as soon as the participant joins. |
