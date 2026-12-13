@@ -1,0 +1,1113 @@
+"""Hosted lease metering for LiveKit media owners.
+
+This module is shadow only and default off. It uses only the standard
+library so synthetic stages can run under any Python 3.11 or newer
+interpreter without LiveKit imports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import dataclasses
+import hashlib
+import inspect
+import json
+import logging
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Protocol, runtime_checkable
+
+__all__ = [
+    "HostedLease",
+    "StopReason",
+    "LeaseRejected",
+    "LeaseGuard",
+    "MeterInterval",
+    "ReportOutcome",
+    "IntervalReporter",
+    "NullReporter",
+    "HttpServiceReporter",
+    "IntervalAccumulator",
+    "MeteringSession",
+]
+
+log = logging.getLogger(__name__)
+
+
+class StopReason(str, Enum):
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+    STALE_FENCE = "stale_fence"
+    TERMINAL = "terminal"
+    INSUFFICIENT = "insufficient_balance"
+    FORBIDDEN = "forbidden"
+    UNAUTHENTICATED = "unauthenticated"
+    NO_LEASE = "no_lease"
+    STOPPED = "stopped"
+
+
+_ERROR_CODE_REASONS = {
+    "ERR_STALE_FENCE": StopReason.STALE_FENCE,
+    "ERR_LEASE_TERMINAL": StopReason.TERMINAL,
+    "ERR_INSUFFICIENT_BALANCE": StopReason.INSUFFICIENT,
+    "ERR_FORBIDDEN": StopReason.FORBIDDEN,
+    "ERR_UNAUTHENTICATED": StopReason.UNAUTHENTICATED,
+    "ERR_EXPIRED": StopReason.EXPIRED,
+    "ERR_REVOKED": StopReason.REVOKED,
+    "ERR_NO_LEASE": StopReason.NO_LEASE,
+    "ERR_STOPPED": StopReason.STOPPED,
+}
+
+
+def _to_stop_reason(value: object) -> StopReason:
+    if isinstance(value, StopReason):
+        return value
+    if isinstance(value, str):
+        mapped = _ERROR_CODE_REASONS.get(value) or _ERROR_CODE_REASONS.get(value.upper())
+        if mapped is not None:
+            return mapped
+        try:
+            return StopReason(value)
+        except ValueError:
+            pass
+        suffix = value.rsplit(".", 1)[-1]
+        try:
+            return StopReason[suffix]
+        except KeyError:
+            pass
+        try:
+            return StopReason[suffix.lower()]
+        except (KeyError, ValueError):
+            pass
+        try:
+            return StopReason[suffix.upper()]
+        except (KeyError, ValueError):
+            pass
+    return StopReason.STOPPED
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _optional_string(data: Mapping, key: str) -> str:
+    value = data.get(key)
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _parse_optional_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_epoch_ms(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if value.is_integer():
+            return int(value)
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        iso = text[:-1] + "+00:00" if text[-1:] in ("Z", "z") else text
+        try:
+            parsed = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(round(parsed.timestamp() * 1000))
+    return None
+
+
+def _lease_expires_ms(data: Mapping) -> int | None:
+    for key in ("expires_at_unix_ms", "expires_at_ms", "expires_at"):
+        if key in data and data[key] is not None:
+            parsed = _parse_epoch_ms(data[key])
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _parse_json_object(body: object) -> dict | None:
+    if body is None:
+        return None
+    if isinstance(body, dict):
+        return body
+    if isinstance(body, (bytes, bytearray)):
+        try:
+            text = bytes(body).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(body, str):
+        text = body
+    else:
+        return None
+    if not text.strip():
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict):
+        return data
+    return None
+
+
+def _extract_error_code(data: dict | None) -> str | None:
+    if not data:
+        return None
+    candidates: list[str] = []
+    error = data.get("error")
+    if isinstance(error, dict):
+        for key in ("code", "error_code", "errorCode", "type"):
+            value = error.get(key)
+            if isinstance(value, str) and value:
+                candidates.append(value)
+    elif isinstance(error, str) and error:
+        candidates.append(error)
+    for key in ("error_code", "code", "errorCode"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            candidates.append(value)
+    # The service envelope carries both `type` and `code`; a known ERR_*
+    # code in either field wins over an unrecognised value in the other.
+    for candidate in candidates:
+        if candidate.upper() in _ERROR_CODE_REASONS:
+            return candidate
+    return candidates[0] if candidates else None
+
+
+def _stop_reason_from_body(body: object) -> StopReason:
+    code = _extract_error_code(_parse_json_object(body))
+    if code is None:
+        return StopReason.STOPPED
+    return _to_stop_reason(code)
+
+
+def _payload_fields(data: dict) -> dict:
+    nested = data.get("lease")
+    if isinstance(nested, dict):
+        merged = dict(nested)
+        for key, value in data.items():
+            if key != "lease":
+                merged[key] = value
+        return merged
+    return data
+
+
+def _pending_count_of(reporter: object) -> int:
+    value = getattr(reporter, "pending_count", None)
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value
+    if callable(value):
+        try:
+            value = value()
+        except Exception:
+            return 0
+        if asyncio.iscoroutine(value):
+            value.close()
+            return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _reporter_dropped(reporter: object) -> int | None:
+    try:
+        value = getattr(reporter, "dropped", None)
+    except Exception:
+        return None
+    if isinstance(value, bool) or value is None:
+        return None
+    if callable(value):
+        try:
+            value = value()
+        except Exception:
+            return None
+        if asyncio.iscoroutine(value):
+            value.close()
+            return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _maybe_await(value: object) -> object:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+class LeaseRejected(Exception):
+    """Raised when the service refuses a lease renewal with a stop status."""
+
+    def __init__(self, reason: StopReason | str = StopReason.STOPPED, message: str | None = None) -> None:
+        resolved = _to_stop_reason(reason)
+        self.reason = resolved
+        super().__init__(message if message is not None else resolved.value)
+
+
+@dataclasses.dataclass(frozen=True)
+class HostedLease:
+    lease_id: str
+    epoch: int
+    fence: int
+    room: str = ""
+    session_id: str = ""
+    worker_id: str = ""
+    dispatch_job_id: str = ""
+    rate_revision: str = ""
+    expires_at_unix_ms: int | None = None
+    stop_after_ms: int | None = None
+    correlation_id: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> HostedLease:
+        """Build a lease from a mapping. Unknown keys are ignored.
+
+        Required fields are lease_id as a non-empty string and epoch and
+        fence as integers. Bad or missing required fields raise ValueError.
+        """
+        if not isinstance(data, Mapping):
+            raise ValueError("hosted lease data must be a mapping")
+        lease_id = data.get("lease_id")
+        if not isinstance(lease_id, str) or not lease_id:
+            raise ValueError("hosted lease requires a non-empty lease_id")
+        epoch = data.get("epoch")
+        fence = data.get("fence")
+        if not _is_int(epoch) or not _is_int(fence):
+            raise ValueError("hosted lease requires integer epoch and fence")
+        return cls(
+            lease_id=lease_id,
+            epoch=int(epoch),
+            fence=int(fence),
+            room=_optional_string(data, "room"),
+            session_id=_optional_string(data, "session_id"),
+            worker_id=_optional_string(data, "worker_id"),
+            dispatch_job_id=_optional_string(data, "dispatch_job_id"),
+            rate_revision=_optional_string(data, "rate_revision"),
+            expires_at_unix_ms=_lease_expires_ms(data),
+            stop_after_ms=_parse_optional_int(data.get("stop_after_ms")),
+            correlation_id=_optional_string(data, "correlation_id"),
+        )
+
+
+class LeaseGuard:
+    """Tracks lease validity and the primary monotonic deadline."""
+
+    def __init__(
+        self,
+        lease: HostedLease | None = None,
+        *,
+        enabled: bool = False,
+        clock=time.monotonic,
+        wall=time.time,
+        on_stop=None,
+    ) -> None:
+        self.lease = lease
+        self.enabled = bool(enabled)
+        self.clock = clock
+        self.wall = wall
+        self.on_stop = on_stop
+        self.stop_reason: StopReason | None = None
+        self._deadline: float | None = None
+        if lease is not None:
+            self._deadline = self._compute_deadline(lease, self.clock())
+
+    def _compute_deadline(self, lease: HostedLease, receipt_mono: float) -> float:
+        candidates: list[float] = []
+        stop_after_ms = getattr(lease, "stop_after_ms", None)
+        if stop_after_ms is not None:
+            try:
+                candidates.append(float(receipt_mono) + float(stop_after_ms) / 1000.0)
+            except (TypeError, ValueError):
+                pass
+        expires_at_unix_ms = getattr(lease, "expires_at_unix_ms", None)
+        if expires_at_unix_ms is not None:
+            try:
+                candidates.append(float(receipt_mono) + (float(expires_at_unix_ms) / 1000.0 - float(self.wall())))
+            except (TypeError, ValueError):
+                pass
+        if candidates:
+            return min(candidates)
+        return float(receipt_mono)
+
+    @property
+    def deadline(self) -> float | None:
+        if not self.enabled:
+            return None
+        return self._deadline
+
+    def is_valid(self) -> bool:
+        """Return validity without firing the stop callback."""
+        if not self.enabled:
+            return True
+        if self.stop_reason is not None:
+            return False
+        if self.lease is None:
+            return False
+        if self._deadline is None:
+            return False
+        return self.clock() < self._deadline
+
+    def _fire_stop(self, reason: StopReason) -> None:
+        callback = self.on_stop
+        if callback is None:
+            return
+        try:
+            callback(reason)
+        except Exception:
+            log.warning("hosted lease stop callback failed reason=%s", reason.value)
+
+    def check(self) -> bool:
+        if self.is_valid():
+            return True
+        if self.stop_reason is not None:
+            return False
+        reason = StopReason.NO_LEASE if self.lease is None else StopReason.EXPIRED
+        self.stop_reason = reason
+        self._fire_stop(reason)
+        return False
+
+    def stop(self, reason: StopReason | str) -> bool:
+        if self.stop_reason is not None:
+            return False
+        resolved = _to_stop_reason(reason)
+        self.stop_reason = resolved
+        self._fire_stop(resolved)
+        return True
+
+    def accept_renewal(self, new_lease: HostedLease) -> bool:
+        if not self.enabled:
+            return True
+        if self.stop_reason is not None:
+            return False
+        if not self.check():
+            return False
+        if new_lease is None or self.lease is None:
+            return False
+        if getattr(new_lease, "lease_id", None) != self.lease.lease_id:
+            return False
+        if getattr(new_lease, "epoch", None) != self.lease.epoch:
+            return False
+        try:
+            if int(getattr(new_lease, "fence")) < int(getattr(self.lease, "fence")):
+                return False
+        except (TypeError, ValueError):
+            return False
+        if not getattr(new_lease, "correlation_id", "") and getattr(self.lease, "correlation_id", ""):
+            new_lease = dataclasses.replace(
+                new_lease, correlation_id=self.lease.correlation_id
+            )
+        receipt_mono = self.clock()
+        self.lease = new_lease
+        self._deadline = self._compute_deadline(new_lease, receipt_mono)
+        return True
+
+    def remaining_s(self) -> float | None:
+        if not self.enabled:
+            return None
+        if self._deadline is None:
+            return 0.0
+        return max(0.0, self._deadline - float(self.clock()))
+
+
+@dataclasses.dataclass(frozen=True)
+class MeterInterval:
+    lease_id: str = ""
+    epoch: int = 0
+    fence: int = 0
+    seq: int = 0
+    served_ms: int = 0
+    speaking_ms: int = 0
+    worker_id: str = ""
+    room: str = ""
+    dispatch_job_id: str = ""
+    rate_revision: str = ""
+    occurred_at_ms: int = 0
+    monotonic_ms: int = 0
+    final: bool = False
+
+    def envelope(self) -> dict:
+        return {
+            "lease_id": self.lease_id,
+            "epoch": self.epoch,
+            "fence": self.fence,
+            "seq": self.seq,
+            "served_ms": self.served_ms,
+            "speaking_ms": self.speaking_ms,
+            "worker_id": self.worker_id,
+            "room": self.room,
+            "dispatch_job_id": self.dispatch_job_id,
+            "rate_revision": self.rate_revision,
+            "occurred_at_ms": self.occurred_at_ms,
+            "monotonic_ms": self.monotonic_ms,
+            "final": self.final,
+        }
+
+    def payload_hash(self) -> str:
+        canonical = json.dumps(self.envelope(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclasses.dataclass
+class ReportOutcome:
+    status: str
+    reason: str = ""
+    lease: HostedLease | None = None
+
+
+@runtime_checkable
+class IntervalReporter(Protocol):
+    """Reporter contract for meter intervals and lease renewals.
+
+    A retry outcome means the reporter retains the identical envelope
+    internally and resends it on the next report or drain call without
+    appending a duplicate.
+    """
+
+    async def report(self, interval: MeterInterval) -> ReportOutcome:
+        ...
+
+    async def renew(self, lease: HostedLease) -> HostedLease | None:
+        ...
+
+
+class NullReporter:
+    """Reporter that accepts everything and never renews."""
+
+    async def report(self, interval: MeterInterval) -> ReportOutcome:
+        return ReportOutcome(status="ack")
+
+    async def renew(self, lease: HostedLease) -> HostedLease | None:
+        return None
+
+
+class HttpServiceReporter:
+    """HTTP reporter for hosted intervals and lease renewals."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        timeout_s: float = 5.0,
+        max_attempts: int = 3,
+        backoff_s: float = 0.25,
+        transport=None,
+        pending_max: int = 240,
+        sleep=None,
+    ) -> None:
+        self.base_url = str(base_url).rstrip("/")
+        self._token = token
+        self.timeout_s = float(timeout_s)
+        self.max_attempts = int(max_attempts)
+        self.backoff_s = float(backoff_s)
+        self.pending_max = int(pending_max)
+        self._transport = transport
+        self._sleep = sleep if sleep is not None else asyncio.sleep
+        self._pending: collections.deque[MeterInterval] = collections.deque()
+        self.dropped = 0
+        self._lock = asyncio.Lock()
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    @staticmethod
+    def _urllib_transport(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, bytes]:
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return int(response.status), response.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = exc.read()
+            except Exception:
+                payload = b""
+            return int(exc.code), payload or b""
+
+    async def _call_transport(self, method: str, url: str, headers: dict, body: bytes) -> tuple[int, bytes]:
+        if self._transport is None:
+            return await asyncio.to_thread(
+                self._urllib_transport, method, url, headers, body, self.timeout_s
+            )
+        result = self._transport(method, url, headers, body, self.timeout_s)
+        result = await _maybe_await(result)
+        status, payload = result
+        return int(status), payload
+
+    async def _sleep_delay(self, delay: float) -> None:
+        await _maybe_await(self._sleep(delay))
+
+    def _lease_from_interval_ack(self, interval: MeterInterval, body: object) -> HostedLease | None:
+        parsed = _parse_json_object(body)
+        if parsed is None:
+            return None
+        data = _payload_fields(parsed)
+        budget_keys = ("expires_at_unix_ms", "expires_at_ms", "expires_at", "stop_after_ms", "fence")
+        if not any(key in data for key in budget_keys):
+            return None
+        if "epoch" in data and data["epoch"] != interval.epoch:
+            return None
+        merged: dict = {
+            "lease_id": interval.lease_id,
+            "epoch": interval.epoch,
+            "fence": interval.fence,
+            "room": interval.room,
+            "worker_id": interval.worker_id,
+            "dispatch_job_id": interval.dispatch_job_id,
+            "rate_revision": interval.rate_revision,
+        }
+        merged.update(data)
+        try:
+            return HostedLease.from_dict(merged)
+        except (ValueError, TypeError):
+            return None
+
+    async def _send_interval_once(
+        self, interval: MeterInterval, url: str, headers: dict, body: bytes
+    ) -> ReportOutcome | None:
+        status, response_body = await self._call_transport("POST", url, headers, body)
+        if status is None or status == 429 or status >= 500:
+            return None
+        if 200 <= status < 300:
+            return ReportOutcome(status="ack", lease=self._lease_from_interval_ack(interval, response_body))
+        if status == 409:
+            reason = _stop_reason_from_body(response_body)
+        elif status == 402:
+            reason = StopReason.INSUFFICIENT
+        elif status == 403:
+            reason = StopReason.FORBIDDEN
+        elif status == 401:
+            reason = StopReason.UNAUTHENTICATED
+        else:
+            reason = StopReason.STOPPED
+            if 400 <= status < 500:
+                log.warning(
+                    "hosted interval rejected lease_id=%s seq=%s status=%s",
+                    interval.lease_id,
+                    interval.seq,
+                    status,
+                )
+        return ReportOutcome(status="stop", reason=reason.value)
+
+    async def _send_interval(self, interval: MeterInterval, attempts: int) -> ReportOutcome:
+        attempts = max(1, int(attempts))
+        url = f"{self.base_url}/v1/service/hosted/intervals"
+        for attempt in range(attempts):
+            try:
+                body = json.dumps(interval.envelope(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+                headers = {
+                    "Authorization": f"Bearer {self._token}",
+                    "Content-Type": "application/json",
+                    "Idempotency-Key": f"hosted:{interval.lease_id}:{interval.epoch}:{interval.seq}",
+                }
+                outcome = await self._send_interval_once(interval, url, headers, body)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                outcome = None
+            if outcome is not None:
+                return outcome
+            if attempt + 1 < attempts:
+                await self._sleep_delay(self.backoff_s * (2**attempt))
+        return ReportOutcome(status="retry")
+
+    async def _drain_locked(self, attempts_per_interval: int) -> ReportOutcome:
+        last_lease: HostedLease | None = None
+        while self._pending:
+            interval = self._pending[0]
+            outcome = await self._send_interval(interval, attempts_per_interval)
+            if outcome.status == "retry":
+                return outcome
+            self._pending.popleft()
+            if outcome.status == "stop":
+                return outcome
+            if outcome.lease is not None:
+                last_lease = outcome.lease
+        return ReportOutcome(status="ack", lease=last_lease)
+
+    async def report(self, interval: MeterInterval) -> ReportOutcome:
+        async with self._lock:
+            self._pending.append(interval)
+            while len(self._pending) > self.pending_max:
+                dropped_interval = self._pending.popleft()
+                self.dropped += 1
+                log.warning(
+                    "hosted interval pending overflow lease_id=%s dropped=%s",
+                    dropped_interval.lease_id,
+                    self.dropped,
+                )
+            if not self._pending:
+                return ReportOutcome(status="retry")
+            return await self._drain_locked(attempts_per_interval=self.max_attempts)
+
+    async def drain(self) -> ReportOutcome:
+        async with self._lock:
+            if not self._pending:
+                return ReportOutcome(status="ack")
+            return await self._drain_locked(attempts_per_interval=1)
+
+    async def renew(self, lease: HostedLease) -> HostedLease | None:
+        body = json.dumps(
+            {
+                "lease_id": lease.lease_id,
+                "epoch": lease.epoch,
+                "fence": lease.fence,
+                "worker_id": lease.worker_id,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+            "Idempotency-Key": f"hosted-renew:{lease.lease_id}:{lease.epoch}:{lease.fence}",
+        }
+        url = f"{self.base_url}/v1/service/hosted/renew"
+        try:
+            status, response_body = await self._call_transport("POST", url, headers, body)
+        except (OSError, TimeoutError):
+            return None
+        if 200 <= status < 300:
+            data = _payload_fields(_parse_json_object(response_body) or {})
+            merged: dict = {
+                "lease_id": lease.lease_id,
+                "epoch": lease.epoch,
+                "fence": lease.fence,
+                "room": lease.room,
+                "session_id": lease.session_id,
+                "worker_id": lease.worker_id,
+                "dispatch_job_id": lease.dispatch_job_id,
+                "rate_revision": lease.rate_revision,
+            }
+            if lease.expires_at_unix_ms is not None:
+                merged["expires_at_unix_ms"] = lease.expires_at_unix_ms
+            if lease.stop_after_ms is not None:
+                merged["stop_after_ms"] = lease.stop_after_ms
+            merged.update(data)
+            try:
+                return HostedLease.from_dict(merged)
+            except (ValueError, TypeError):
+                log.warning("hosted renew invalid lease lease_id=%s status=%s", lease.lease_id, status)
+                return None
+        if status == 409:
+            raise LeaseRejected(_stop_reason_from_body(response_body))
+        if status == 402:
+            raise LeaseRejected(StopReason.INSUFFICIENT)
+        if status == 403:
+            raise LeaseRejected(StopReason.FORBIDDEN)
+        if status == 401:
+            raise LeaseRejected(StopReason.UNAUTHENTICATED)
+        if status == 429 or status >= 500:
+            return None
+        if 400 <= status < 500:
+            raise LeaseRejected(StopReason.STOPPED)
+        return None
+
+
+class IntervalAccumulator:
+    """Accumulates frame durations into meter intervals."""
+
+    def __init__(
+        self,
+        guard: LeaseGuard,
+        *,
+        frame_s: float = 0.04,
+        report_interval_s: float = 5.0,
+        clock=time.monotonic,
+        wall=time.time,
+        emit,
+    ) -> None:
+        self.guard = guard
+        self.frame_s = float(frame_s)
+        self.report_interval_s = float(report_interval_s)
+        self.clock = clock
+        self.wall = wall
+        self.emit = emit
+        self._served_s = 0.0
+        self._speaking_s = 0.0
+        self._total_served_s = 0.0
+        self._total_speaking_s = 0.0
+        self._seq = 0
+
+    @property
+    def total_served_s(self) -> float:
+        return self._total_served_s
+
+    @property
+    def total_speaking_s(self) -> float:
+        return self._total_speaking_s
+
+    @property
+    def pending_served_s(self) -> float:
+        return self._served_s
+
+    @property
+    def pending_speaking_s(self) -> float:
+        return self._speaking_s
+
+    @property
+    def served_s(self) -> float:
+        return self._served_s
+
+    @property
+    def speaking_s(self) -> float:
+        return self._speaking_s
+
+    def record_frame(self, *, speech: bool, idle: bool) -> bool:
+        if not self.guard.check():
+            return False
+        self._served_s += self.frame_s
+        self._total_served_s += self.frame_s
+        if speech and not idle:
+            self._speaking_s += self.frame_s
+            self._total_speaking_s += self.frame_s
+        if self._served_s >= self.report_interval_s:
+            self.flush(final=False)
+        return True
+
+    def flush(self, *, final: bool = False) -> MeterInterval | None:
+        if self._served_s <= 0:
+            return None
+        lease = self.guard.lease
+        if lease is None:
+            return None
+        self._seq += 1
+        served_ms = int(round(self._served_s * 1000))
+        speaking_ms = min(int(round(self._speaking_s * 1000)), served_ms)
+        interval = MeterInterval(
+            lease_id=lease.lease_id,
+            epoch=lease.epoch,
+            fence=lease.fence,
+            seq=self._seq,
+            served_ms=served_ms,
+            speaking_ms=speaking_ms,
+            worker_id=lease.worker_id,
+            room=lease.room,
+            dispatch_job_id=lease.dispatch_job_id,
+            rate_revision=lease.rate_revision,
+            occurred_at_ms=int(self.wall() * 1000),
+            monotonic_ms=int(self.clock() * 1000),
+            final=bool(final),
+        )
+        self._served_s = 0.0
+        self._speaking_s = 0.0
+        self.emit(interval)
+        return interval
+
+
+class MeteringSession:
+    """Owns the accumulator, reporter task, and renewal watchdog."""
+
+    def __init__(
+        self,
+        guard: LeaseGuard,
+        reporter,
+        *,
+        report_interval_s: float = 5.0,
+        frame_s: float = 0.04,
+        clock=None,
+        wall=None,
+        poll_s: float = 0.05,
+        renew_before_s: float = 3.0,
+        drain_timeout_s: float = 5.0,
+        on_stop=None,
+    ) -> None:
+        self.guard = guard
+        self.reporter = reporter
+        self._guard = guard
+        self._reporter = reporter
+        self._poll_s = float(poll_s)
+        self._renew_before_s = float(renew_before_s)
+        self._drain_timeout_s = float(drain_timeout_s)
+        self._user_on_stop = on_stop
+        resolved_clock = clock if clock is not None else getattr(guard, "clock", time.monotonic)
+        resolved_wall = wall if wall is not None else getattr(guard, "wall", time.time)
+        self._queue: asyncio.Queue | None = None
+        self._reporter_task: asyncio.Task | None = None
+        self._watchdog_task: asyncio.Task | None = None
+        self._started = False
+        self._closed = False
+        self._stop_requested = False
+        self._stop_event: asyncio.Event | None = None
+        self._chained_on_stop = None
+        self._intervals_emitted = 0
+        self._intervals_acked = 0
+        self._intervals_dropped = 0
+        self.accumulator = IntervalAccumulator(
+            guard,
+            frame_s=frame_s,
+            report_interval_s=report_interval_s,
+            clock=resolved_clock,
+            wall=resolved_wall,
+            emit=self._enqueue,
+        )
+        self._accumulator = self.accumulator
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.guard.enabled)
+
+    @property
+    def stats(self) -> dict:
+        stats = {
+            "intervals_emitted": self._intervals_emitted,
+            "intervals_acked": self._intervals_acked,
+            "intervals_dropped": self._intervals_dropped,
+        }
+        reporter_dropped = _reporter_dropped(self.reporter)
+        if reporter_dropped is not None:
+            stats["reporter_dropped"] = reporter_dropped
+        return stats
+
+    @property
+    def pending_count(self) -> int:
+        queued = self._queue.qsize() if self._queue is not None else 0
+        return queued + _pending_count_of(self.reporter)
+
+    def _enqueue(self, interval: MeterInterval) -> None:
+        if self._queue is None:
+            self._queue = asyncio.Queue()
+        self._intervals_emitted += 1
+        self._queue.put_nowait(interval)
+
+    def record_frame(self, *, speech: bool, idle: bool) -> bool:
+        if not self.enabled:
+            return True
+        return self.accumulator.record_frame(speech=speech, idle=idle)
+
+    def flush(self, *, final: bool = False) -> MeterInterval | None:
+        if not self.enabled:
+            return None
+        return self.accumulator.flush(final=final)
+
+    def _install_chained_on_stop(self) -> None:
+        prior = self.guard.on_stop
+        user = self._user_on_stop
+
+        def chained(reason: StopReason) -> None:
+            if prior is not None:
+                try:
+                    prior(reason)
+                except Exception:
+                    log.warning("hosted lease stop callback failed reason=%s", reason.value)
+            self._stop_requested = True
+            if self._stop_event is not None:
+                self._stop_event.set()
+            if user is not None and user is not prior:
+                try:
+                    user(reason)
+                except Exception:
+                    log.warning("hosted lease stop callback failed reason=%s", reason.value)
+
+        self._chained_on_stop = chained
+        self.guard.on_stop = chained
+
+    async def start(self) -> None:
+        if self._started or not self.enabled:
+            return
+        self._started = True
+        if self._queue is None:
+            self._queue = asyncio.Queue()
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
+        self._install_chained_on_stop()
+        self._reporter_task = asyncio.create_task(self._reporter_loop())
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
+    def _clear_queue(self) -> None:
+        if self._queue is None:
+            return
+        while True:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._queue.task_done()
+
+    def _handle_stop(self, reason: StopReason) -> None:
+        self.guard.stop(reason)
+        queued = self._queue.qsize() if self._queue is not None else 0
+        self._intervals_dropped += queued + 1
+        self._clear_queue()
+
+    async def _reporter_loop(self) -> None:
+        while True:
+            interval = await self._queue.get()
+            try:
+                try:
+                    outcome = await _maybe_await(self.reporter.report(interval))
+                except LeaseRejected as exc:
+                    outcome = ReportOutcome(status="stop", reason=exc.reason.value)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.warning(
+                        "hosted interval report failed lease_id=%s seq=%s",
+                        interval.lease_id,
+                        interval.seq,
+                    )
+                    outcome = ReportOutcome(status="retry")
+                if outcome is None:
+                    self._intervals_acked += 1
+                    continue
+                status = getattr(outcome, "status", "")
+                if status == "ack":
+                    self._intervals_acked += 1
+                    lease = getattr(outcome, "lease", None)
+                    if lease is not None:
+                        self.guard.accept_renewal(lease)
+                elif status == "stop":
+                    self._handle_stop(_to_stop_reason(getattr(outcome, "reason", "")))
+                    break
+                else:
+                    log.warning(
+                        "hosted interval retry lease_id=%s seq=%s reporter retains the interval",
+                        interval.lease_id,
+                        interval.seq,
+                    )
+                    await asyncio.sleep(0.25)
+                    drain = getattr(self.reporter, "drain", None)
+                    if callable(drain):
+                        try:
+                            drain_outcome = await _maybe_await(drain())
+                        except LeaseRejected as exc:
+                            drain_outcome = ReportOutcome(status="stop", reason=exc.reason.value)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            log.warning(
+                                "hosted interval drain failed lease_id=%s seq=%s",
+                                interval.lease_id,
+                                interval.seq,
+                            )
+                            drain_outcome = None
+                        if drain_outcome is not None and getattr(drain_outcome, "status", None) == "stop":
+                            self._handle_stop(_to_stop_reason(getattr(drain_outcome, "reason", "")))
+                            break
+            finally:
+                self._queue.task_done()
+
+    async def _watchdog_loop(self) -> None:
+        last_attempt_mono: float | None = None
+        while self.guard.stop_reason is None:
+            if self.guard.enabled and self.guard.lease is not None:
+                remaining = self.guard.remaining_s()
+                if remaining is not None and remaining <= self._renew_before_s:
+                    guard_clock = getattr(self.guard, "clock", time.monotonic)
+                    now_mono = float(guard_clock())
+                    if last_attempt_mono is None or now_mono - last_attempt_mono >= 1.0:
+                        last_attempt_mono = now_mono
+                        renew = getattr(self.reporter, "renew", None)
+                        if callable(renew):
+                            try:
+                                new_lease = await _maybe_await(renew(self.guard.lease))
+                            except LeaseRejected as exc:
+                                self.guard.stop(exc.reason)
+                                break
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                log.warning(
+                                    "hosted lease renew failed lease_id=%s",
+                                    self.guard.lease.lease_id if self.guard.lease is not None else "",
+                                )
+                                new_lease = None
+                            if new_lease is not None:
+                                self.guard.accept_renewal(new_lease)
+            if not self.guard.check():
+                break
+            await asyncio.sleep(self._poll_s)
+
+    async def aclose(self, *, final: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self.enabled:
+            return
+        if final:
+            self.flush(final=True)
+        wait_deadline = time.monotonic() + self._drain_timeout_s
+        outcome_label = "timeout"
+        while time.monotonic() < wait_deadline:
+            queue_empty = self._queue is None or self._queue.empty()
+            if queue_empty and _pending_count_of(self.reporter) == 0:
+                break
+            drain = getattr(self.reporter, "drain", None)
+            if callable(drain):
+                try:
+                    drain_outcome = await _maybe_await(drain())
+                except LeaseRejected as exc:
+                    self.guard.stop(exc.reason)
+                    drain_outcome = None
+                    outcome_label = f"stop:{exc.reason.value}"
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.warning("hosted interval drain failed")
+                    drain_outcome = None
+                    outcome_label = "error"
+                if drain_outcome is not None:
+                    status_label = str(getattr(drain_outcome, "status", "") or "outcome")
+                    reason_label = getattr(drain_outcome, "reason", "")
+                    outcome_label = f"{status_label}:{reason_label}" if reason_label else status_label
+                if drain_outcome is not None and getattr(drain_outcome, "status", None) == "stop":
+                    self.guard.stop(_to_stop_reason(getattr(drain_outcome, "reason", "")))
+            await asyncio.sleep(0.05)
+        abandoned = self.pending_count
+        if abandoned > 0:
+            lease_id = self.guard.lease.lease_id if self.guard.lease is not None else ""
+            self._intervals_dropped += abandoned
+            log.warning(
+                "hosted metering drain timed out and abandoned pending lease_id=%s pending_count=%s outcome=%s",
+                lease_id,
+                abandoned,
+                outcome_label,
+            )
+        tasks = [
+            task
+            for task in (self._reporter_task, self._watchdog_task)
+            if task is not None
+        ]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
