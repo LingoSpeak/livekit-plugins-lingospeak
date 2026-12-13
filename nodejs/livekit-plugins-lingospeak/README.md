@@ -49,7 +49,7 @@ matching the Node SDK's own avatar session pattern in `@livekit/agents`
 | --- | --- | --- |
 | `destinationIdentity` | `hosted-render-publisher` | Remote avatar worker participant identity. Use `lingospeak-avatar` for the Python worker. |
 | `sampleRate` | segment frames' own rate | Sample rate declared to the output constructor. |
-| `waitPlaybackStart` | `true` | Defer the `playbackStarted` event until the worker invokes `lk.playback_started` (real playout timing). Mirrors Python `LingospeakAvatarSession.create_audio_output`. |
+| `waitPlaybackStart` | `true` | Defer the `playbackStarted` event until the worker signals that playback has started (real playout timing). Mirrors Python `LingospeakAvatarSession.create_audio_output`. |
 | `waitRemoteTrack` | `TrackKind.KIND_VIDEO` | Remote track kind to wait for before streaming starts. Pass `null` to stream as soon as the participant joins. |
 
 `createAudioOutput(room)` builds the same `DataStreamAudioOutput` without
@@ -78,20 +78,10 @@ Differences from the Python sender, recorded rather than worked around:
 - `waitForJoin()` waits for a video track publication from the destination
   participant (inherited base behavior).
 
-## Wire contract
+## Compatibility
 
-Frozen strings shared with the Python worker, byte-identical to the Python
-1.9.2 constants in `livekit/agents/voice/avatar/_datastream_io.py`:
-
-- `lk.audio_stream` byte streams with `sample_rate` / `num_channels` string
-  attributes, one stream per audio segment.
-- `lk.clear_buffer` RPC (empty payload) on interruption. The receiver drops
-  buffered audio for the open segment and discards its remaining bytes.
-- `lk.playback_started` RPC (empty payload) and `lk.playback_finished` RPC
-  with snake_case JSON (`playback_position`, `interrupted`,
-  `synchronized_transcript`) back to the sender.
-
-Renaming any of these breaks every deployed peer.
+This package and the Python package are released together and tested
+against each other. Use matching versions of the two packages.
 
 ## Credentials
 
@@ -104,7 +94,7 @@ where the API secret belongs) and pass the connected room to `start()`.
 ```sh
 npm install
 npm run typecheck # tsc --noEmit, src + tests
-npm test          # vitest run: mock-wire tests against a fake Python-side receiver
+npm test          # vitest run: tests against a fake Python-side receiver
 npm run build     # tsc -> dist/ (src only)
 npm pack --dry-run
 ```
