@@ -6,10 +6,10 @@ audio tracks.
 
 ## Install
 
-Install version 0.1.2 from PyPI:
+Install version 0.1.3 from PyPI:
 
 ```sh
-pip install livekit-plugins-lingospeak==0.1.2
+pip install livekit-plugins-lingospeak==0.1.3
 ```
 
 As an alternative (for example, offline installs), install the same `v0.1.0`
@@ -73,7 +73,7 @@ from livekit.agents import AgentSession
 from livekit.plugins.lingospeak import AvatarSession, LingospeakAvatarConfig
 
 config = LingospeakAvatarConfig(
-    avatar_package="/path/to/maria.lsavatar",
+    avatar_package="/path/to/avatar-package.lsavatar",
     url="wss://rtc.example.com",          # minted server-side, passed in
     token="<room token for the avatar worker identity>",
 )
@@ -102,7 +102,7 @@ from livekit.plugins.lingospeak import AvatarWorker, LingospeakAvatarConfig
 
 async def main() -> None:
     worker = AvatarWorker(
-        LingospeakAvatarConfig(avatar_package="/path/to/maria.lsavatar")
+        LingospeakAvatarConfig(avatar_package="/path/to/avatar-package.lsavatar")
     )
     await worker.start(url="wss://rtc.example.com", token="<server-minted token>")
     try:
@@ -150,7 +150,7 @@ Live integration against a real SFU is manual (it needs server-minted
 credentials in the environment and deletes its own rooms afterwards):
 
 ```sh
-LINGOSPEAK_AVATAR_PACKAGE=/path/to/maria.lsavatar \
+LINGOSPEAK_AVATAR_PACKAGE=/path/to/avatar-package.lsavatar \
 LINGOSPEAK_HELPER_BIN=/path/to/lingospeak-avatar-helper \
   .venv/bin/python python/livekit-plugins-lingospeak/tests/live_integration.py
 ```
