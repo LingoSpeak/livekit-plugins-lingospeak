@@ -8,8 +8,8 @@ The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugin
 its README covers install, usage, credential rules, and how the companion
 renderer program is installed separately and selected by config.
 
-The Python package is on PyPI: install version 0.1.2 with
-`pip install livekit-plugins-lingospeak==0.1.2` — see the Install section
+The Python package is on PyPI: install version 0.1.3 with
+`pip install livekit-plugins-lingospeak==0.1.3` — see the Install section
 of the [Python package README](python/livekit-plugins-lingospeak/README.md#install).
 The same `v0.1.0` wheel from the GitHub Release, with SHA-256 verification,
 remains there as the alternative/offline path.
