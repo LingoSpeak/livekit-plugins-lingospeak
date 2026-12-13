@@ -70,7 +70,6 @@ from .metering import (
     IntervalReporter,
     LeaseGuard,
     MeteringSession,
-    NullReporter,
 )
 from ._resample import Resampler, float_to_int16_bytes, int16_to_float
 
@@ -78,6 +77,13 @@ if TYPE_CHECKING:
     from livekit.agents.voice.agent_session import AgentSession
 
 log = logging.getLogger("livekit.plugins.lingospeak")
+
+_REPORTER_NOT_CONFIGURED = (
+    "hosted billing is enabled but no metering reporter is configured: set "
+    "LingospeakAvatarConfig.interval_reporter or the "
+    "LINGOSPEAK_BILLING_SERVICE_URL and LINGOSPEAK_SERVICE_TOKEN environment "
+    "variables. Refusing to discard usage reports."
+)
 
 FRAME_SECONDS = 0.04
 OUTPUT_AUDIO_RATE = 48000
@@ -183,6 +189,17 @@ class LingospeakAvatarConfig:
         expires = getattr(lease, "expires_at_unix_ms", None)
         if expires is not None and expires <= time.time() * 1000:
             raise RuntimeError("hosted lease already expired: media will not start")
+        if not self._reporter_configured():
+            raise RuntimeError(_REPORTER_NOT_CONFIGURED)
+
+    def _reporter_configured(self) -> bool:
+        """True when an injected reporter or the service env pair is present."""
+        if self.interval_reporter is not None:
+            return True
+        return bool(
+            os.environ.get("LINGOSPEAK_BILLING_SERVICE_URL")
+            and os.environ.get("LINGOSPEAK_SERVICE_TOKEN")
+        )
 
     def create_metering_session(self) -> MeteringSession | None:
         """Builds the hosted metering session for this config, or `None` when off."""
@@ -196,11 +213,7 @@ class LingospeakAvatarConfig:
             if service_url and service_token:
                 reporter = HttpServiceReporter(service_url, service_token)
             else:
-                reporter = NullReporter()
-                log.warning(
-                    "hosted metering reports are discarded because no service "
-                    "channel is configured (local development only)"
-                )
+                raise RuntimeError(_REPORTER_NOT_CONFIGURED)
         if lease is not None and not getattr(lease, "worker_id", None):
             lease = replace(lease, worker_id=self.identity)
 

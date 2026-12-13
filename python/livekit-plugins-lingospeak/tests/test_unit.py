@@ -18,6 +18,7 @@ from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
 from livekit.plugins.lingospeak import (
+    HttpServiceReporter,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
     LingospeakVideoGenerator,
@@ -747,7 +748,9 @@ class TestHostedMetering:
             config.validate_hosted_start()
         monkeypatch.delenv("LINGOSPEAK_HOSTED_BILLING")
         leased = LingospeakAvatarConfig(
-            avatar_package="unused", hosted_lease=self._lease()
+            avatar_package="unused",
+            hosted_lease=self._lease(),
+            interval_reporter=RecordingReporter(),
         )
         assert leased.hosted_billing_enabled() is True
         leased.validate_hosted_start()
@@ -757,6 +760,50 @@ class TestHostedMetering:
         )
         with pytest.raises(RuntimeError, match="already expired"):
             expired.validate_hosted_start()
+
+    def test_enabled_without_reporter_or_service_env_fails_loudly(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.validate_hosted_start()
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.create_metering_session()
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            LingospeakVideoGenerator(config, engine=FakeEngine())
+
+    def test_enabled_with_service_env_pair_builds_http_reporter(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("LINGOSPEAK_BILLING_SERVICE_URL", "https://service.test")
+        monkeypatch.setenv("LINGOSPEAK_SERVICE_TOKEN", "synthetic-token-for-test")
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        config.validate_hosted_start()
+        session = config.create_metering_session()
+        assert session is not None
+        assert isinstance(session.reporter, HttpServiceReporter)
+
+    def test_partial_service_env_fails_loudly(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("LINGOSPEAK_BILLING_SERVICE_URL", "https://service.test")
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.validate_hosted_start()
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            config.create_metering_session()
+
+    def test_disabled_with_lease_and_no_reporter_stays_noop(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("LINGOSPEAK_HOSTED_BILLING", "off")
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        config.validate_hosted_start()
+        assert config.create_metering_session() is None
 
     def test_resolved_hosted_lease_env_json_and_invalid_json(self, monkeypatch):
         import json
