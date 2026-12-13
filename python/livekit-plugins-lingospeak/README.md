@@ -80,8 +80,8 @@ config = LingospeakAvatarConfig(
 avatar = AvatarSession(config)
 session = AgentSession(
     # ... your STT/LLM/TTS ...
-    audio_output=avatar.create_audio_output(room),
 )
+session.output.audio = avatar.create_audio_output(room)
 await session.start(agent, room=room)
 await avatar.start(session, room=room)
 await avatar.wait_for_join()
