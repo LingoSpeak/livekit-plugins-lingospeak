@@ -307,8 +307,8 @@ def test_accept_renewal_fence_epoch_and_stop_rules():
     assert guard.accept_renewal(make_lease(lease_id="other", fence=3, stop_after_ms=99999)) is False
     assert guard.deadline == unchanged_deadline
 
-    assert guard.accept_renewal(make_lease(fence=2, stop_after_ms=5000)) is True
-    assert guard.deadline == pytest.approx(106.0)
+    assert guard.accept_renewal(make_lease(fence=2, stop_after_ms=5000)) is False
+    assert guard.deadline == unchanged_deadline
 
     assert guard.stop(StopReason.REVOKED) is True
     assert guard.accept_renewal(make_lease(fence=9, stop_after_ms=60000)) is False
@@ -798,13 +798,14 @@ def test_http_renew_merges_partial_body_and_sends_expected_request():
         transport = FakeTransport()
         transport.script = [(200, json.dumps({"stop_after_ms": 12345, "fence": 7}).encode("utf-8"))]
         reporter = HttpServiceReporter("https://api.test/", "token", transport=transport, sleep=FakeSleep())
-        lease = make_lease()
+        lease = make_lease(expires_at_unix_ms=1700000060000)
         renewed = await reporter.renew(lease)
         assert renewed is not None
         assert renewed.lease_id == "lease-1"
         assert renewed.epoch == 1
         assert renewed.fence == 7
         assert renewed.stop_after_ms == 12345
+        assert renewed.expires_at_unix_ms == 1700000060000
         assert renewed.room == "room-1"
         assert renewed.session_id == "session-1"
         assert renewed.worker_id == "worker-1"
@@ -812,13 +813,17 @@ def test_http_renew_merges_partial_body_and_sends_expected_request():
         method, url, headers, body, status = transport.renew_calls()[0]
         assert method == "POST"
         assert url == "https://api.test/v1/service/hosted/renew"
-        assert headers["Idempotency-Key"] == "hosted-renew:lease-1:1:1"
+        assert headers["Idempotency-Key"] == "hosted-renew:lease-1:1:1:1700000060000"
         assert headers["Authorization"] == "Bearer token"
         assert json.loads(body.decode("utf-8")) == {
             "lease_id": "lease-1",
             "epoch": 1,
             "fence": 1,
             "worker_id": "worker-1",
+            "room": "room-1",
+            "dispatch_job_id": "job-1",
+            "rate_revision": "rev-1",
+            "expected_expires_at_ms": 1700000060000,
         }
         assert status == 200
 
@@ -843,14 +848,14 @@ def test_http_renew_rejection_and_transient_failures():
             transport.script = [response]
             reporter = HttpServiceReporter("https://api.test", "token", transport=transport, sleep=FakeSleep())
             with pytest.raises(LeaseRejected) as raised:
-                await reporter.renew(make_lease())
+                await reporter.renew(make_lease(expires_at_unix_ms=1700000060000))
             assert raised.value.reason is expected_reason
 
         for response in [(500, b"down"), (429, b"busy"), OSError("network down"), TimeoutError("timed out")]:
             transport = FakeTransport()
             transport.script = [response]
             reporter = HttpServiceReporter("https://api.test", "token", transport=transport, sleep=FakeSleep())
-            assert await reporter.renew(make_lease()) is None
+            assert await reporter.renew(make_lease(expires_at_unix_ms=1700000060000)) is None
 
     asyncio.run(scenario())
 
@@ -1154,5 +1159,244 @@ def test_crash_reconnect_fence_rejects_stale_session_without_double_metering():
 
         await session_a.aclose(final=False)
         await session_b.aclose(final=False)
+
+    asyncio.run(scenario())
+
+
+def test_guard_generations_stale_and_duplicate_acks_never_reset_deadline():
+    clock = FakeClock(mono=100.0, wall_s=1700000000.0)
+    guard = LeaseGuard(
+        make_lease(expires_at_unix_ms=1700000010000, stop_after_ms=10000),
+        enabled=True,
+        clock=clock.monotonic,
+        wall=clock.wall_time,
+    )
+    assert guard.expected_expires_at_ms == 1700000010000
+    assert guard.deadline == pytest.approx(110.0)
+
+    clock.advance(2.0)
+    gen2 = make_lease(expires_at_unix_ms=1700000020000, stop_after_ms=20000)
+    assert guard.accept_renewal(gen2) is True
+    assert guard.expected_expires_at_ms == 1700000020000
+    assert guard.deadline == pytest.approx(120.0)
+
+    clock.advance(3.0)
+    assert guard.accept_renewal(gen2) is False
+    assert guard.deadline == pytest.approx(120.0)
+    assert guard.lease is not None and guard.lease.expires_at_unix_ms == 1700000020000
+
+    late_gen1 = make_lease(expires_at_unix_ms=1700000010000, stop_after_ms=10000)
+    assert guard.accept_renewal(late_gen1) is False
+    assert guard.deadline == pytest.approx(120.0)
+
+    gen3 = make_lease(expires_at_unix_ms=1700000030000, stop_after_ms=30000)
+    assert guard.accept_renewal(gen3) is True
+    assert guard.deadline == pytest.approx(130.0)
+    assert guard.expected_expires_at_ms == 1700000030000
+
+    stale_epoch = make_lease(epoch=2, expires_at_unix_ms=1700000040000, stop_after_ms=40000)
+    assert guard.accept_renewal(stale_epoch) is False
+    assert guard.deadline == pytest.approx(130.0)
+
+    no_expiry = make_lease(fence=9, stop_after_ms=99000)
+    assert guard.accept_renewal(no_expiry) is False
+    assert guard.deadline == pytest.approx(130.0)
+
+    clock.advance(26.0)
+    gen4 = make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000)
+    assert guard.accept_renewal(gen4) is False
+    assert guard.stop_reason is StopReason.EXPIRED
+    assert guard.check() is False
+
+
+def test_http_renew_retries_identical_bytes_within_budget():
+    async def scenario() -> None:
+        clock = FakeClock()
+        transport = FakeTransport()
+        transport.script = [
+            OSError("ack lost"),
+            (
+                200,
+                json.dumps(
+                    {"expires_at_unix_ms": 1700000075000, "stop_after_ms": 75000}
+                ).encode("utf-8"),
+            ),
+        ]
+        sleep = FakeSleep()
+        reporter = HttpServiceReporter(
+            "https://api.test",
+            "token",
+            max_attempts=3,
+            backoff_s=0.25,
+            transport=transport,
+            sleep=sleep,
+        )
+        lease = make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000)
+        renewed = await reporter.renew(
+            lease, remaining_s=30.0, clock=clock.monotonic
+        )
+        assert renewed is not None
+        assert renewed.expires_at_unix_ms == 1700000075000
+        calls = transport.renew_calls()
+        assert len(calls) == 2
+        assert calls[0][3] == calls[1][3]
+        assert calls[0][2]["Idempotency-Key"] == calls[1][2]["Idempotency-Key"]
+        assert calls[0][2]["Idempotency-Key"] == "hosted-renew:lease-1:1:1:1700000060000"
+        assert sleep.delays == [0.25]
+
+        again = await reporter.renew(lease, remaining_s=30.0, clock=clock.monotonic)
+        assert again is renewed
+        assert len(transport.renew_calls()) == 2
+
+    asyncio.run(scenario())
+
+
+def test_http_renew_concurrent_requests_share_one_generation():
+    async def scenario() -> None:
+        transport = FakeTransport()
+        transport.script = [
+            (
+                200,
+                json.dumps(
+                    {"expires_at_unix_ms": 1700000075000, "stop_after_ms": 75000}
+                ).encode("utf-8"),
+            )
+        ]
+        reporter = HttpServiceReporter(
+            "https://api.test", "token", transport=transport, sleep=FakeSleep()
+        )
+        lease = make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000)
+        results = await asyncio.gather(
+            reporter.renew(lease),
+            reporter.renew(lease),
+            reporter.renew(lease),
+        )
+        assert len(transport.renew_calls()) == 1
+        assert results[0] is not None
+        assert results[1] is results[0]
+        assert results[2] is results[0]
+        assert results[0].expires_at_unix_ms == 1700000075000
+
+    asyncio.run(scenario())
+
+
+def test_http_renew_stops_retrying_when_budget_exhausted():
+    async def scenario() -> None:
+        clock = FakeClock()
+
+        def handler(method, url, headers, body):
+            clock.advance_mono(100.0)
+            raise OSError("network down")
+
+        transport = FakeTransport(handler=handler)
+        sleep = FakeSleep()
+        reporter = HttpServiceReporter(
+            "https://api.test",
+            "token",
+            max_attempts=3,
+            backoff_s=0.25,
+            transport=transport,
+            sleep=sleep,
+        )
+        lease = make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000)
+        assert await reporter.renew(lease, remaining_s=15.0, clock=clock.monotonic) is None
+        assert len(transport.renew_calls()) == 1
+        assert sleep.delays == []
+
+    asyncio.run(scenario())
+
+
+def test_http_renew_hung_transport_is_bounded():
+    async def scenario() -> None:
+        calls = []
+
+        async def transport(method, url, headers, body, timeout):
+            calls.append(bytes(body))
+            await asyncio.sleep(30.0)
+            return 200, b"{}"
+
+        reporter = HttpServiceReporter(
+            "https://api.test",
+            "token",
+            max_attempts=3,
+            backoff_s=0.01,
+            transport=transport,
+            sleep=FakeSleep(),
+        )
+        lease = make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000)
+        started = asyncio.get_running_loop().time()
+        result = await reporter.renew(lease, remaining_s=0.2)
+        elapsed = asyncio.get_running_loop().time() - started
+        assert result is None
+        assert elapsed < 2.0
+        assert len(calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_http_renew_missing_expected_expiry_fails_loud_without_io():
+    async def scenario() -> None:
+        transport = FakeTransport()
+        reporter = HttpServiceReporter(
+            "https://api.test", "token", transport=transport, sleep=FakeSleep()
+        )
+        with pytest.raises(LeaseRejected) as raised:
+            await reporter.renew(make_lease())
+        assert raised.value.reason is StopReason.STOPPED
+        assert transport.calls == []
+
+    asyncio.run(scenario())
+
+
+def test_metering_session_hung_renew_hard_stop_independent_of_watchdog():
+    async def scenario() -> None:
+        clock = FakeClock(mono=1000.0, wall_s=1700000000.0)
+        entered: list[bytes] = []
+
+        async def transport(method, url, headers, body, timeout):
+            if url.endswith("/v1/service/hosted/renew"):
+                entered.append(bytes(body))
+                await asyncio.sleep(30.0)
+                return 200, b"{}"
+            return 200, b"{}"
+
+        reporter = HttpServiceReporter(
+            "https://api.test",
+            "token",
+            timeout_s=0.15,
+            max_attempts=1,
+            transport=transport,
+            sleep=FakeSleep(),
+        )
+        guard = LeaseGuard(
+            make_lease(expires_at_unix_ms=1700000002000, stop_after_ms=2000),
+            enabled=True,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+        )
+        session = MeteringSession(
+            guard,
+            reporter,
+            report_interval_s=0.2,
+            frame_s=0.04,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            poll_s=0.01,
+            renew_before_s=0.5,
+            drain_timeout_s=0.5,
+        )
+        await session.start()
+        try:
+            clock.advance(1.6)
+            await wait_until(lambda: len(entered) == 1)
+            clock.advance(1.0)
+            assert session.record_frame(speech=True, idle=False) is False
+            assert guard.stop_reason is StopReason.EXPIRED
+            await wait_until(lambda: guard.stop_reason is StopReason.EXPIRED)
+        finally:
+            started = asyncio.get_running_loop().time()
+            await session.aclose(final=False)
+            assert asyncio.get_running_loop().time() - started < 2.0
+        assert len(entered) == 1
 
     asyncio.run(scenario())
