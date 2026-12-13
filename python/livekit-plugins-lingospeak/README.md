@@ -26,8 +26,28 @@ that gate is met, `pip install livekit-plugins-lingospeak` will work; until
 then it will not find this package.
 
 The wheel is pure Python and pins `livekit-agents==1.9.2` and `livekit==1.2.1`.
-The Rust helper binary is a separate, versioned artifact built from the runtime
-repository (this package never downloads or embeds it):
+The Rust helper binary is a separate, versioned artifact (this package never
+downloads or embeds it).
+
+### Helper binary (macOS release tarball)
+
+On macOS, install the universal (arm64 + x86_64) helper from the GitHub
+`v0.1.0` Release and verify its SHA-256 before extracting it:
+
+```sh
+curl -LO https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases/download/v0.1.0/lingospeak-avatar-helper-0.1.0-macos-universal.tar.gz
+shasum -a 256 lingospeak-avatar-helper-0.1.0-macos-universal.tar.gz
+# expected: 1346c20ddddb3d2f4ce080f0b87f08509ecdb91ade45dba3a997de953ca49274
+tar -xzf lingospeak-avatar-helper-0.1.0-macos-universal.tar.gz
+export LINGOSPEAK_HELPER_BIN="$PWD/lingospeak-avatar-helper"
+```
+
+The tarball contains a single `lingospeak-avatar-helper` binary. Point the
+plugin at it with `LingospeakAvatarConfig(helper_binary=...)`, the
+`LINGOSPEAK_HELPER_BIN` environment variable, or by putting the binary on
+`PATH`.
+
+As an alternative, build the helper from source in the runtime repository:
 
 ```sh
 git clone https://github.com/LingoSpeak/lingospeak-runtime
@@ -35,9 +55,6 @@ cd lingospeak-runtime
 cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper
 # binary: target/release/lingospeak-avatar-helper
 ```
-
-Point the plugin at it with `LingospeakAvatarConfig(helper_binary=...)`, the
-`LINGOSPEAK_HELPER_BIN` environment variable, or by putting the binary on `PATH`.
 
 ## Usage
 
@@ -128,9 +145,11 @@ protocol (documented in the helper's module doc in lingospeak-runtime) can be
 driven from other languages later.
 
 Platform note: speech rendering currently requires the Core ML loader, so the
-helper renders speech on Apple platforms. On other platforms the engine opens,
-idle frames work, and the load fails as a failed engine load until a portable
-loader lands in lingospeak-runtime behind the same `Loader` trait.
+helper renders speech on Apple platforms. A portable ONNX loader has landed
+in lingospeak-runtime behind `--features onnx`, but the release helper build
+does not enable it, so on other platforms the engine opens, idle frames work,
+and the speech load fails as a failed engine load until a helper is built
+with the `onnx` feature enabled.
 
 ## Development
 
