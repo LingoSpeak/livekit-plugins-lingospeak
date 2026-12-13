@@ -20,6 +20,7 @@ import urllib.request
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 __all__ = [
@@ -34,9 +35,14 @@ __all__ = [
     "HttpServiceReporter",
     "IntervalAccumulator",
     "MeteringSession",
+    "METER_ENVELOPE_V2",
+    "path_digest",
+    "sha256_digest",
 ]
 
 log = logging.getLogger(__name__)
+
+METER_ENVELOPE_V2 = 2
 
 
 class StopReason(str, Enum):
@@ -471,6 +477,34 @@ class LeaseGuard:
         return max(0.0, self._deadline - float(self.clock()))
 
 
+def sha256_digest(data: bytes) -> str:
+    """Returns the ``sha256:<hex>`` digest of ``data``."""
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def path_digest(path: str | Path) -> str:
+    """Returns the ``sha256:`` digest of a file, or of a directory tree.
+
+    Directory digests hash each file's relative path and content digest in
+    sorted order, so the result is stable across machines. A missing path
+    returns ``""`` (unknown), never a digest of nothing.
+    """
+    root = Path(path)
+    if root.is_file():
+        digest = hashlib.sha256()
+        with root.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        return "sha256:" + digest.hexdigest()
+    if root.is_dir():
+        digest = hashlib.sha256()
+        for candidate in sorted(p for p in root.rglob("*") if p.is_file()):
+            relative = candidate.relative_to(root).as_posix()
+            digest.update(f"{relative}\0{path_digest(candidate)}\n".encode("utf-8"))
+        return "sha256:" + digest.hexdigest()
+    return ""
+
+
 @dataclasses.dataclass(frozen=True)
 class MeterInterval:
     lease_id: str = ""
@@ -486,9 +520,33 @@ class MeterInterval:
     occurred_at_ms: int = 0
     monotonic_ms: int = 0
     final: bool = False
+    envelope_version: int = 1
+    run_id: str = ""
+    run_digest: str = ""
+    scenario_digest: str = ""
+    helper_digest: str = ""
+    avatar_digest: str = ""
+    frame_seq: int = 0
+    frame_monotonic_ms: int = 0
+
+    def _v2_identity_present(self) -> bool:
+        return bool(
+            self.run_id
+            or self.run_digest
+            or self.scenario_digest
+            or self.helper_digest
+            or self.avatar_digest
+        )
+
+    def resolved_envelope_version(self) -> int:
+        if _is_int(self.envelope_version) and self.envelope_version >= METER_ENVELOPE_V2:
+            return int(self.envelope_version)
+        if self._v2_identity_present():
+            return METER_ENVELOPE_V2
+        return 1
 
     def envelope(self) -> dict:
-        return {
+        data = {
             "lease_id": self.lease_id,
             "epoch": self.epoch,
             "fence": self.fence,
@@ -503,6 +561,71 @@ class MeterInterval:
             "monotonic_ms": self.monotonic_ms,
             "final": self.final,
         }
+        version = self.resolved_envelope_version()
+        if version >= METER_ENVELOPE_V2:
+            data.update(
+                {
+                    "envelope_version": version,
+                    "run_id": self.run_id,
+                    "run_digest": self.run_digest,
+                    "scenario_digest": self.scenario_digest,
+                    "helper_digest": self.helper_digest,
+                    "avatar_digest": self.avatar_digest,
+                    "frame_seq": self.frame_seq,
+                    "frame_monotonic_ms": self.frame_monotonic_ms,
+                }
+            )
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping) -> MeterInterval:
+        """Build an interval from a v1 or v2 envelope mapping.
+
+        Unknown keys are ignored. A pre-v2 envelope (no v2 keys) parses
+        with version 1 and default v2 fields, so it re-emits identically.
+        Wrong-typed optional fields fall back to their defaults.
+        """
+        if not isinstance(data, Mapping):
+            raise ValueError("meter interval data must be a mapping")
+        version = _parse_optional_int(data.get("envelope_version"))
+        if version is None:
+            v2_keys = (
+                "run_id",
+                "run_digest",
+                "scenario_digest",
+                "helper_digest",
+                "avatar_digest",
+                "frame_seq",
+                "frame_monotonic_ms",
+            )
+            version = METER_ENVELOPE_V2 if any(key in data for key in v2_keys) else 1
+
+        def _int(key: str) -> int:
+            return _parse_optional_int(data.get(key)) or 0
+
+        return cls(
+            lease_id=_optional_string(data, "lease_id"),
+            epoch=_int("epoch"),
+            fence=_int("fence"),
+            seq=_int("seq"),
+            served_ms=_int("served_ms"),
+            speaking_ms=_int("speaking_ms"),
+            worker_id=_optional_string(data, "worker_id"),
+            room=_optional_string(data, "room"),
+            dispatch_job_id=_optional_string(data, "dispatch_job_id"),
+            rate_revision=_optional_string(data, "rate_revision"),
+            occurred_at_ms=_int("occurred_at_ms"),
+            monotonic_ms=_int("monotonic_ms"),
+            final=data.get("final") is True,
+            envelope_version=int(version),
+            run_id=_optional_string(data, "run_id"),
+            run_digest=_optional_string(data, "run_digest"),
+            scenario_digest=_optional_string(data, "scenario_digest"),
+            helper_digest=_optional_string(data, "helper_digest"),
+            avatar_digest=_optional_string(data, "avatar_digest"),
+            frame_seq=_int("frame_seq"),
+            frame_monotonic_ms=_int("frame_monotonic_ms"),
+        )
 
     def payload_hash(self) -> str:
         canonical = json.dumps(self.envelope(), sort_keys=True, separators=(",", ":"))
@@ -892,6 +1015,11 @@ class IntervalAccumulator:
         clock=time.monotonic,
         wall=time.time,
         emit,
+        run_id: str = "",
+        run_digest: str = "",
+        scenario_digest: str = "",
+        helper_digest: str = "",
+        avatar_digest: str = "",
     ) -> None:
         self.guard = guard
         self.frame_s = float(frame_s)
@@ -899,11 +1027,18 @@ class IntervalAccumulator:
         self.clock = clock
         self.wall = wall
         self.emit = emit
+        self.run_id = str(run_id or "")
+        self.run_digest = str(run_digest or "")
+        self.scenario_digest = str(scenario_digest or "")
+        self.helper_digest = str(helper_digest or "")
+        self.avatar_digest = str(avatar_digest or "")
         self._served_s = 0.0
         self._speaking_s = 0.0
         self._total_served_s = 0.0
         self._total_speaking_s = 0.0
         self._seq = 0
+        self._frame_seq = 0
+        self._last_frame_monotonic_ms = 0
 
     @property
     def total_served_s(self) -> float:
@@ -937,6 +1072,8 @@ class IntervalAccumulator:
         if speech and not idle:
             self._speaking_s += self.frame_s
             self._total_speaking_s += self.frame_s
+        self._frame_seq += 1
+        self._last_frame_monotonic_ms = int(self.clock() * 1000)
         if self._served_s >= self.report_interval_s:
             self.flush(final=False)
         return True
@@ -964,9 +1101,28 @@ class IntervalAccumulator:
             occurred_at_ms=int(self.wall() * 1000),
             monotonic_ms=int(self.clock() * 1000),
             final=bool(final),
+            envelope_version=(
+                METER_ENVELOPE_V2
+                if (
+                    self.run_id
+                    or self.run_digest
+                    or self.scenario_digest
+                    or self.helper_digest
+                    or self.avatar_digest
+                )
+                else 1
+            ),
+            run_id=self.run_id,
+            run_digest=self.run_digest,
+            scenario_digest=self.scenario_digest,
+            helper_digest=self.helper_digest,
+            avatar_digest=self.avatar_digest,
+            frame_seq=self._frame_seq,
+            frame_monotonic_ms=self._last_frame_monotonic_ms,
         )
         self._served_s = 0.0
         self._speaking_s = 0.0
+        self._last_frame_monotonic_ms = 0
         self.emit(interval)
         return interval
 
@@ -987,6 +1143,11 @@ class MeteringSession:
         renew_before_s: float = 3.0,
         drain_timeout_s: float = 5.0,
         on_stop=None,
+        run_id: str = "",
+        run_digest: str = "",
+        scenario_digest: str = "",
+        helper_digest: str = "",
+        avatar_digest: str = "",
     ) -> None:
         self.guard = guard
         self.reporter = reporter
@@ -1016,6 +1177,11 @@ class MeteringSession:
             clock=resolved_clock,
             wall=resolved_wall,
             emit=self._enqueue,
+            run_id=run_id,
+            run_digest=run_digest,
+            scenario_digest=scenario_digest,
+            helper_digest=helper_digest,
+            avatar_digest=avatar_digest,
         )
         self._accumulator = self.accumulator
 

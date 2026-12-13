@@ -155,6 +155,11 @@ LINGOSPEAK_HELPER_BIN=/path/to/lingospeak-avatar-helper \
   .venv/bin/python python/livekit-plugins-lingospeak/tests/live_integration.py
 ```
 
+Pass `--jsonl PATH` to also write one v2 envelope JSON line per scenario
+result (run/scenario/helper/avatar digests plus the subscriber's last video
+frame sequence and monotonic timestamp); `--run-id` overrides the derived
+run id. Results still print as JSON on stdout.
+
 Required environment for the live script: `LIVEKIT_URL` (or pass `--url`),
 `LSW_LIVEKIT_AGENT_API_KEY` and `LSW_LIVEKIT_AGENT_API_SECRET` to mint the worker,
 agent and subscriber tokens in-process, plus `LSW_LIVEKIT_API_KEY` and

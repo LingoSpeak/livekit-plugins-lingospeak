@@ -59,9 +59,30 @@ export interface PlaybackRpcTarget {
   onPlaybackFinished(options: PlaybackFinishedEvent): void;
 }
 
+/**
+ * A finished event plus its receipt timestamps. `receivedAtMs` is the
+ * wall-clock epoch millisecond at which the RPC was received and
+ * `monotonicMs` the matching `performance.now()` reading, so receivers
+ * can align playback completion with frame/monotonic timelines. A
+ * worker-stamped `received_at_ms` / `monotonic_ms` wire field (or its
+ * camelCase fallback) wins when present and finite; otherwise the local
+ * receipt clocks supply the values, so pre-timestamp payloads parse
+ * unchanged apart from the added fields.
+ */
+export interface PlaybackFinishedPayload extends PlaybackFinishedEvent {
+  receivedAtMs: number;
+  monotonicMs: number;
+}
+
+function finiteNumberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
 export function parsePlaybackFinishedPayload(
   payload: string,
-): PlaybackFinishedEvent {
+  now: () => number = Date.now,
+  monotonicNow: () => number = () => performance.now(),
+): PlaybackFinishedPayload {
   let raw: Record<string, unknown> = {};
   try {
     const parsed: unknown = JSON.parse(payload);
@@ -81,18 +102,30 @@ export function parsePlaybackFinishedPayload(
   const synchronizedTranscript =
     typeof rawTranscript === "string" ? rawTranscript : undefined;
   const interrupted = typeof raw.interrupted === "boolean" ? raw.interrupted : false;
-  return { playbackPosition, interrupted, synchronizedTranscript };
+  const receivedAtMs = finiteNumberOr(
+    raw.received_at_ms ?? raw.receivedAtMs,
+    now(),
+  );
+  const monotonicMs = finiteNumberOr(
+    raw.monotonic_ms ?? raw.monotonicMs,
+    monotonicNow(),
+  );
+  return { playbackPosition, interrupted, synchronizedTranscript, receivedAtMs, monotonicMs };
 }
 
 export function createPlaybackFinishedHandler(
   target: PlaybackRpcTarget,
   destinationIdentity: string,
+  now: () => number = Date.now,
+  monotonicNow: () => number = () => performance.now(),
 ): PlaybackRpcHandler {
   return async (data) => {
     if (data.callerIdentity !== destinationIdentity) {
       return "reject";
     }
-    target.onPlaybackFinished(parsePlaybackFinishedPayload(data.payload));
+    target.onPlaybackFinished(
+      parsePlaybackFinishedPayload(data.payload, now, monotonicNow),
+    );
     return "ok";
   };
 }

@@ -41,16 +41,23 @@ off-allowlist (server configuration, gated on C2).
 
 with `LINGOSPEAK_AVATAR_PACKAGE` and `LINGOSPEAK_HELPER_BIN` set to the Maria
 package and the built helper binary. Exit status is nonzero on any failed check.
+
+With `--jsonl PATH`, each scenario result is also written as one JSON line
+carrying the v2 envelope fields: run and scenario digests, helper and avatar
+package digests, and the subscriber's last video frame sequence number and
+monotonic timestamp. `--run-id` overrides the derived run id.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import math
 import os
+import shutil
 import sys
 import time
 from array import array
@@ -62,6 +69,7 @@ from livekit.api import AccessToken, DeleteRoomRequest, LiveKitAPI, VideoGrants
 
 from livekit.plugins.lingospeak import AvatarWorker, LingospeakAvatarConfig
 from livekit.plugins.lingospeak._resample import float_to_int16_bytes
+from livekit.plugins.lingospeak.metering import path_digest
 
 AVATAR_IDENTITY = "lingospeak-avatar"
 AGENT_IDENTITY = "lingospeak-test-agent"
@@ -113,6 +121,7 @@ class Subscriber:
         self.audio_samples = 0
         self.video_codec: str | None = None
         self.first_video_at: float | None = None
+        self.last_video_frame_monotonic_ms = 0
         self.first_audio_at: float | None = None
         self.audio_frame_info: list[dict] = []
         self.tracks: list[dict] = []
@@ -140,8 +149,10 @@ class Subscriber:
     async def _count_video(self, stream) -> None:
         async for _frame in stream:
             self.video_frames += 1
+            now = time.monotonic()
+            self.last_video_frame_monotonic_ms = int(now * 1000)
             if self.first_video_at is None:
-                self.first_video_at = time.monotonic()
+                self.first_video_at = now
 
     async def _count_audio(self, stream) -> None:
         async for event in stream:
@@ -249,6 +260,8 @@ async def run_scenario(
         result.update(
             {
                 "video_frames": subscriber.video_frames,
+                "video_frame_seq": subscriber.video_frames,
+                "last_video_frame_monotonic_ms": subscriber.last_video_frame_monotonic_ms,
                 "video_fps": round(subscriber.video_frames / measure_seconds, 2),
                 "video_codec": subscriber.video_codec,
                 "audio_frames": subscriber.audio_frames,
@@ -297,6 +310,88 @@ async def run_scenario(
 
 def _result_failed(result: dict) -> bool:
     return bool(result.get("error") or result.get("failed_checks") or result.get("delete_error"))
+
+
+def _canonical_digest(payload: dict) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _scenario_digest(label: str, *, measure_seconds: float, segment_seconds: float) -> str:
+    return _canonical_digest(
+        {
+            "label": label,
+            "measure_seconds": measure_seconds,
+            "segment_seconds": segment_seconds,
+        }
+    )
+
+
+def _run_digest(*, env_mode: str, host: str, avatar_digest: str, helper_digest: str, labels) -> str:
+    return _canonical_digest(
+        {
+            "env_mode": env_mode,
+            "host": host,
+            "avatar_digest": avatar_digest,
+            "helper_digest": helper_digest,
+            "scenarios": list(labels),
+        }
+    )
+
+
+_SECRET_RESULT_KEYS = frozenset(
+    {"agent_key", "agent_secret", "api_key", "api_secret", "token", "access_token"}
+)
+
+
+def build_jsonl_records(
+    results: list[dict],
+    *,
+    run_id: str,
+    run_digest: str,
+    helper_digest: str,
+    avatar_digest: str,
+    emitted_at_ms: int,
+) -> list[dict]:
+    """Builds one v2 envelope record per scenario result (no credential fields)."""
+    records = []
+    for result in results:
+        label = str(result.get("label", ""))
+        records.append(
+            {
+                "envelope_version": 2,
+                "kind": "live_integration_scenario",
+                "run_id": run_id,
+                "run_digest": run_digest,
+                "scenario_digest": _scenario_digest(
+                    label,
+                    measure_seconds=float(result.get("measure_seconds") or 0),
+                    segment_seconds=float(result.get("segment_seconds") or 0),
+                ),
+                "helper_digest": helper_digest,
+                "avatar_digest": avatar_digest,
+                "emitted_at_ms": int(emitted_at_ms),
+                "label": label,
+                "room": str(result.get("room", "")),
+                "frame_seq": int(
+                    result.get("video_frame_seq") or result.get("video_frames") or 0
+                ),
+                "frame_monotonic_ms": int(result.get("last_video_frame_monotonic_ms") or 0),
+                "failed": _result_failed(result),
+                "result": {
+                    key: value
+                    for key, value in result.items()
+                    if key not in _SECRET_RESULT_KEYS
+                },
+            }
+        )
+    return records
+
+
+def write_jsonl_records(path, records: list[dict]) -> None:
+    with open(path, "w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
 
 
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -479,6 +574,20 @@ async def main_async(args) -> int:
     https_url = _derived_https_url(args.url)
 
     stamp = str(int(time.time()))
+    run_id_value = getattr(args, "run_id", None) or f"live-integration-{stamp}"
+    helper_path = (
+        os.environ.get("LINGOSPEAK_HELPER_BIN") or shutil.which("lingospeak-avatar-helper") or ""
+    )
+    helper_digest_value = path_digest(helper_path) if helper_path else ""
+    avatar_digest_value = path_digest(package)
+    parsed_target = _parse_target_url(args.url)
+    run_digest_value = _run_digest(
+        env_mode=env_mode,
+        host=parsed_target[1] if parsed_target else "",
+        avatar_digest=avatar_digest_value,
+        helper_digest=helper_digest_value,
+        labels=["solo"] if args.solo else ["solo", "pair-a", "pair-b"],
+    )
     common = dict(
         url=args.url,
         https_url=https_url,
@@ -498,27 +607,42 @@ async def main_async(args) -> int:
             **common,
         )
     )
-    if args.solo:
-        print(json.dumps({"scenarios": results}, indent=2))
-        return 1 if any(_result_failed(r) for r in results) else 0
-    pair = await asyncio.gather(
-        run_scenario(
-            "pair-a",
-            f"lingospeak-plugin-test-{stamp}-a",
-            measure_seconds=5.0,
-            segment_seconds=2.0,
-            **common,
-        ),
-        run_scenario(
-            "pair-b",
-            f"lingospeak-plugin-test-{stamp}-b",
-            measure_seconds=5.0,
-            segment_seconds=2.0,
-            **common,
-        ),
-    )
-    results.extend(pair)
+    if not args.solo:
+        pair = await asyncio.gather(
+            run_scenario(
+                "pair-a",
+                f"lingospeak-plugin-test-{stamp}-a",
+                measure_seconds=5.0,
+                segment_seconds=2.0,
+                **common,
+            ),
+            run_scenario(
+                "pair-b",
+                f"lingospeak-plugin-test-{stamp}-b",
+                measure_seconds=5.0,
+                segment_seconds=2.0,
+                **common,
+            ),
+        )
+        results.extend(pair)
     print(json.dumps({"scenarios": results}, indent=2))
+    jsonl_path = getattr(args, "jsonl", None)
+    if jsonl_path:
+        try:
+            write_jsonl_records(
+                jsonl_path,
+                build_jsonl_records(
+                    results,
+                    run_id=run_id_value,
+                    run_digest=run_digest_value,
+                    helper_digest=helper_digest_value,
+                    avatar_digest=avatar_digest_value,
+                    emitted_at_ms=int(time.time() * 1000),
+                ),
+            )
+        except OSError as exc:
+            print(f"failed to write --jsonl {jsonl_path}: {exc}", file=sys.stderr)
+            return 2
     return 1 if any(_result_failed(r) for r in results) else 0
 
 
@@ -537,6 +661,8 @@ def main() -> int:
     )
     parser.add_argument("--package", default=None, help="defaults to LINGOSPEAK_AVATAR_PACKAGE")
     parser.add_argument("--solo", action="store_true", help="run only the single-room 10 s scenario")
+    parser.add_argument("--jsonl", default=None, help="also write one v2 envelope JSON line per scenario result")
+    parser.add_argument("--run-id", default=None, help="run id for JSONL envelopes (default: live-integration-<stamp>)")
     args = parser.parse_args()
     logging.basicConfig(level=os.environ.get("LINGOSPEAK_LOG", "WARNING"))
     return asyncio.run(main_async(args))

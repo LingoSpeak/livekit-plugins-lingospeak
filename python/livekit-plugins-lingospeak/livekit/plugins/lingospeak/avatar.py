@@ -124,6 +124,11 @@ class LingospeakAvatarConfig:
     hosted_lease: HostedLease | None = None
     interval_reporter: IntervalReporter | None = None
     meter_report_interval_s: float = 5.0
+    meter_run_id: str = ""
+    meter_run_digest: str = ""
+    meter_scenario_digest: str = ""
+    meter_helper_digest: str = ""
+    meter_avatar_digest: str = ""
 
     def resolved_url(self) -> str | None:
         """The worker room URL from config, or the `LIVEKIT_URL` environment name."""
@@ -237,6 +242,11 @@ class LingospeakAvatarConfig:
             reporter,
             report_interval_s=self.meter_report_interval_s,
             on_stop=_on_stop,
+            run_id=self.meter_run_id,
+            run_digest=self.meter_run_digest,
+            scenario_digest=self.meter_scenario_digest,
+            helper_digest=self.meter_helper_digest,
+            avatar_digest=self.meter_avatar_digest,
         )
 
     def resolved_helper(self) -> Path:
