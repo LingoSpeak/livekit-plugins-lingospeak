@@ -15,7 +15,11 @@ remains there as the alternative/offline path.
 
 The Node sender package lives in
 [`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak). It
-numbers `0.1.0` to pair with the Python release, is sender-only (rendering
-stays in the Python worker), and is not yet published to npm: its
-`package.json` is `private: true` until the npm scope and publish tokens are
-chosen. Its README covers usage, the `lk.*` wire contract, and defaults.
+is sender-only (rendering stays in the Python worker) and is published to
+npm as [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak):
+install it with `npm install @lingospeak/livekit-plugin-lingospeak`. Its
+README covers install, usage, the `lk.*` wire contract, and defaults.
+
+Node `0.1.0` shipped via npm from `main`; the GitHub `v0.1.0` tag predates
+the Node package, so the next tagged cut (`v0.2.0`) will be the first tagged
+release to include it, per the pairing rules in `RELEASE.md`.

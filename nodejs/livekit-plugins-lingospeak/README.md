@@ -9,18 +9,23 @@ repository) runs the FeatherTalk engine and publishes the synchronized H264
 video and speech audio tracks. There is no private transport and no Node-side
 renderer in this package.
 
-Status: not yet published to npm. The package is `private: true` in
-`package.json` until the npm scope and publish tokens are chosen. Build it
-from this repository for now (see Development below).
+Status: published to npm as
+[`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak)
+(version `0.1.0`).
 
-## Install (from this repository)
+## Install
 
 ```sh
-npm install   # exact pins: @livekit/agents 1.11.0, livekit-client 2.26.3, @livekit/rtc-node 1.2.4
-npm run build # tsc -> dist/
+npm install @lingospeak/livekit-plugin-lingospeak
 ```
 
+Node `0.1.0` shipped via npm from `main`; the GitHub `v0.1.0` tag predates
+the Node package, so the next tagged cut (`v0.2.0`) will be the first tagged
+release to include it, per the pairing rules in `RELEASE.md` at the
+repository root.
+
 Requires Node `>=22`. The package is TypeScript strict, ESM (`type: module`).
+To build from this repository instead, see Development below.
 
 ## Usage
 
