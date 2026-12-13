@@ -6,10 +6,10 @@ audio tracks.
 
 ## Install
 
-Install version 0.1.0 from PyPI:
+Install version 0.1.1 from PyPI:
 
 ```sh
-pip install livekit-plugins-lingospeak==0.1.0
+pip install livekit-plugins-lingospeak==0.1.1
 ```
 
 As an alternative (for example, offline installs), install the same `v0.1.0`
