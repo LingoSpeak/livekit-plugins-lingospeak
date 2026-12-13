@@ -12,3 +12,8 @@ export {
 
 /** Alias mirroring the Python package (`AvatarSession = LingospeakAvatarSession` in `livekit.plugins.lingospeak`). */
 export { LingospeakAvatarSession as AvatarSession } from "./avatar-session.js";
+export {
+  parsePlaybackFinishedPayload,
+  type PlaybackFinishedPayload,
+  type PlaybackRpcTarget,
+} from "./playback-rpc.js";

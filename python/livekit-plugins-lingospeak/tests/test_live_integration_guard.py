@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -267,3 +268,102 @@ def test_main_env_mode_from_environment(monkeypatch):
     assert _run_main("ws://127.0.0.1:7880", None) == 2  # stops at missing package, gate passed
     monkeypatch.setenv("LINGOSPEAK_ENV_MODE", "bogus")
     assert _run_main("ws://127.0.0.1:7880", None) == 2  # unselectable mode refused
+
+
+# --- JSONL v2 envelopes ----------------------------------------------------
+
+
+def _sample_result(**overrides):
+    result = {
+        "label": "solo",
+        "room": "room-1",
+        "video_frames": 250,
+        "video_frame_seq": 250,
+        "last_video_frame_monotonic_ms": 1700000123456,
+        "measure_seconds": 10.0,
+        "segment_seconds": 3.0,
+        "failed_checks": [],
+    }
+    result.update(overrides)
+    return result
+
+
+def _records(results):
+    return live.build_jsonl_records(
+        results,
+        run_id="run-1",
+        run_digest="sha256:" + "a" * 64,
+        helper_digest="sha256:" + "b" * 64,
+        avatar_digest="sha256:" + "c" * 64,
+        emitted_at_ms=1700000000000,
+    )
+
+
+def test_jsonl_record_carries_v2_envelope_fields():
+    [record] = _records([_sample_result()])
+    assert record["envelope_version"] == 2
+    assert record["kind"] == "live_integration_scenario"
+    assert record["run_id"] == "run-1"
+    assert record["run_digest"] == "sha256:" + "a" * 64
+    assert record["helper_digest"] == "sha256:" + "b" * 64
+    assert record["avatar_digest"] == "sha256:" + "c" * 64
+    assert record["emitted_at_ms"] == 1700000000000
+    assert record["scenario_digest"] == live._scenario_digest(
+        "solo", measure_seconds=10.0, segment_seconds=3.0
+    )
+    assert record["frame_seq"] == 250
+    assert record["frame_monotonic_ms"] == 1700000123456
+    assert record["failed"] is False
+    assert record["result"]["video_frames"] == 250
+
+
+def test_jsonl_record_failed_result_and_secret_keys_stripped():
+    result = _sample_result(
+        failed_checks=["too few video frames"],
+        agent_secret="do-not-emit",
+        api_key="do-not-emit",
+    )
+    [record] = _records([result])
+    assert record["failed"] is True
+    assert "agent_secret" not in record["result"]
+    assert "api_key" not in record["result"]
+    assert "do-not-emit" not in json.dumps(record)
+
+
+def test_jsonl_write_round_trip(tmp_path):
+    records = _records(
+        [
+            _sample_result(),
+            _sample_result(label="pair-a", measure_seconds=5.0, segment_seconds=2.0),
+        ]
+    )
+    path = tmp_path / "out.jsonl"
+    live.write_jsonl_records(path, records)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    parsed = [json.loads(line) for line in lines]
+    assert parsed == records
+    assert parsed[0]["scenario_digest"] != parsed[1]["scenario_digest"]
+
+
+def test_scenario_and_run_digests_stable_and_sensitive():
+    solo = live._scenario_digest("solo", measure_seconds=10.0, segment_seconds=3.0)
+    assert solo == live._scenario_digest("solo", measure_seconds=10.0, segment_seconds=3.0)
+    assert solo != live._scenario_digest("pair-a", measure_seconds=10.0, segment_seconds=3.0)
+    assert solo.startswith("sha256:") and len(solo) == 71
+    run_a = live._run_digest(
+        env_mode="local",
+        host="127.0.0.1",
+        avatar_digest="sha256:" + "a" * 64,
+        helper_digest="",
+        labels=["solo"],
+    )
+    run_b = live._run_digest(
+        env_mode="local",
+        host="127.0.0.1",
+        avatar_digest="sha256:" + "b" * 64,
+        helper_digest="",
+        labels=["solo"],
+    )
+    assert run_a.startswith("sha256:") and len(run_a) == 71
+    assert run_a != run_b
