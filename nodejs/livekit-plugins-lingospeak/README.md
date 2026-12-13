@@ -64,6 +64,11 @@ playback RPC handlers on that room's local participant. In
 process, so without per-room registration a rejoined session would stream
 audio but never receive `playbackStarted` / `playbackFinished`.
 
+The exported `parsePlaybackFinishedPayload` also stamps each finished payload
+with receipt times (`receivedAtMs` wall clock and `monotonicMs` from
+`performance.now()`); worker-stamped `received_at_ms` / `monotonic_ms` wire
+fields win when present, so older payloads without them still parse.
+
 ## Relation to the Python package
 
 The Python package exposes both sides: `LingospeakAvatarSession` (sender plus

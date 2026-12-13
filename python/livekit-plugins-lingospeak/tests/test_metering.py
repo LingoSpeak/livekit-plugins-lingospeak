@@ -18,6 +18,8 @@ from livekit.plugins.lingospeak.metering import (
     MeteringSession,
     NullReporter,
     StopReason,
+    path_digest,
+    sha256_digest,
 )
 
 
@@ -457,6 +459,157 @@ def test_envelope_keys_and_payload_hash_are_canonical():
     assert interval.payload_hash() == expected_hash
     assert make_interval().payload_hash() == interval.payload_hash()
     assert make_interval(speaking_ms=3001).payload_hash() != interval.payload_hash()
+
+
+def test_meter_interval_v1_dict_round_trips_identically():
+    legacy = make_interval().envelope()
+    parsed = MeterInterval.from_dict(legacy)
+    assert parsed.envelope_version == 1
+    assert parsed.run_id == ""
+    assert parsed.run_digest == ""
+    assert parsed.scenario_digest == ""
+    assert parsed.helper_digest == ""
+    assert parsed.avatar_digest == ""
+    assert parsed.frame_seq == 0
+    assert parsed.frame_monotonic_ms == 0
+    assert parsed.envelope() == legacy
+    assert parsed.payload_hash() == make_interval().payload_hash()
+
+
+def test_meter_interval_v2_envelope_and_from_dict_round_trip():
+    interval = make_interval(
+        envelope_version=2,
+        run_id="run-1",
+        run_digest="sha256:" + "a" * 64,
+        scenario_digest="sha256:" + "b" * 64,
+        helper_digest="sha256:" + "c" * 64,
+        avatar_digest="sha256:" + "d" * 64,
+        frame_seq=42,
+        frame_monotonic_ms=123999,
+    )
+    envelope = interval.envelope()
+    assert envelope["envelope_version"] == 2
+    assert envelope["run_id"] == "run-1"
+    assert envelope["run_digest"] == "sha256:" + "a" * 64
+    assert envelope["scenario_digest"] == "sha256:" + "b" * 64
+    assert envelope["helper_digest"] == "sha256:" + "c" * 64
+    assert envelope["avatar_digest"] == "sha256:" + "d" * 64
+    assert envelope["frame_seq"] == 42
+    assert envelope["frame_monotonic_ms"] == 123999
+    parsed = MeterInterval.from_dict(envelope)
+    assert parsed == interval
+    assert parsed.envelope() == envelope
+    assert parsed.payload_hash() == interval.payload_hash()
+
+
+def test_meter_interval_from_dict_infers_v2_and_ignores_unknown_keys():
+    data = make_interval().envelope()
+    data.update(
+        {
+            "run_digest": "sha256:" + "e" * 64,
+            "frame_seq": 7,
+            "unknown_future_field": {"x": 1},
+        }
+    )
+    parsed = MeterInterval.from_dict(data)
+    assert parsed.envelope_version == 2
+    assert parsed.frame_seq == 7
+    assert parsed.envelope()["run_digest"] == "sha256:" + "e" * 64
+    assert "unknown_future_field" not in parsed.envelope()
+
+
+def test_meter_interval_from_dict_wrong_typed_v2_fields_fall_back():
+    parsed = MeterInterval.from_dict(
+        {
+            "lease_id": "l",
+            "epoch": 1,
+            "fence": 1,
+            "seq": 1,
+            "envelope_version": "two",
+            "run_digest": None,
+            "frame_seq": "x",
+            "frame_monotonic_ms": 1.5,
+            "final": "yes",
+        }
+    )
+    assert parsed.envelope_version == 2  # inferred from the v2 keys present
+    assert parsed.run_digest == ""
+    assert parsed.frame_seq == 0
+    assert parsed.frame_monotonic_ms == 0
+    assert parsed.final is False
+    assert parsed.envelope()["envelope_version"] == 2
+    with pytest.raises(ValueError):
+        MeterInterval.from_dict(["not", "a", "mapping"])
+
+
+def test_accumulator_without_context_stays_v1_but_tracks_frames():
+    clock = FakeClock()
+    emitted = []
+    guard = LeaseGuard(make_lease(), enabled=True, clock=clock.monotonic, wall=clock.wall_time)
+    accumulator = IntervalAccumulator(
+        guard,
+        frame_s=0.04,
+        report_interval_s=1.0,
+        clock=clock.monotonic,
+        wall=clock.wall_time,
+        emit=emitted.append,
+    )
+    for _ in range(25):
+        assert accumulator.record_frame(speech=True, idle=False) is True
+    assert len(emitted) == 1
+    interval = emitted[0]
+    assert interval.frame_seq == 25
+    assert interval.envelope_version == 1
+    assert "frame_seq" not in interval.envelope()
+    assert "run_digest" not in interval.envelope()
+
+
+def test_accumulator_with_context_emits_v2_frames():
+    clock = FakeClock()
+    emitted = []
+    guard = LeaseGuard(make_lease(), enabled=True, clock=clock.monotonic, wall=clock.wall_time)
+    accumulator = IntervalAccumulator(
+        guard,
+        frame_s=0.04,
+        report_interval_s=1.0,
+        clock=clock.monotonic,
+        wall=clock.wall_time,
+        emit=emitted.append,
+        run_id="run-1",
+        run_digest="sha256:" + "a" * 64,
+        scenario_digest="sha256:" + "b" * 64,
+        helper_digest="sha256:" + "c" * 64,
+        avatar_digest="sha256:" + "d" * 64,
+    )
+    for _ in range(50):
+        clock.advance_mono(0.04)
+        assert accumulator.record_frame(speech=True, idle=False) is True
+    assert len(emitted) == 2
+    first, second = emitted
+    assert first.envelope_version == 2
+    assert first.run_id == "run-1"
+    assert first.frame_seq == 25
+    assert second.frame_seq == 50
+    assert 0 < first.frame_monotonic_ms < second.frame_monotonic_ms
+    assert first.envelope()["frame_seq"] == 25
+    assert MeterInterval.from_dict(first.envelope()) == first
+
+
+def test_path_digest_file_directory_and_missing(tmp_path):
+    target = tmp_path / "a.bin"
+    target.write_bytes(b"abc")
+    assert path_digest(target) == sha256_digest(b"abc")
+    assert path_digest(target) == "sha256:" + hashlib.sha256(b"abc").hexdigest()
+    assert path_digest(tmp_path / "missing") == ""
+    package = tmp_path / "pkg"
+    (package / "sub").mkdir(parents=True)
+    (package / "x.txt").write_bytes(b"one")
+    (package / "sub" / "y.txt").write_bytes(b"two")
+    first = path_digest(package)
+    assert first.startswith("sha256:") and len(first) == 71
+    assert path_digest(package) == first
+    (package / "x.txt").write_bytes(b"changed")
+    assert path_digest(package) != first
 
 
 def test_null_reporter_ack_and_no_renewal():
