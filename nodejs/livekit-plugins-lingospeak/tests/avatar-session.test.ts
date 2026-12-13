@@ -139,9 +139,35 @@ describe("LingospeakAvatarSession", () => {
     const session = new LingospeakAvatarSession();
 
     await session.start(asAgentSession(agent), asRoom(room));
-    await expect(session.waitForJoin({ timeout: 150 })).rejects.toThrow(
-      "timed out waiting for avatar participant",
-    );
+    const error = await session
+      .waitForJoin({ timeout: 150 })
+      .then(() => null, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("timed out waiting for avatar participant");
+    expect(message).toContain("check destinationIdentity against the publisher");
+    expect(message).toContain("configured: hosted-render-publisher");
+    expect(message).toContain("Python worker publishes as lingospeak-avatar");
+    expect(message).toContain("default destinationIdentity is hosted-render-publisher");
+    await session.aclose();
+  });
+
+  it("waitForJoin timeout hint names the configured Python worker identity", async () => {
+    const room = new FakeRoom("lingospeak-avatar");
+    room.remoteParticipants.get("lingospeak-avatar")!.trackPublications.clear();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession({
+      destinationIdentity: "lingospeak-avatar",
+    });
+
+    await session.start(asAgentSession(agent), asRoom(room));
+    const error = await session
+      .waitForJoin({ timeout: 150 })
+      .then(() => null, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("configured: lingospeak-avatar");
+    expect(message).toContain("Python worker publishes as lingospeak-avatar");
     await session.aclose();
   });
 
