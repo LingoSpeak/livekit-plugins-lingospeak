@@ -215,7 +215,7 @@ export class FakeRoom extends EventEmitter {
   /** When true, `lk.clear_buffer` RPCs reject (sender-side failure path). */
   failClearBuffer = false;
 
-  constructor(receiverIdentity = "hosted-render-publisher") {
+  constructor(receiverIdentity = "lingospeak-avatar") {
     super();
     this.receiver = new MockAvatarReceiver(receiverIdentity, this);
     this.localParticipant = new FakeLocalParticipant(this);

@@ -53,16 +53,16 @@ beforeEach(() => {
 });
 
 describe("LingospeakAvatarSession", () => {
-  it("defaults destinationIdentity to hosted-render-publisher and provider to lingospeak", () => {
+  it("defaults destinationIdentity to lingospeak-avatar and provider to lingospeak", () => {
     const session = new LingospeakAvatarSession();
-    expect(DEFAULT_DESTINATION_IDENTITY).toBe("hosted-render-publisher");
-    expect(session.avatarIdentity).toBe("hosted-render-publisher");
+    expect(DEFAULT_DESTINATION_IDENTITY).toBe("lingospeak-avatar");
+    expect(session.avatarIdentity).toBe("lingospeak-avatar");
     expect(session.provider).toBe("lingospeak");
     expect(session.audioOutput).toBeNull();
   });
 
   it("start() wires agentSession.output.audio to a DataStreamAudioOutput for the configured destination", async () => {
-    const room = new FakeRoom("hosted-render-publisher");
+    const room = new FakeRoom("lingospeak-avatar");
     const agent = new FakeAgentSession();
     const session = new LingospeakAvatarSession();
 
@@ -76,7 +76,7 @@ describe("LingospeakAvatarSession", () => {
       captureFrame: DataStreamAudioOutput["captureFrame"];
       flush: () => void;
     };
-    expect(output.destinationIdentity).toBe("hosted-render-publisher");
+    expect(output.destinationIdentity).toBe("lingospeak-avatar");
     expect(output.waitPlaybackStart).toBe(true);
 
     // Frames through the wired output reach the mock receiver addressed
@@ -86,19 +86,20 @@ describe("LingospeakAvatarSession", () => {
     await nextTick();
     expect(room.receiver.segments).toHaveLength(1);
     expect(room.receiver.segments[0]!.destinationIdentities).toEqual([
-      "hosted-render-publisher",
+      "lingospeak-avatar",
     ]);
   });
 
   it("honors destinationIdentity / waitPlaybackStart / sampleRate options", async () => {
-    const room = new FakeRoom("lingospeak-avatar");
+    // An explicit non-default identity wins over the lingospeak-avatar default.
+    const room = new FakeRoom("hosted-render-publisher");
     const agent = new FakeAgentSession();
     const session = new LingospeakAvatarSession({
-      destinationIdentity: "lingospeak-avatar",
+      destinationIdentity: "hosted-render-publisher",
       waitPlaybackStart: false,
       sampleRate: 24000,
     });
-    expect(session.avatarIdentity).toBe("lingospeak-avatar");
+    expect(session.avatarIdentity).toBe("hosted-render-publisher");
 
     await session.start(asAgentSession(agent), asRoom(room));
 
@@ -107,7 +108,7 @@ describe("LingospeakAvatarSession", () => {
       waitPlaybackStart: boolean;
       sampleRate?: number;
     };
-    expect(output.destinationIdentity).toBe("lingospeak-avatar");
+    expect(output.destinationIdentity).toBe("hosted-render-publisher");
     expect(output.waitPlaybackStart).toBe(false);
     expect(output.sampleRate).toBe(24000);
   });
@@ -134,7 +135,7 @@ describe("LingospeakAvatarSession", () => {
 
   it("waitForJoin times out when the destination publishes no video track", async () => {
     const room = new FakeRoom();
-    room.remoteParticipants.get("hosted-render-publisher")!.trackPublications.clear();
+    room.remoteParticipants.get("lingospeak-avatar")!.trackPublications.clear();
     const agent = new FakeAgentSession();
     const session = new LingospeakAvatarSession();
 
@@ -146,18 +147,18 @@ describe("LingospeakAvatarSession", () => {
     const message = (error as Error).message;
     expect(message).toContain("timed out waiting for avatar participant");
     expect(message).toContain("check destinationIdentity against the publisher");
-    expect(message).toContain("configured: hosted-render-publisher");
+    expect(message).toContain("configured: lingospeak-avatar");
     expect(message).toContain("Python worker publishes as lingospeak-avatar");
-    expect(message).toContain("default destinationIdentity is hosted-render-publisher");
+    expect(message).toContain("override it (e.g. hosted-render-publisher)");
     await session.aclose();
   });
 
-  it("waitForJoin timeout hint names the configured Python worker identity", async () => {
-    const room = new FakeRoom("lingospeak-avatar");
-    room.remoteParticipants.get("lingospeak-avatar")!.trackPublications.clear();
+  it("waitForJoin timeout hint names an explicitly configured destinationIdentity", async () => {
+    const room = new FakeRoom("hosted-render-publisher");
+    room.remoteParticipants.get("hosted-render-publisher")!.trackPublications.clear();
     const agent = new FakeAgentSession();
     const session = new LingospeakAvatarSession({
-      destinationIdentity: "lingospeak-avatar",
+      destinationIdentity: "hosted-render-publisher",
     });
 
     await session.start(asAgentSession(agent), asRoom(room));
@@ -166,7 +167,7 @@ describe("LingospeakAvatarSession", () => {
       .then(() => null, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
     const message = (error as Error).message;
-    expect(message).toContain("configured: lingospeak-avatar");
+    expect(message).toContain("configured: hosted-render-publisher");
     expect(message).toContain("Python worker publishes as lingospeak-avatar");
     await session.aclose();
   });
@@ -204,5 +205,48 @@ describe("LingospeakAvatarSession", () => {
 
     expect(agent.output.audio).toBe(replacement);
     expect(session.audioOutput).toBeNull();
+  });
+
+  it("same-process rejoin: second and third sessions on new rooms receive playback RPCs", async () => {
+    // No resetSdkRpcStatics() between joins: the first join sets the
+    // SDK's process-global registration flags, which is exactly the
+    // @livekit/agents 1.11.0 rejoin defect (second room never calls
+    // registerRpcMethod). Each join uses a new room and a new session,
+    // like a disconnect + rejoin in one Node process.
+    for (let join = 1; join <= 3; join++) {
+      const room = new FakeRoom("lingospeak-avatar");
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+
+      await session.start(asAgentSession(agent), asRoom(room));
+      const output = session.audioOutput;
+      expect(output).not.toBeNull();
+      const events: string[] = [];
+      output!.on("playbackStarted", () => events.push("started"));
+      output!.on(
+        "playbackFinished",
+        (ev: { playbackPosition: number; interrupted: boolean }) =>
+          events.push(`finished:${ev.playbackPosition}:${ev.interrupted}`),
+      );
+
+      await output!.captureFrame(
+        new AudioFrame(new Int16Array(480).fill(5), 48000, 1, 480),
+      );
+      output!.flush();
+      await nextTick();
+
+      await expect(room.receiver.notifyPlaybackStarted()).resolves.toBe("ok");
+      await expect(room.receiver.notifyPlaybackFinished(0.8, false)).resolves.toBe("ok");
+      expect(events).toEqual(["started", "finished:0.8:false"]);
+
+      const sdk = DataStreamAudioOutput as unknown as {
+        _playbackFinishedRpcRegistered: boolean;
+        _playbackStartedRpcRegistered: boolean;
+      };
+      expect(sdk._playbackFinishedRpcRegistered).toBe(true);
+      expect(sdk._playbackStartedRpcRegistered).toBe(true);
+
+      await session.aclose();
+    }
   });
 });

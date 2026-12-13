@@ -2,18 +2,20 @@ import { AvatarSession, DataStreamAudioOutput } from "@livekit/agents";
 import type { AgentSession } from "@livekit/agents";
 import { TrackKind } from "@livekit/rtc-node";
 import type { Room } from "@livekit/rtc-node";
+import { registerPlaybackRpcHandlers } from "./playback-rpc.js";
 
 /**
- * Default avatar-worker participant identity. Matches the hosted-render
- * publisher identity (`hosted-render-publisher`), which publishes the
- * avatar video + audio tracks. Override with `lingospeak-avatar` (the
- * `LingospeakAvatarConfig` identity default in the Python package) or
- * any other deployment's worker identity.
+ * Default avatar-worker participant identity. Matches the Python worker's
+ * identity default (`DEFAULT_AVATAR_IDENTITY` in
+ * `livekit/plugins/lingospeak/avatar.py`), which publishes the avatar
+ * video + audio tracks. The literal is duplicated across runtimes; keep
+ * the two in step. Override with `hosted-render-publisher` or any other
+ * deployment's worker identity.
  */
-export const DEFAULT_DESTINATION_IDENTITY = "hosted-render-publisher";
+export const DEFAULT_DESTINATION_IDENTITY = "lingospeak-avatar";
 
 export interface LingospeakAvatarSessionOptions {
-  /** Remote avatar worker participant identity. Default: `hosted-render-publisher`. */
+  /** Remote avatar worker participant identity. Default: `lingospeak-avatar`. */
   destinationIdentity?: string;
   /**
    * Sample rate declared to the output constructor. When omitted, each
@@ -30,8 +32,8 @@ export interface LingospeakAvatarSessionOptions {
   waitPlaybackStart?: boolean;
   /**
    * Remote track kind to wait for before streaming starts.
-   * Default `TrackKind.KIND_VIDEO` (both the hosted-render publisher and
-   * the Python worker publish video first). Pass `null` to stream as
+   * Default `TrackKind.KIND_VIDEO` (both the Python worker and the
+   * hosted-render publisher publish video first). Pass `null` to stream as
    * soon as the participant joins.
    */
   waitRemoteTrack?: TrackKind | null;
@@ -59,6 +61,11 @@ export interface LingospeakAvatarSessionOptions {
  *   has `room`, `destinationIdentity`, `sampleRate`, `waitRemoteTrack`,
  *   `waitPlaybackStart`. It has no `clearBufferTimeout` option (that is
  *   Python-only in 1.9.2); none is invented here.
+ * - Playback RPC registration in 1.11.0 is process-global (see
+ *   `src/playback-rpc.ts`), so `createAudioOutput` also registers the
+ *   `lk.playback_started` / `lk.playback_finished` handlers directly
+ *   on each room. Without that, a same-process rejoin streams audio
+ *   but never receives playback events.
  */
 export class LingospeakAvatarSession extends AvatarSession {
   readonly #destinationIdentity: string;
@@ -93,13 +100,20 @@ export class LingospeakAvatarSession extends AvatarSession {
 
   /** Builds the sender output for a room. Mirrors the Python `create_audio_output`. */
   createAudioOutput(room: Room): DataStreamAudioOutput {
-    return new DataStreamAudioOutput({
+    const output = new DataStreamAudioOutput({
       room,
       destinationIdentity: this.#destinationIdentity,
       sampleRate: this.#sampleRate,
       waitRemoteTrack: this.#waitRemoteTrack ?? undefined,
       waitPlaybackStart: this.#waitPlaybackStart,
     });
+    registerPlaybackRpcHandlers(
+      room,
+      output,
+      this.#destinationIdentity,
+      this.#waitPlaybackStart,
+    );
+    return output;
   }
 
   /**
@@ -120,8 +134,9 @@ export class LingospeakAvatarSession extends AvatarSession {
         throw new Error(
           `${error.message}: check destinationIdentity against the publisher ` +
             `publishing the avatar video (configured: ${this.#destinationIdentity}). ` +
-            `The Python worker publishes as lingospeak-avatar; the default ` +
-            `destinationIdentity is hosted-render-publisher.`,
+            `The Python worker publishes as lingospeak-avatar (the default ` +
+            `destinationIdentity); override it (e.g. hosted-render-publisher) ` +
+            `for a hosted-render deployment.`,
           { cause: error },
         );
       }
