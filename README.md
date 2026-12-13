@@ -1,7 +1,8 @@
 # livekit-plugins-lingospeak
 
-LiveKit Agents avatar plugin for LingoSpeak: renders the FeatherTalk avatar from
-streamed TTS audio and publishes synchronized H264 video and speech audio.
+LingoSpeak avatar plugin for LiveKit Agents: push speech audio in, get a
+lip-synced talking avatar participant out, with synchronized video and speech
+audio tracks.
 
 The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak);
 its README covers install, usage, credential rules, and why the Rust engine runs
