@@ -8,8 +8,8 @@ The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugin
 its README covers install, usage, credential rules, and why the Rust engine runs
 as a managed helper subprocess instead of an in-process extension.
 
-The Python package is on PyPI: install version 0.1.0 with
-`pip install livekit-plugins-lingospeak==0.1.0` — see the Install section
+The Python package is on PyPI: install version 0.1.1 with
+`pip install livekit-plugins-lingospeak==0.1.1` — see the Install section
 of the [Python package README](python/livekit-plugins-lingospeak/README.md#install).
 The same `v0.1.0` wheel from the GitHub Release, with SHA-256 verification,
 remains there as the alternative/offline path.
