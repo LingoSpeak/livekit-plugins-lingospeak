@@ -19,9 +19,11 @@ from livekit.agents.voice.avatar import AudioSegmentEnd
 
 from livekit.plugins.lingospeak import (
     HttpServiceReporter,
+    LeaseGuard,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
     LingospeakVideoGenerator,
+    MeteringSession,
 )
 from livekit.plugins.lingospeak._engine import EngineError, EngineFrame, SubprocessEngine
 from livekit.plugins.lingospeak._resample import Resampler, float_to_int16_bytes
@@ -633,18 +635,24 @@ class TestHostedMetering:
 
         asyncio.run(scenario())
 
-    def test_billing_without_lease_yields_nothing_and_drops_audio(self, monkeypatch):
+    def test_billing_without_lease_fails_at_construction(self, monkeypatch):
         self._clear_env(monkeypatch)
+        with pytest.raises(RuntimeError, match="no hosted lease"):
+            self._metered_generator(
+                FakeEngine(),
+                RecordingReporter(),
+                hosted_lease=None,
+                meter_report_interval_s=0.2,
+            )
 
         async def scenario() -> None:
             fake = FakeEngine()
             reporter = RecordingReporter()
-            gen = self._metered_generator(
-                fake,
-                reporter,
-                hosted_lease=None,
-                meter_report_interval_s=0.2,
+            session = MeteringSession(LeaseGuard(None, enabled=True), reporter)
+            config = LingospeakAvatarConfig(
+                avatar_package="unused", fps=50.0, hosted_billing=True
             )
+            gen = LingospeakVideoGenerator(config, engine=fake, metering=session)
             try:
                 assert gen.metering is not None
                 assert gen.metering.enabled
@@ -664,6 +672,35 @@ class TestHostedMetering:
                 await gen.aclose()
 
         asyncio.run(scenario())
+
+    def test_generator_construction_failure_spawns_no_engine(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        spawns = []
+
+        def counting_create_engine(_config):
+            spawns.append(1)
+            return FakeEngine()
+
+        monkeypatch.setattr(
+            LingospeakAvatarConfig, "create_engine", counting_create_engine
+        )
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", hosted_lease=self._lease()
+        )
+        with pytest.raises(RuntimeError, match="no metering reporter"):
+            LingospeakVideoGenerator(config)
+        assert spawns == []
+
+    def test_validate_treats_passed_stop_after_as_expired(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        for stop_after_ms in (0, -5):
+            config = LingospeakAvatarConfig(
+                avatar_package="unused",
+                hosted_lease=self._lease(stop_after_ms=stop_after_ms),
+                interval_reporter=RecordingReporter(),
+            )
+            with pytest.raises(RuntimeError, match="already expired"):
+                config.validate_hosted_start()
 
     def test_expiry_mid_stream_ends_iteration_without_hanging(self, monkeypatch):
         self._clear_env(monkeypatch)

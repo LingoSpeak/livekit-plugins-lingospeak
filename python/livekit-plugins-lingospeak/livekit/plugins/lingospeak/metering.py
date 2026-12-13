@@ -251,12 +251,15 @@ def _reporter_dropped(reporter: object) -> int | None:
         value = getattr(reporter, "dropped", None)
     except Exception:
         return None
-    if value is None:
+    if isinstance(value, bool) or value is None:
         return None
     if callable(value):
         try:
             value = value()
         except Exception:
+            return None
+        if asyncio.iscoroutine(value):
+            value.close()
             return None
     try:
         return int(value)

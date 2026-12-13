@@ -189,6 +189,9 @@ class LingospeakAvatarConfig:
         expires = getattr(lease, "expires_at_unix_ms", None)
         if expires is not None and expires <= time.time() * 1000:
             raise RuntimeError("hosted lease already expired: media will not start")
+        stop_after = getattr(lease, "stop_after_ms", None)
+        if stop_after is not None and stop_after <= 0:
+            raise RuntimeError("hosted lease already expired: media will not start")
         if not self._reporter_configured():
             raise RuntimeError(_REPORTER_NOT_CONFIGURED)
 
@@ -300,8 +303,12 @@ class LingospeakVideoGenerator(VideoGenerator):
         metering: MeteringSession | None = None,
     ) -> None:
         self._config = config
+        if metering is not None:
+            self.metering = metering
+        else:
+            config.validate_hosted_start()
+            self.metering = config.create_metering_session()
         self._engine = engine if engine is not None else config.create_engine()
-        self.metering = metering if metering is not None else config.create_metering_session()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
         self._closed = False
         self._queue: deque = deque()

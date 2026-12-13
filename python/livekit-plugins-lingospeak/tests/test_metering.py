@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import warnings
 
 import pytest
 
@@ -947,6 +948,26 @@ def test_final_interval_terminal_stop_race_settles_once():
         assert session.stats["intervals_acked"] == 1
 
     asyncio.run(scenario())
+
+
+def test_reporter_dropped_coroutine_attribute_is_closed_quietly():
+    class CoroutineDroppedReporter(NullReporter):
+        async def dropped(self):
+            return 3
+
+    clock = FakeClock()
+    guard = LeaseGuard(make_lease(), enabled=True, clock=clock.monotonic, wall=clock.wall_time)
+    session = MeteringSession(
+        guard,
+        CoroutineDroppedReporter(),
+        clock=clock.monotonic,
+        wall=clock.wall_time,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        stats = session.stats
+    assert "reporter_dropped" not in stats
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
 
 
 def test_metering_session_expires_locally_and_fires_user_on_stop_once():
