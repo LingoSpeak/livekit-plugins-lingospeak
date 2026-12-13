@@ -1,10 +1,8 @@
 # livekit-plugins-lingospeak
 
-A LiveKit Agents avatar plugin that renders the LingoSpeak FeatherTalk avatar
-(Maria) from streamed TTS audio and publishes synchronized H264 video and speech
-audio tracks. The inference engine is the Rust `lingospeak-avatar` crate from the
-`lingospeak-runtime` repository, driven by this package through a small helper
-binary (see "Why a helper binary" below).
+LingoSpeak avatar plugin for LiveKit Agents - push speech audio in, get a
+lip-synced talking avatar participant out, with synchronized video and speech
+audio tracks.
 
 ## Install
 
