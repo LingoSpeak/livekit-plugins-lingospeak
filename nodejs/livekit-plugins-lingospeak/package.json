@@ -1,7 +1,6 @@
 {
   "name": "@lingospeak/livekit-plugin-lingospeak",
   "version": "0.1.0",
-  "private": true,
   "description": "Node LiveKit Agents avatar sender for LingoSpeak: streams TTS audio to the remote avatar worker over the standard lk.* DataStream/RPC wire protocol.",
   "license": "MIT",
   "author": "SHi-ON",
