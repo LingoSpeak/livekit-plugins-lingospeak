@@ -23,6 +23,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from .version import __version__ as _PACKAGE_VERSION
+
 __all__ = [
     "HostedLease",
     "StopReason",
@@ -36,6 +38,7 @@ __all__ = [
     "IntervalAccumulator",
     "MeteringSession",
     "METER_ENVELOPE_V2",
+    "USER_AGENT",
     "path_digest",
     "sha256_digest",
 ]
@@ -43,6 +46,8 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 METER_ENVELOPE_V2 = 2
+
+USER_AGENT = f"livekit-plugins-lingospeak/{_PACKAGE_VERSION} (+https://lingospeak.ai)"
 
 
 class StopReason(str, Enum):
@@ -731,6 +736,7 @@ class HttpServiceReporter:
         self, method: str, url: str, headers: dict, body: bytes, timeout: float | None = None
     ) -> tuple[int, bytes]:
         effective_timeout = self.timeout_s if timeout is None else float(timeout)
+        headers = {**headers, "User-Agent": USER_AGENT}
         if self._transport is None:
             return await asyncio.to_thread(
                 self._urllib_transport, method, url, headers, body, effective_timeout

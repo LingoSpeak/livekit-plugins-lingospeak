@@ -8,6 +8,7 @@ import warnings
 
 import pytest
 
+from livekit.plugins.lingospeak.version import __version__
 from livekit.plugins.lingospeak.metering import (
     HostedLease,
     HttpServiceReporter,
@@ -642,12 +643,31 @@ def test_http_report_ack_headers_body_and_idempotency():
             "Authorization": "Bearer secret-token",
             "Content-Type": "application/json",
             "Idempotency-Key": "hosted:lease-1:1:7",
+            "User-Agent": f"livekit-plugins-lingospeak/{__version__} (+https://lingospeak.ai)",
         }
         assert status == 200
         payload = json.loads(body.decode("utf-8"))
         assert payload == interval.envelope()
         assert payload["occurred_at_ms"] == 1700000000000
         assert "charged_mc" not in payload
+
+    asyncio.run(scenario())
+
+
+def test_http_reporter_sends_product_user_agent_on_report_and_renew():
+    expected = f"livekit-plugins-lingospeak/{__version__} (+https://lingospeak.ai)"
+
+    async def scenario() -> None:
+        transport = FakeTransport()
+        reporter = HttpServiceReporter("https://api.test", "token", transport=transport, sleep=FakeSleep())
+        outcome = await reporter.report(make_interval())
+        assert outcome.status == "ack"
+        lease = make_lease(expires_at_unix_ms=1700000060000)
+        await reporter.renew(lease, remaining_s=30.0, clock=FakeClock().monotonic)
+        assert transport.interval_calls()
+        assert transport.renew_calls()
+        for _method, _url, headers, _body, _status in transport.calls:
+            assert headers["User-Agent"] == expected
 
     asyncio.run(scenario())
 
