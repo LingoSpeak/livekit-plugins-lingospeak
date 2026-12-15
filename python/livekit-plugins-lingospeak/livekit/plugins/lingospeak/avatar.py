@@ -262,7 +262,7 @@ class LingospeakAvatarConfig:
                 "LingospeakAvatarConfig.helper_binary, the LINGOSPEAK_HELPER_BIN "
                 "environment variable, or put the binary on PATH (build it from the "
                 "lingospeak-runtime repository: cargo build -p lingospeak-avatar "
-                "--bin lingospeak-avatar-helper)"
+                "--bin lingospeak-avatar-helper --features onnx)"
             )
         return Path(candidate)
 
