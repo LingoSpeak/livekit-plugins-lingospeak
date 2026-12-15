@@ -1,0 +1,233 @@
+"""Frozen standalone-worker audio wire contract, against the real framework receiver.
+
+The fake room implements only the `rtc.Room` surface `DataStreamAudioReceiver`
+uses (participant lookup, byte-stream handler registration, RPC registration).
+Stream filtering, attribute parsing, segment-end and clear handling are the
+pinned livekit-agents 1.9.2 receiver's own code, exercised here with two agent
+participants in the room: the unbound agent joins first, the bound agent
+second, and only the bound agent's audio may reach the generator.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from array import array
+from types import SimpleNamespace
+
+import pytest
+from livekit import rtc
+from livekit.agents.voice.avatar import AudioSegmentEnd, DataStreamAudioReceiver
+
+from livekit.plugins.lingospeak import (
+    AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE,
+    AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE,
+    AUDIO_STREAM_TOPIC,
+    RPC_CLEAR_BUFFER,
+    RPC_PLAYBACK_FINISHED,
+    RPC_PLAYBACK_STARTED,
+    LingospeakAvatarConfig,
+    LingospeakAvatarSession,
+)
+from livekit.plugins.lingospeak._resample import float_to_int16_bytes
+from test_unit import FakeEngine, make_generator
+
+BOUND = "agent-bound"
+OTHER = "agent-other"
+AVATAR = "lingospeak-avatar"
+
+
+class FakeLocalParticipant:
+    def __init__(self, identity: str) -> None:
+        self.identity = identity
+        self.rpc_handlers: dict = {}
+        self._rpc_handlers = self.rpc_handlers
+
+    def register_rpc_method(self, method: str, handler) -> None:
+        self.rpc_handlers[method] = handler
+
+    def unregister_rpc_method(self, method: str) -> None:
+        self.rpc_handlers.pop(method, None)
+
+
+class FakeRoom:
+    """Minimal room: the unbound agent is present first, the bound agent second."""
+
+    def __init__(self, *, connected: bool = True) -> None:
+        self._connected = connected
+        self._handlers: dict[str, list] = {}
+        self.byte_stream_handlers: dict[str, object] = {}
+        self.local_participant = FakeLocalParticipant(AVATAR)
+        active = rtc.ParticipantState.PARTICIPANT_STATE_ACTIVE
+        self.remote_participants = {
+            OTHER: SimpleNamespace(identity=OTHER, state=active, kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT),
+            BOUND: SimpleNamespace(identity=BOUND, state=active, kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT),
+        }
+
+    def isconnected(self) -> bool:
+        return self._connected
+
+    def on(self, event: str, cb) -> None:
+        self._handlers.setdefault(event, []).append(cb)
+
+    def off(self, event: str, cb) -> None:
+        handlers = self._handlers.get(event, [])
+        if cb in handlers:
+            handlers.remove(cb)
+
+    def register_byte_stream_handler(self, topic: str, handler) -> None:
+        self.byte_stream_handlers[topic] = handler
+
+    def unregister_byte_stream_handler(self, topic: str) -> None:
+        self.byte_stream_handlers.pop(topic, None)
+
+
+class FakeReader:
+    def __init__(self, chunks: list[bytes], attributes: dict[str, str]) -> None:
+        self.info = SimpleNamespace(stream_id="stream-1", attributes=attributes)
+        self._chunks = list(chunks)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> bytes:
+        if not self._chunks:
+            raise StopAsyncIteration
+        return self._chunks.pop(0)
+
+
+def pcm_chunks(rate: int, seconds: float, chunk_seconds: float = 0.1) -> list[bytes]:
+    total = int(rate * seconds)
+    per_chunk = int(rate * chunk_seconds)
+    chunks = []
+    sent = 0
+    while sent < total:
+        n = min(per_chunk, total - sent)
+        samples = array(
+            "f",
+            (0.3 * math.sin(2 * math.pi * 300 * (sent + i) / rate) for i in range(n)),
+        )
+        chunks.append(float_to_int16_bytes(samples))
+        sent += n
+    return chunks
+
+
+def stream_reader(rate: int, seconds: float, *, attributes: dict[str, str] | None = None) -> FakeReader:
+    attrs = (
+        attributes
+        if attributes is not None
+        else {
+            AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE: str(rate),
+            AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE: "1",
+        }
+    )
+    return FakeReader(pcm_chunks(rate, seconds), attrs)
+
+
+def test_frozen_names_match_the_pinned_framework_contract() -> None:
+    from livekit.agents.voice.avatar import _datastream_io as framework
+
+    assert AUDIO_STREAM_TOPIC == framework.AUDIO_STREAM_TOPIC == "lk.audio_stream"
+    assert RPC_CLEAR_BUFFER == framework.RPC_CLEAR_BUFFER == "lk.clear_buffer"
+    assert RPC_PLAYBACK_STARTED == framework.RPC_PLAYBACK_STARTED == "lk.playback_started"
+    assert RPC_PLAYBACK_FINISHED == framework.RPC_PLAYBACK_FINISHED == "lk.playback_finished"
+    assert AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE == "sample_rate"
+    assert AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE == "num_channels"
+
+
+def test_agents_output_addresses_only_the_avatar_identity() -> None:
+    async def scenario() -> None:
+        room = FakeRoom(connected=False)
+        session = LingospeakAvatarSession(
+            LingospeakAvatarConfig(avatar_package="unused", identity="my-avatar")
+        )
+        output = session.create_audio_output(room, sample_rate=24000)
+        assert output._destination_identity == "my-avatar"
+
+    asyncio.run(scenario())
+
+
+def test_other_agents_audio_is_ignored_bound_agents_drives_the_generator() -> None:
+    async def scenario() -> None:
+        room = FakeRoom()
+        receiver = DataStreamAudioReceiver(room, sender_identity=BOUND)
+        await receiver.start()
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            handle_stream = room.byte_stream_handlers[AUDIO_STREAM_TOPIC]
+            # Unbound agent streams a full second at a different rate first.
+            handle_stream(stream_reader(24000, 1.0), OTHER)
+            # Bound agent streams 0.4 s at 16 kHz.
+            handle_stream(stream_reader(16000, 0.4), BOUND)
+
+            received = []
+            async for item in receiver:
+                received.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+            audio_frames = [i for i in received if isinstance(i, rtc.AudioFrame)]
+            assert sum(f.samples_per_channel for f in audio_frames) == 6400
+            assert all(f.sample_rate == 16000 for f in audio_frames)
+            assert isinstance(received[-1], AudioSegmentEnd)
+            assert received[-1].interrupted is False
+
+            for item in received:
+                await gen.push_audio(item)
+            assert gen.stats["segments"] == 1
+
+            items = []
+            async for item in gen.__aiter__():
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            audios = [i for i in items if isinstance(i, rtc.AudioFrame)]
+            assert len(videos) == 10
+            assert sum(a.samples_per_channel for a in audios) == 19200
+            assert audios[0].sample_rate == 48000
+            assert isinstance(items[-1], AudioSegmentEnd)
+            assert items[-1].interrupted is False
+        finally:
+            await receiver.aclose()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_clear_buffer_rpc_is_accepted_only_from_the_bound_sender() -> None:
+    async def scenario() -> None:
+        room = FakeRoom()
+        receiver = DataStreamAudioReceiver(room, sender_identity=BOUND)
+        await receiver.start()
+        cleared: list[str] = []
+        receiver.on("clear_buffer", lambda: cleared.append("clear"))
+        try:
+            handler = room.local_participant.rpc_handlers[RPC_CLEAR_BUFFER]
+            other = SimpleNamespace(caller_identity=OTHER, payload="")
+            bound = SimpleNamespace(caller_identity=BOUND, payload="")
+            assert handler(other) == "reject"
+            assert cleared == []
+            assert handler(bound) == "ok"
+            assert cleared == ["clear"]
+        finally:
+            await receiver.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_stream_without_required_attributes_fails_the_receiver() -> None:
+    async def scenario() -> None:
+        room = FakeRoom()
+        receiver = DataStreamAudioReceiver(room, sender_identity=BOUND)
+        await receiver.start()
+        try:
+            handle_stream = room.byte_stream_handlers[AUDIO_STREAM_TOPIC]
+            handle_stream(stream_reader(16000, 0.1, attributes={}), BOUND)
+            with pytest.raises(ValueError, match="sample_rate or num_channels"):
+                async for _item in receiver:
+                    pass
+        finally:
+            await receiver.aclose()
+
+    asyncio.run(scenario())

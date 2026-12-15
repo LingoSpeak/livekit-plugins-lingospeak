@@ -116,6 +116,38 @@ asyncio.run(main())
 The agent side streams TTS audio with the framework's
 `DataStreamAudioOutput(room=agent_room, destination_identity="lingospeak-avatar")`.
 
+## Standalone-worker audio wire contract
+
+A sender that is not using the Agents path streams one reply segment at a
+time to the avatar worker participant. The frozen contract (also in the
+`avatar.py` module docstring) is:
+
+- Byte streams on topic `lk.audio_stream`, addressed to the avatar worker
+  participant identity only. Closing the stream ends the segment.
+- Stream attributes `sample_rate` and `num_channels` (string-encoded
+  integers) are required. The payload is little-endian int16 PCM bytes in
+  any chunking.
+- The worker accepts audio only from its bound sender identity
+  (`LingospeakAvatarConfig.sender_identity`): the `start()`-calling agent
+  in Agents mode, the claim-bound identity in hosted mode. Audio streams
+  from other participants are ignored. If `sender_identity` is unset, the
+  receiver binds to the first agent participant to join the room.
+- Interruption is the `lk.clear_buffer` RPC from the bound sender to the
+  avatar participant. It discards the rest of the open stream and every
+  queued frame, interrupts the renderer, and ends the segment as
+  interrupted. Calls from any other participant are rejected.
+- The worker notifies only the bound sender: `lk.playback_started` when
+  the first audio frame of a segment plays, and `lk.playback_finished`
+  (with `playback_position` seconds and `interrupted`) when it ends or is
+  cleared.
+- Play-once: the avatar publishes the synced voice itself, so the sender
+  must not also publish or play the same speech.
+
+The contract names are exported from the package
+(`AUDIO_STREAM_TOPIC`, `AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE`,
+`AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE`, `RPC_CLEAR_BUFFER`,
+`RPC_PLAYBACK_STARTED`, `RPC_PLAYBACK_FINISHED`).
+
 ## Behavior
 
 - Incoming segments are fed to the renderer in 40 ms chunks at the segment's own
