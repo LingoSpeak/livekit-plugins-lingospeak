@@ -102,7 +102,10 @@ from livekit.plugins.lingospeak import AvatarWorker, LingospeakAvatarConfig
 
 async def main() -> None:
     worker = AvatarWorker(
-        LingospeakAvatarConfig(avatar_package="/path/to/avatar-package.lsavatar")
+        LingospeakAvatarConfig(
+            avatar_package="/path/to/avatar-package.lsavatar",
+            sender_identity="<the agent participant identity bound to this avatar>",
+        )
     )
     await worker.start(url="wss://rtc.example.com", token="<server-minted token>")
     try:
@@ -130,8 +133,9 @@ time to the avatar worker participant. The frozen contract (also in the
 - The worker accepts audio only from its bound sender identity
   (`LingospeakAvatarConfig.sender_identity`): the `start()`-calling agent
   in Agents mode, the claim-bound identity in hosted mode. Audio streams
-  from other participants are ignored. If `sender_identity` is unset, the
-  receiver binds to the first agent participant to join the room.
+  from other participants are ignored. A standalone worker refuses to start
+  with `sender_identity` unset; Agents mode binds to the agent that calls
+  `start()` and rejects a preset identity that does not match it.
 - Interruption is the `lk.clear_buffer` RPC from the bound sender to the
   avatar participant. It discards the rest of the open stream and every
   queued frame, interrupts the renderer, and ends the segment as

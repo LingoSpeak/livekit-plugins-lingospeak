@@ -47,8 +47,10 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   identity (`LingospeakAvatarConfig.sender_identity`): the `start()`-calling
   agent in Agents mode, the claim-bound identity in hosted mode. Streams
   from any other participant are ignored, and a `lk.clear_buffer` RPC from
-  anyone else is rejected. When `sender_identity` is unset, the framework
-  receiver binds to the first agent participant to join the room instead.
+  anyone else is rejected. A standalone worker refuses to start without a
+  bound sender identity instead of binding to whichever agent joins first;
+  Agents mode binds to the `start()`-calling agent and rejects a preset
+  `sender_identity` that does not match that agent.
 - Segment end: a normally closed stream yields
   `AudioSegmentEnd(interrupted=False)` after the engine tail flush. An
   interruption (below) yields `AudioSegmentEnd(interrupted=True)`.
@@ -143,7 +145,10 @@ class LingospeakAvatarConfig:
     room (minted server-side, passed in as config only). The remaining fields mirror the
     engine and the published tracks: 512x512 video at 25 fps (the engine's frame period
     is 40 ms), one 48 kHz audio track, H264 video, and a pending-frame queue bounded at
-    five seconds of frames, oldest dropped first.
+    five seconds of frames, oldest dropped first. `sender_identity` is the one
+    participant identity whose audio the avatar accepts: required on a
+    standalone worker (claim-bound in hosted mode), and in Agents mode bound
+    to the `start()`-calling agent, where a preset value must match it.
 
     Hosted billing is off unless `hosted_billing` is set, a hosted lease is
     supplied, or `LINGOSPEAK_HOSTED_BILLING` forces it on. The lease and the
@@ -680,9 +685,37 @@ class _CodecAvatarRunner(AvatarRunner):
             )
 
 
+def _require_bound_sender(config: LingospeakAvatarConfig) -> None:
+    """Fails when no sender identity is bound. The receiver must never fall
+    back to whichever agent participant happens to join first."""
+    if not config.sender_identity:
+        raise ValueError(
+            "sender_identity is not bound: refusing to start with an unbound "
+            "sender filter. Set LingospeakAvatarConfig.sender_identity to the "
+            "one participant identity whose audio the avatar accepts (the "
+            "claim-bound sender in hosted mode, the agent identity standalone)"
+        )
+
+
+def _bind_agents_sender(
+    config: LingospeakAvatarConfig, calling_identity: str
+) -> LingospeakAvatarConfig:
+    """Binds Agents-mode audio to the `start()`-calling agent identity."""
+    if config.sender_identity:
+        if config.sender_identity != calling_identity:
+            raise ValueError(
+                "sender_identity does not match the start()-calling agent "
+                f"identity ({calling_identity!r}): in Agents mode the avatar "
+                "accepts audio only from the calling agent"
+            )
+        return config
+    return replace(config, sender_identity=calling_identity)
+
+
 def _make_runner(
     room: rtc.Room, config: LingospeakAvatarConfig, *, engine: Engine | None = None
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
+    _require_bound_sender(config)
     receiver = DataStreamAudioReceiver(room, sender_identity=config.sender_identity)
     generator = LingospeakVideoGenerator(config, engine=engine)
     runner = _CodecAvatarRunner(
@@ -764,10 +797,9 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._worker_room = worker_room
         try:
             await worker_room.connect(url, token)
-            if self._config.sender_identity is None:
-                self._config = replace(
-                    self._config, sender_identity=room.local_participant.identity
-                )
+            self._config = _bind_agents_sender(
+                self._config, room.local_participant.identity
+            )
             self._runner, self._receiver, self._generator = _make_runner(
                 worker_room, self._config
             )
@@ -816,10 +848,13 @@ class AvatarWorker:
     """A standalone avatar worker participant for one room, no AgentSession required.
 
     For deployments that run the avatar apart from the agent (its own process or job):
-    `start()` joins the room with the config's url/token, receives the agent's streamed
-    segments, and publishes the avatar tracks. `wait_closed()` returns when the room
-    disconnects. `aclose()` releases the runner, generator, engine helper and connection
-    deterministically, and is safe to call more than once.
+    `start()` joins the room with the config's url/token, receives the bound sender's
+    streamed segments, and publishes the avatar tracks. `sender_identity` must be set
+    on the config (the claim-bound identity in hosted mode, the agent participant
+    identity standalone); `start()` refuses an unbound sender before joining.
+    `wait_closed()` returns when the room disconnects. `aclose()` releases the runner,
+    generator, engine helper and connection deterministically, and is safe to call
+    more than once.
     """
 
     def __init__(
@@ -849,6 +884,7 @@ class AvatarWorker:
                 "tokens are minted server-side and are never created by this plugin"
             )
         self._config.validate_hosted_start()
+        _require_bound_sender(self._config)
         room = rtc.Room()
         self._room = room
         self._disconnected = asyncio.Event()
