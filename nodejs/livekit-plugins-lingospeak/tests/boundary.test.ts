@@ -66,8 +66,8 @@ const FORBIDDEN_PREFIXES = [
   "@cartesia/",
   "@deepgram/",
   "@elevenlabs/",
-  "@google-cloud/speech",
-  "@google-cloud/text-to-speech",
+  "@google-cloud/",
+  "@google/",
   "@livekit/agents-plugin-",
   "@mistralai/",
   "@speechmatics/",
@@ -261,5 +261,52 @@ describe("avatar-only boundary (Node)", () => {
     }
     expect(existsSync(join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/tests"))).toBe(true);
     expect(existsSync(join(REPO_ROOT, "python/livekit-plugins-lingospeak/tests"))).toBe(true);
+  });
+});
+
+describe("forbiddenReason classifier cases", () => {
+  const insideSrc = join(SRC_ROOT, "avatar-session.ts");
+
+  it("flags provider specifiers per category", () => {
+    const flagged = [
+      "@anthropic-ai/sdk",
+      "@google/genai",
+      "@google-cloud/aiplatform",
+      "@google-cloud/text-to-speech",
+      "@livekit/agents-plugin-openai",
+      "@mistralai/mistralai",
+      "@deepgram/deepgram-sdk",
+      "groq-sdk",
+      "cohere-ai",
+      "openai",
+      "onnxruntime-node",
+      "kokoro-js",
+      "../outside-the-src-tree",
+    ];
+    for (const specifier of flagged) {
+      expect(forbiddenReason(specifier, insideSrc), specifier).not.toBeNull();
+    }
+  });
+
+  it("allows framework, builtin, and in-src relative specifiers", () => {
+    const allowed = [
+      "@livekit/agents",
+      "@livekit/rtc-node",
+      "livekit-client",
+      "node:fs",
+      "node:events",
+      "./constants.js",
+      "./playback-rpc.js",
+    ];
+    for (const specifier of allowed) {
+      expect(forbiddenReason(specifier, insideSrc), specifier).toBeNull();
+    }
+  });
+
+  it("flags provider dependency names", () => {
+    for (const name of ["@google/genai", "@google-cloud/speech", "groq-sdk", "cohere-ai"]) {
+      expect(forbiddenDependencyReason(name), name).not.toBeNull();
+    }
+    expect(forbiddenDependencyReason("@livekit/agents")).toBeNull();
   });
 });
