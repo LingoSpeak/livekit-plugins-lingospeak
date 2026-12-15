@@ -135,6 +135,7 @@ _REPORTER_NOT_CONFIGURED = (
 )
 
 FRAME_SECONDS = 0.04
+ENGINE_ERROR_BUDGET = 3
 OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 
@@ -415,6 +416,7 @@ class LingospeakVideoGenerator(
         *,
         engine: Engine | None = None,
         metering: MeteringSession | None = None,
+        on_engine_fatal=None,
     ) -> None:
         super().__init__()
         self._config = config
@@ -425,6 +427,10 @@ class LingospeakVideoGenerator(
             self.metering = config.create_metering_session()
         self._engine = engine if engine is not None else config.create_engine()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
+        self._on_engine_fatal = on_engine_fatal
+        self._consecutive_engine_errors = 0
+        self._fatal = False
+        self._fatal_finished = False
         self._closed = False
         self._queue: deque = deque()
         self.stats = {
@@ -434,6 +440,7 @@ class LingospeakVideoGenerator(
             "segments": 0,
             "interrupts": 0,
             "engine_errors": 0,
+            "engine_fatal": 0,
             "audio_frames_yielded": 0,
             "audio_samples_yielded": 0,
             "lease_stops": 0,
@@ -459,6 +466,59 @@ class LingospeakVideoGenerator(
         loop = asyncio.get_running_loop()
         return loop.run_in_executor(self._executor, fn, *args)
 
+    def _note_engine_error(self, exc: EngineError, what: str) -> bool:
+        """Counts one engine failure; returns True once the failure is fatal.
+
+        A dead helper fails every call, so consecutive failures are the
+        signal: the first two are logged and retried by the caller, the
+        third marks the generator fatal. A successful call resets the
+        count, so transient failures never stop the avatar.
+        """
+        self.stats["engine_errors"] += 1
+        self._consecutive_engine_errors += 1
+        log.warning("lingospeak engine %s failed: %s", what, exc)
+        if self._consecutive_engine_errors >= ENGINE_ERROR_BUDGET and not self._fatal:
+            self._fatal = True
+            self.stats["engine_fatal"] += 1
+            return True
+        return self._fatal
+
+    def _note_engine_success(self) -> None:
+        self._consecutive_engine_errors = 0
+
+    async def _run_engine_counted(self, what: str, fn, *args) -> bool:
+        """Runs one engine call from a push path; False when it failed."""
+        try:
+            await self._run_engine(fn, *args)
+        except EngineError as exc:
+            self._note_engine_error(exc, what)
+            return False
+        self._note_engine_success()
+        return True
+
+    async def _finish_fatal(self) -> None:
+        """Flushes the final metered interval, then notifies the owner once.
+
+        Metering closes first (final flush, watchdog stopped, no renewal
+        after this point) so teardown triggered by the callback cannot
+        cancel the drain. The callback then disconnects the worker room
+        or shuts the job down, ending the session within one loop turn.
+        """
+        if self._fatal_finished:
+            return
+        self._fatal_finished = True
+        if self.metering is not None:
+            try:
+                await self.metering.aclose()
+            except Exception as exc:
+                log.warning("hosted metering close after engine death failed: %s", exc)
+        callback = self._on_engine_fatal
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                log.warning("avatar engine fatal callback failed", exc_info=True)
+
     def _accepting_audio(self) -> bool:
         """False when closed or dropped by a dead hosted lease."""
         if self._closed:
@@ -479,7 +539,7 @@ class LingospeakVideoGenerator(
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
                 self._interrupt_local()
-                await self._run_engine(self._engine.interrupt)
+                await self._run_engine_counted("interrupt", self._engine.interrupt)
             else:
                 await self._flush_segment()
             return
@@ -513,7 +573,7 @@ class LingospeakVideoGenerator(
 
     async def _flush_segment(self) -> None:
         await self._flush_input_buffer()
-        await self._run_engine(self._engine.flush_tail)
+        await self._run_engine_counted("flush", self._engine.flush_tail)
         if self.metering is not None:
             self.metering.flush(final=False)
         self._segment_flushed = True
@@ -538,14 +598,14 @@ class LingospeakVideoGenerator(
         while len(self._inbuf) >= chunk:
             piece = self._inbuf[:chunk]
             del self._inbuf[:chunk]
-            await self._run_engine(self._engine.feed, piece, sample_rate)
+            await self._run_engine_counted("feed", self._engine.feed, piece, sample_rate)
 
     async def _flush_input_buffer(self) -> None:
         if self._inbuf and self._inbuf_rate is not None:
             piece = self._inbuf[:]
             rate = self._inbuf_rate
             self._inbuf = array("f")
-            await self._run_engine(self._engine.feed, piece, rate)
+            await self._run_engine_counted("feed", self._engine.feed, piece, rate)
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
@@ -655,9 +715,11 @@ class LingospeakVideoGenerator(
             try:
                 frames = await self._run_engine(self._engine.pump_frames)
             except EngineError as e:
-                self.stats["engine_errors"] += 1
-                log.warning("lingospeak engine warmup failed: %s", e)
+                if self._note_engine_error(e, "warmup"):
+                    await self._finish_fatal()
+                    return
             else:
+                self._note_engine_success()
                 if frames:
                     self._enqueue(frames)
         while not self._closed:
@@ -671,7 +733,13 @@ class LingospeakVideoGenerator(
                 self._out_rate = None
                 self._emit_playback_finished(interrupted)
                 yield AudioSegmentEnd(interrupted=interrupted)
+                if self._fatal:
+                    await self._finish_fatal()
+                    return
                 continue
+            if self._fatal and not self._queue:
+                await self._finish_fatal()
+                return
             if self._queue:
                 frame = self._queue.popleft()
                 await self._pace()
@@ -710,14 +778,14 @@ class LingospeakVideoGenerator(
                 try:
                     frames = await self._run_engine(self._engine.pump_frames)
                 except EngineError as e:
-                    self.stats["engine_errors"] += 1
-                    log.warning("lingospeak engine error: %s", e)
+                    self._note_engine_error(e, "pump")
                     self._queue.clear()
                     self._segment_open = False
                     self._segment_flushed = False
                     self._segment_end_pending = True
                     self._segment_end_interrupted = True
                     continue
+                self._note_engine_success()
                 if epoch != self._epoch:
                     continue
                 if frames:
@@ -729,10 +797,12 @@ class LingospeakVideoGenerator(
             try:
                 idle = await self._run_engine(self._engine.idle_frame)
             except EngineError as e:
-                self.stats["engine_errors"] += 1
-                log.warning("lingospeak idle frame failed: %s", e)
+                if self._note_engine_error(e, "idle"):
+                    await self._finish_fatal()
+                    return
                 await asyncio.sleep(0.05)
                 continue
+            self._note_engine_success()
             if epoch != self._epoch or self._segment_open or self._segment_flushed:
                 continue
             await self._pace()
@@ -869,11 +939,17 @@ def _forward_playback_events(generator: LingospeakVideoGenerator, target) -> Non
 
 
 def _make_runner(
-    room: rtc.Room, config: LingospeakAvatarConfig, *, engine: Engine | None = None
+    room: rtc.Room,
+    config: LingospeakAvatarConfig,
+    *,
+    engine: Engine | None = None,
+    on_engine_fatal=None,
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
     _require_bound_sender(config)
     receiver = DataStreamAudioReceiver(room, sender_identity=config.sender_identity)
-    generator = LingospeakVideoGenerator(config, engine=engine)
+    generator = LingospeakVideoGenerator(
+        config, engine=engine, on_engine_fatal=on_engine_fatal
+    )
     runner = _CodecAvatarRunner(
         room,
         audio_recv=receiver,
@@ -979,7 +1055,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
                 self._config, room.local_participant.identity
             )
             self._runner, self._receiver, self._generator = _make_runner(
-                worker_room, self._config
+                worker_room, self._config, on_engine_fatal=self._handle_generator_fatal
             )
             _forward_playback_events(self._generator, self)
             await self._runner.start()
@@ -987,6 +1063,29 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         except BaseException:
             await self._teardown_worker()
             raise
+
+    def _handle_generator_fatal(self) -> None:
+        """Schedules job shutdown so the agent session ends with the avatar."""
+        log.error("lingospeak avatar engine died; shutting the job down")
+
+        async def _teardown() -> None:
+            ctx = None
+            try:
+                from livekit.agents.job import get_job_context
+
+                ctx = get_job_context(required=False)
+            except Exception:
+                ctx = None
+            shutdown = getattr(ctx, "shutdown", None) if ctx is not None else None
+            if callable(shutdown):
+                try:
+                    shutdown("avatar engine failed")
+                    return
+                except Exception:
+                    log.warning("avatar job shutdown after engine death failed", exc_info=True)
+            await self.aclose()
+
+        asyncio.get_running_loop().create_task(_teardown())
 
     async def aclose(self) -> None:
         try:
@@ -1076,13 +1175,32 @@ class AvatarWorker(rtc.EventEmitter[Literal["playback_started", "playback_finish
         room.on("connection_state_changed", _on_connection_state_changed)
         try:
             await room.connect(resolved_url, resolved_token)
-            self._runner, self._receiver, self._generator = _make_runner(room, self._config)
+            self._runner, self._receiver, self._generator = _make_runner(
+                room, self._config, on_engine_fatal=self._handle_generator_fatal
+            )
             _forward_playback_events(self._generator, self)
             await self._runner.start()
             self._started = True
         except BaseException:
             await self.aclose()
             raise
+
+    def _handle_generator_fatal(self) -> None:
+        """Disconnects the worker room so `wait_closed()` returns promptly."""
+        log.error("lingospeak avatar engine died; disconnecting the worker room")
+        room = self._room
+
+        async def _disconnect() -> None:
+            try:
+                if room is not None and room.isconnected():
+                    await room.disconnect()
+            except Exception:
+                log.warning("worker room disconnect after engine death failed", exc_info=True)
+            finally:
+                if self._disconnected is not None:
+                    self._disconnected.set()
+
+        asyncio.get_running_loop().create_task(_disconnect())
 
     async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
         """Feeds raw PCM to the started worker. See `LingospeakVideoGenerator.push_pcm`."""
