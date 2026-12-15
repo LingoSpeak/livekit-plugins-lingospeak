@@ -1627,6 +1627,76 @@ def test_watchdog_is_only_renew_caller_and_passes_remaining_budget():
     asyncio.run(scenario())
 
 
+def test_watchdog_rejected_stale_and_mismatched_acks_never_extend_deadline(caplog):
+    async def scenario() -> None:
+        bad_variants = [
+            {"expires_at_unix_ms": 1700000060000, "stop_after_ms": 60000},
+            {"lease_id": "lease-other", "expires_at_unix_ms": 1700000075000, "stop_after_ms": 75000},
+            {"epoch": 2, "expires_at_unix_ms": 1700000075000, "stop_after_ms": 75000},
+            {"fence": 0, "expires_at_unix_ms": 1700000075000, "stop_after_ms": 75000},
+        ]
+        for bad_fields in bad_variants:
+            clock = FakeClock(mono=1000.0, wall_s=1700000000.0)
+            renew_calls: list[object] = []
+
+            class BadAckReporter:
+                async def report(self, interval):
+                    return ReportOutcome(status="ack")
+
+                async def renew(self, lease, **kwargs):
+                    renew_calls.append(object())
+                    data = {
+                        "lease_id": lease.lease_id,
+                        "epoch": lease.epoch,
+                        "fence": lease.fence,
+                        "room": lease.room,
+                        "session_id": lease.session_id,
+                        "worker_id": lease.worker_id,
+                        "dispatch_job_id": lease.dispatch_job_id,
+                        "rate_revision": lease.rate_revision,
+                        "expires_at_unix_ms": lease.expires_at_unix_ms,
+                        "stop_after_ms": lease.stop_after_ms,
+                    }
+                    data.update(bad_fields)
+                    return HostedLease.from_dict(data)
+
+            guard = LeaseGuard(
+                make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000),
+                enabled=True,
+                clock=clock.monotonic,
+                wall=clock.wall_time,
+            )
+            session = MeteringSession(
+                guard,
+                BadAckReporter(),
+                report_interval_s=0.2,
+                frame_s=0.04,
+                clock=clock.monotonic,
+                wall=clock.wall_time,
+                poll_s=0.01,
+                renew_before_s=3.0,
+                drain_timeout_s=0.5,
+            )
+            await session.start()
+            try:
+                clock.advance(58.0)
+                await wait_until(lambda: len(renew_calls) >= 1)
+                await wait_until(lambda: "hosted lease renew ack rejected lease_id=lease-1" in caplog.text)
+                assert guard.expected_expires_at_ms == 1700000060000
+                assert guard.deadline == pytest.approx(1060.0)
+                assert session.record_frame(speech=True, idle=False) is True
+                clock.advance(3.0)
+                await wait_until(lambda: guard.stop_reason is StopReason.EXPIRED)
+                assert session.record_frame(speech=True, idle=False) is False
+                calls_at_stop = len(renew_calls)
+                await asyncio.sleep(0.1)
+                assert len(renew_calls) == calls_at_stop
+            finally:
+                await session.aclose(final=False)
+
+    asyncio.run(scenario())
+
+
 def test_metering_session_hung_renew_hard_stop_independent_of_watchdog():
     async def scenario() -> None:
         clock = FakeClock(mono=1000.0, wall_s=1700000000.0)
