@@ -1,0 +1,223 @@
+"""Interruption accounting: `clear()` heard-ms against frame accounting,
+and playback started/finished event order around an interruption."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from livekit import rtc
+from livekit.agents.voice.avatar import AudioSegmentEnd
+
+from livekit.plugins.lingospeak import (
+    AvatarWorker,
+    LingospeakAvatarConfig,
+    LingospeakAvatarSession,
+)
+from livekit.plugins.lingospeak.avatar import _forward_playback_events
+from test_unit import FakeEngine, make_generator, tone_frames
+
+
+def record_events(gen, log: list) -> None:
+    gen.on("playback_started", lambda ev: log.append(("started", ev)))
+    gen.on("playback_finished", lambda ev: log.append(("finished", ev)))
+
+
+async def next_item(agen):
+    return await asyncio.wait_for(agen.__anext__(), timeout=5)
+
+
+async def wait_for_engine_interrupt(fake: FakeEngine) -> None:
+    for _ in range(200):
+        if fake.interrupts >= 1:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("engine interrupt never ran")
+
+
+def test_normal_segment_events_and_position() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        log: list = []
+        record_events(gen, log)
+        try:
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            agen = gen.__aiter__()
+            while True:
+                item = await next_item(agen)
+                log.append(("item", item))
+                if isinstance(item, AudioSegmentEnd):
+                    break
+            kinds = [kind for kind, _ in log]
+            started_at = kinds.index("started")
+            first_audio_at = next(
+                i for i, (kind, item) in enumerate(log)
+                if kind == "item" and isinstance(item, rtc.AudioFrame)
+            )
+            assert started_at < first_audio_at
+            assert kinds.count("started") == 1
+            finished = [ev for kind, ev in log if kind == "finished"]
+            assert len(finished) == 1
+            assert finished[0].playback_position == pytest.approx(0.4)
+            assert finished[0].interrupted is False
+            # finished is emitted before the segment-end item is yielded.
+            assert kinds.index("finished") == len(kinds) - 2
+            assert gen.stats["last_heard_ms"] == 400
+            # No segment is active now: clear is a no-op and the next item
+            # is an idle frame, not a spurious interrupted segment end.
+            assert gen.clear() == 0
+            idle = await next_item(agen)
+            assert isinstance(idle, rtc.VideoFrame)
+            assert bytes(idle.data)[0] == 255
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_clear_returns_heard_ms_and_event_order_around_interrupt() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        log: list = []
+        record_events(gen, log)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            for _ in range(6):
+                item = await next_item(agen)
+                log.append(("item", item))
+            assert [ev for ev in log if ev[0] == "started"]
+            assert not [ev for ev in log if ev[0] == "finished"]
+
+            at_clear = len(log)
+            heard_ms = gen.clear()
+            assert heard_ms == 120
+            assert gen.stats["audio_frames_yielded"] == 3
+            # Heard ms is frame accounting: 3 yielded speech frames x 40 ms.
+            # (Output samples are 5758, not 5760: the streaming resampler
+            # holds each frame's last sample for the next interpolation.)
+            assert heard_ms == gen.stats["audio_frames_yielded"] * 40
+            assert gen.stats["audio_samples_yielded"] == 5758
+            assert gen.clear() == 0
+
+            end = await next_item(agen)
+            log.append(("item", end))
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+            kinds = [kind for kind, _ in log]
+            finished_at = kinds.index("finished")
+            assert finished_at >= at_clear
+            assert finished_at == len(kinds) - 2
+            finished = [ev for kind, ev in log if kind == "finished"][0]
+            assert finished.playback_position == pytest.approx(heard_ms / 1000)
+            assert finished.interrupted is True
+            assert gen.stats["last_heard_ms"] == 120
+            await wait_for_engine_interrupt(fake)
+
+            # A following segment starts its accounting from zero.
+            for frame in tone_frames(24000, 0.2):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = []
+            while True:
+                item = await next_item(agen)
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+            assert sum(1 for i in items if isinstance(i, rtc.VideoFrame)) == 5
+            finished_events = [ev for kind, ev in log if kind == "finished"]
+            assert len(finished_events) == 2
+            assert finished_events[1].playback_position == pytest.approx(0.2)
+            assert finished_events[1].interrupted is False
+            assert [k for k, _ in log].count("started") == 2
+            assert gen.stats["last_heard_ms"] == 200
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_clear_before_playback_heard_zero_and_no_events() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        log: list = []
+        record_events(gen, log)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            assert gen.clear() == 0
+            end = await next_item(agen)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+            assert log == []
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_clear_with_no_segment_is_a_noop() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            assert gen.clear() == 0
+            assert gen.clear() == 0
+            item = await next_item(agen)
+            assert isinstance(item, rtc.VideoFrame)
+            assert not isinstance(item, AudioSegmentEnd)
+            # No engine interrupt was queued for an idle clear.
+            await asyncio.sleep(0.05)
+            assert fake.interrupts == 0
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_session_and_worker_forward_events_and_delegate_clear() -> None:
+    async def scenario() -> None:
+        config = LingospeakAvatarConfig(avatar_package="unused")
+        targets = [LingospeakAvatarSession(config), AvatarWorker(config)]
+        for target in targets:
+            with pytest.raises(RuntimeError, match="not started"):
+                target.clear()
+            fake = FakeEngine()
+            gen = make_generator(fake)
+            target._generator = gen
+            _forward_playback_events(gen, target)
+            events: list = []
+            target.on("playback_started", lambda ev: events.append(("started", ev)))
+            target.on("playback_finished", lambda ev: events.append(("finished", ev)))
+            agen = gen.__aiter__()
+            try:
+                from array import array
+
+                await gen.push_pcm(array("f", [0.3] * 16000), 16000)
+                await gen.flush_segment()
+                for _ in range(2):
+                    await next_item(agen)
+                assert target.clear() == 40
+                end = await next_item(agen)
+                assert isinstance(end, AudioSegmentEnd)
+                assert end.interrupted is True
+                assert [kind for kind, _ in events] == ["started", "finished"]
+                assert events[1][1].playback_position == pytest.approx(0.04)
+                assert events[1][1].interrupted is True
+            finally:
+                target._generator = None
+                await gen.aclose()
+                if isinstance(target, AvatarWorker):
+                    await target.aclose()
+
+    asyncio.run(scenario())

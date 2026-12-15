@@ -181,6 +181,15 @@ The contract names are exported from the package
   25 fps with no audio track content.
 - An interruption drops every queued frame and partial chunk, interrupts the
   renderer, and emits an interrupted segment end. No stale mouth motion survives it.
+- `clear()` (on the generator, session, or worker) interrupts the same way
+  and returns the heard milliseconds of the interrupted segment: speech
+  frames already yielded, 40 ms each. It returns 0 with no segment active.
+- Playback events: `playback_started` fires on a segment's first yielded
+  frame and `playback_finished` (`playback_position` seconds, `interrupted`)
+  when the segment ends or is cleared. Subscribe with `.on(...)` on the
+  generator, `AvatarSession`, or `AvatarWorker`. The bound sender also
+  receives these as the `lk.playback_started` / `lk.playback_finished`
+  RPCs described in the wire contract above.
 - Queues are bounded (125 frames, five seconds, by default). When the renderer
   runs ahead of the publisher the oldest frame pair is dropped, video and its
   aligned audio together, so A/V sync is kept.
