@@ -953,3 +953,58 @@ class TestHostedMetering:
         monkeypatch.setenv("LINGOSPEAK_HOSTED_LEASE_JSON", "{}")
         with pytest.raises(ValueError):
             config.resolved_hosted_lease()
+
+
+def test_warmup_frames_after_interrupt_are_not_enqueued() -> None:
+    import threading
+
+    class BlockingWarmupEngine(FakeEngine):
+        """The first pump blocks until released, then returns one stale frame."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.pump_started = threading.Event()
+            self.release_pump = threading.Event()
+            self._blocked = False
+
+        def pump_frames(self):  # type: ignore[override]
+            if not self._blocked:
+                self._blocked = True
+                self.pump_started.set()
+                self.release_pump.wait(timeout=5)
+                return [self._frame(array("f", [0.3] * 640), ends=False)]
+            return super().pump_frames()
+
+    async def scenario() -> None:
+        fake = BlockingWarmupEngine()
+        gen = make_generator(fake)
+        try:
+            await gen.push_pcm(array("f", [0.3] * 1920), 16000)
+            agen = gen.__aiter__()
+
+            async def first_item():
+                return await agen.__anext__()
+
+            await gen.flush_segment()
+            task = asyncio.ensure_future(first_item())
+            deadline = asyncio.get_running_loop().time() + 5
+            while not fake.pump_started.is_set():
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.005)
+            assert gen.clear() == 0
+            fake.release_pump.set()
+            end = await asyncio.wait_for(task, timeout=5)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+            # The stale warmup frame must not surface after the interrupted
+            # end: the next item is an idle frame (all-255 BGRA), not the
+            # stale speech frame (tagged 0 in its first byte).
+            nxt = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(nxt, rtc.VideoFrame)
+            assert nxt.data[0] == 255
+            await aclose_quietly(agen)
+        finally:
+            fake.release_pump.set()
+            await gen.aclose()
+
+    asyncio.run(scenario())
