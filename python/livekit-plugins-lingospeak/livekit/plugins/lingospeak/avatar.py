@@ -29,7 +29,13 @@ and partial chunk, interrupts the engine, and makes the iterator emit
 `AudioSegmentEnd(interrupted=True)` instead of any stale mouth motion. A segment that
 ends normally flushes the engine tail and emits `AudioSegmentEnd(interrupted=False)`
 right after the frame that ends the reply, which is what makes the runner notify the
-agent that playback finished.
+agent that playback finished. The same accounting is customer-visible:
+`clear()` interrupts like `clear_buffer` and returns the heard milliseconds
+of the interrupted segment (speech frames already yielded, 40 ms each), and
+the generator emits `playback_started` on a segment's first yielded frame
+and `playback_finished` (with `playback_position` seconds and `interrupted`)
+when its segment end is yielded. `LingospeakAvatarSession` and
+`AvatarWorker` forward both events and delegate `clear()`.
 
 Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
 
@@ -92,7 +98,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from livekit import rtc
 from livekit.agents.voice.avatar import (
@@ -104,6 +110,7 @@ from livekit.agents.voice.avatar import (
     VideoGenerator,
 )
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
+from livekit.agents.voice.io import PlaybackFinishedEvent, PlaybackStartedEvent
 
 from ._engine import Engine, EngineError, SubprocessEngine
 from .metering import (
@@ -391,7 +398,9 @@ def _bgra_to_rgba(bgra: bytes) -> bytes:
     return bytes(rgba)
 
 
-class LingospeakVideoGenerator(VideoGenerator):
+class LingospeakVideoGenerator(
+    VideoGenerator, rtc.EventEmitter[Literal["playback_started", "playback_finished"]]
+):
     """FeatherTalk frames for one avatar, driven by the Agents audio contract.
 
     `push_audio` feeds the engine in 40 ms chunks on one serialized executor thread (the
@@ -407,6 +416,7 @@ class LingospeakVideoGenerator(VideoGenerator):
         engine: Engine | None = None,
         metering: MeteringSession | None = None,
     ) -> None:
+        super().__init__()
         self._config = config
         if metering is not None:
             self.metering = metering
@@ -428,7 +438,11 @@ class LingospeakVideoGenerator(VideoGenerator):
             "audio_samples_yielded": 0,
             "lease_stops": 0,
             "lease_dropped_audio": 0,
+            "last_heard_ms": 0,
         }
+        self._segment_frames_yielded = 0
+        self._segment_playback_started = False
+        self._finished_position_ms: int | None = None
         self._inbuf = array("f")
         self._inbuf_rate: int | None = None
         self._segment_open = False
@@ -516,6 +530,10 @@ class LingospeakVideoGenerator(VideoGenerator):
             self._segment_open = True
             self._segment_flushed = False
             self.stats["segments"] += 1
+            if not self._segment_end_pending:
+                self._segment_frames_yielded = 0
+                self._segment_playback_started = False
+                self._finished_position_ms = None
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
         while len(self._inbuf) >= chunk:
             piece = self._inbuf[:chunk]
@@ -557,6 +575,44 @@ class LingospeakVideoGenerator(VideoGenerator):
         self._interrupt_local()
         future = self._executor.submit(self._engine.interrupt)
         future.add_done_callback(_log_future_error)
+
+    def clear(self) -> int:
+        """Interrupts the current segment like `clear_buffer`, returning heard milliseconds.
+
+        Heard time is the speech frames this generator already yielded for
+        the interrupted segment (40 ms each), captured before anything is
+        dropped. With no segment active this is a no-op returning 0. The
+        `playback_finished` event for the segment is emitted when the
+        iterator yields its interrupted segment end, with the same heard
+        position.
+        """
+        if self._closed or not (self._segment_open or self._segment_flushed):
+            return 0
+        heard_ms = int(round(self._segment_frames_yielded * FRAME_SECONDS * 1000))
+        self._finished_position_ms = heard_ms
+        self._segment_frames_yielded = 0
+        self.clear_buffer()
+        return heard_ms
+
+    def _emit_playback_finished(self, interrupted: bool) -> None:
+        """Emits `playback_finished` once per started segment, then resets its accounting."""
+        if not self._segment_playback_started:
+            return
+        position_ms = (
+            self._finished_position_ms
+            if self._finished_position_ms is not None
+            else int(round(self._segment_frames_yielded * FRAME_SECONDS * 1000))
+        )
+        self._segment_playback_started = False
+        self._segment_frames_yielded = 0
+        self._finished_position_ms = None
+        self.stats["last_heard_ms"] = position_ms
+        self.emit(
+            "playback_finished",
+            PlaybackFinishedEvent(
+                playback_position=position_ms / 1000.0, interrupted=interrupted
+            ),
+        )
 
     async def _lease_stop_pending_end(self) -> bool:
         """Stops locally for a dead lease and reports whether a segment end is owed."""
@@ -613,6 +669,7 @@ class LingospeakVideoGenerator(VideoGenerator):
                 self._segment_flushed = False
                 self._out_resampler = None
                 self._out_rate = None
+                self._emit_playback_finished(interrupted)
                 yield AudioSegmentEnd(interrupted=interrupted)
                 continue
             if self._queue:
@@ -627,8 +684,17 @@ class LingospeakVideoGenerator(VideoGenerator):
                     )
                 if not ok:
                     if await self._lease_stop_pending_end():
+                        self._emit_playback_finished(True)
                         yield AudioSegmentEnd(interrupted=True)
                     return
+                if not frame.idle:
+                    if not self._segment_playback_started:
+                        self._segment_playback_started = True
+                        self.emit(
+                            "playback_started",
+                            PlaybackStartedEvent(created_at=time.time()),
+                        )
+                    self._segment_frames_yielded += 1
                 audio = self._to_audio_frame(frame)
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
@@ -675,6 +741,7 @@ class LingospeakVideoGenerator(VideoGenerator):
                 ok = self.metering.record_frame(speech=False, idle=True)
                 if not ok:
                     if await self._lease_stop_pending_end():
+                        self._emit_playback_finished(True)
                         yield AudioSegmentEnd(interrupted=True)
                     return
             yield self._to_video_frame(idle)
@@ -795,6 +862,12 @@ def _bind_agents_sender(
     return replace(config, sender_identity=calling_identity)
 
 
+def _forward_playback_events(generator: LingospeakVideoGenerator, target) -> None:
+    """Re-emits generator playback events on a session or worker emitter."""
+    generator.on("playback_started", lambda ev: target.emit("playback_started", ev))
+    generator.on("playback_finished", lambda ev: target.emit("playback_finished", ev))
+
+
 def _make_runner(
     room: rtc.Room, config: LingospeakAvatarConfig, *, engine: Engine | None = None
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
@@ -879,6 +952,12 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             )
         await self._generator.flush_segment()
 
+    def clear(self) -> int:
+        """Interrupts the current segment, returning heard milliseconds. See `LingospeakVideoGenerator.clear`."""
+        if self._generator is None:
+            raise RuntimeError("LingospeakAvatarSession is not started: call start() before clear")
+        return self._generator.clear()
+
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
         if self._started:
             raise RuntimeError("LingospeakAvatarSession.start() may only be called once")
@@ -902,6 +981,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             self._runner, self._receiver, self._generator = _make_runner(
                 worker_room, self._config
             )
+            _forward_playback_events(self._generator, self)
             await self._runner.start()
             self._started = True
         except BaseException:
@@ -943,7 +1023,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             raise failure
 
 
-class AvatarWorker:
+class AvatarWorker(rtc.EventEmitter[Literal["playback_started", "playback_finished"]]):
     """A standalone avatar worker participant for one room, no AgentSession required.
 
     For deployments that run the avatar apart from the agent (its own process or job):
@@ -959,6 +1039,7 @@ class AvatarWorker:
     def __init__(
         self, config: LingospeakAvatarConfig | None = None, **config_kwargs
     ) -> None:
+        super().__init__()
         self._config = config if config is not None else LingospeakAvatarConfig(**config_kwargs)
         self._room: rtc.Room | None = None
         self._runner: AvatarRunner | None = None
@@ -996,6 +1077,7 @@ class AvatarWorker:
         try:
             await room.connect(resolved_url, resolved_token)
             self._runner, self._receiver, self._generator = _make_runner(room, self._config)
+            _forward_playback_events(self._generator, self)
             await self._runner.start()
             self._started = True
         except BaseException:
@@ -1015,6 +1097,12 @@ class AvatarWorker:
                 "AvatarWorker is not started: call start() before flush_segment"
             )
         await self._generator.flush_segment()
+
+    def clear(self) -> int:
+        """Interrupts the current segment, returning heard milliseconds. See `LingospeakVideoGenerator.clear`."""
+        if self._generator is None:
+            raise RuntimeError("AvatarWorker is not started: call start() before clear")
+        return self._generator.clear()
 
     async def wait_closed(self) -> None:
         """Waits until the worker's room connection drops."""

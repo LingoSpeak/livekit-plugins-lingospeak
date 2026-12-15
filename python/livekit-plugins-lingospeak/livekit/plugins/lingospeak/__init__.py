@@ -19,6 +19,8 @@ from .avatar import (
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
     LingospeakVideoGenerator,
+    PlaybackFinishedEvent,
+    PlaybackStartedEvent,
     run_avatar_worker,
 )
 from .metering import (
@@ -52,6 +54,8 @@ __all__ = [
     "LingospeakVideoGenerator",
     "MeterInterval",
     "MeteringSession",
+    "PlaybackFinishedEvent",
+    "PlaybackStartedEvent",
     "RPC_CLEAR_BUFFER",
     "RPC_PLAYBACK_FINISHED",
     "RPC_PLAYBACK_STARTED",
