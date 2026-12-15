@@ -901,7 +901,10 @@ class LingospeakVideoGenerator(
         Runs synchronously on the event-loop thread, so the local drop is atomic with
         respect to the iterator. The engine interrupt itself is queued on the same
         single-thread executor as every feed and pump, so it cannot overtake audio that
-        was already handed to the engine before the interruption.
+        was already handed to the engine before the interruption. Must be
+        called on the event-loop thread: it mutates iterator state
+        synchronously with no lock, so calling it from another thread
+        races the iterator.
         """
         if self._closed:
             return
@@ -917,7 +920,9 @@ class LingospeakVideoGenerator(
         dropped. With no segment active this is a no-op returning 0. The
         `playback_finished` event for the segment is emitted when the
         iterator yields its interrupted segment end, with the same heard
-        position.
+        position. Must be called on the event-loop thread, like
+        `clear_buffer`: it mutates iterator state synchronously with no
+        lock, so calling it from another thread races the iterator.
         """
         segment = self._yield_segment()
         if self._closed or segment is None or segment.end_pending:
@@ -988,6 +993,7 @@ class LingospeakVideoGenerator(
                 return
         if not self._warmed and not self._closed:
             self._warmed = True
+            epoch = self._epoch
             try:
                 frames = await self._run_engine(self._engine.pump_frames)
             except EngineError as e:
@@ -996,7 +1002,7 @@ class LingospeakVideoGenerator(
                     return
             else:
                 self._note_engine_success()
-                if frames:
+                if frames and epoch == self._epoch:
                     self._enqueue(frames)
         while not self._closed:
             segment = self._yield_segment()
