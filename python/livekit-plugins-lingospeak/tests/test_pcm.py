@@ -344,3 +344,68 @@ def test_double_flush_segment_yields_exactly_one_end() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_odd_byte_splits_match_one_whole_push() -> None:
+    async def scenario() -> None:
+        pcm = float_to_int16_bytes(tone_floats(16000, 0.2))
+        whole_fake = FakeEngine()
+        whole = make_generator(whole_fake)
+        split_fake = FakeEngine()
+        split = make_generator(split_fake)
+        try:
+            await whole.push_pcm(pcm, 16000)
+            sent = 0
+            while sent < len(pcm):
+                await split.push_pcm(pcm[sent : sent + 777], 16000)
+                sent += 777
+            assert list(split_fake.fed_samples()) == list(whole_fake.fed_samples())
+        finally:
+            await whole.aclose()
+            await split.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_stereo_splits_at_every_offset_match_one_whole_push() -> None:
+    async def scenario() -> None:
+        interleaved = array(
+            "f", [v for i in range(640) for v in (i / 6400.0, 0.5 + i / 6400.0)]
+        )
+        whole_fake = FakeEngine()
+        whole = make_generator(whole_fake)
+        try:
+            await whole.push_pcm(interleaved, 16000, num_channels=2)
+            expected = list(whole_fake.fed_samples())
+            assert len(expected) == 640
+            for offset in range(8):
+                split_fake = FakeEngine()
+                split = make_generator(split_fake)
+                try:
+                    await split.push_pcm(interleaved[:offset], 16000, num_channels=2)
+                    await split.push_pcm(interleaved[offset:], 16000, num_channels=2)
+                    assert list(split_fake.fed_samples()) == expected, offset
+                finally:
+                    await split.aclose()
+        finally:
+            await whole.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_float_memoryviews_are_read_on_their_format() -> None:
+    async def scenario() -> None:
+        for typecode in ("f", "d"):
+            fake = FakeEngine()
+            gen = make_generator(fake)
+            try:
+                samples = array(typecode, [0.25, -0.25] * 3200)
+                await gen.push_pcm(memoryview(samples), 16000)
+                fed = fake.fed_samples()
+                assert len(fed) == 6400
+                assert all(abs(v - 0.25) < 1e-6 or abs(v + 0.25) < 1e-6 for v in fed)
+                assert fed[0] == pytest.approx(0.25, abs=1e-6)
+            finally:
+                await gen.aclose()
+
+    asyncio.run(scenario())
