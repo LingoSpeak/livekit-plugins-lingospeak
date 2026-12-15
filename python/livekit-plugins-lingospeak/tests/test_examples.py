@@ -291,3 +291,31 @@ def test_stream_reply_and_interrupt_reply_on_the_wire_contract() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_speak_pcm_interrupts_segment_when_chunks_raise() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            async def failing_chunks():
+                yield float_to_int16_bytes(tone_floats(16000, 0.2))
+                raise RuntimeError("synthesis failed")
+
+            with pytest.raises(RuntimeError, match="synthesis failed"):
+                await speak_pcm(gen, failing_chunks(), 16000)
+
+            items = await collect_until_segment_end(gen.__aiter__())
+            assert isinstance(items[-1], AudioSegmentEnd)
+            assert items[-1].interrupted is True
+            assert fake.interrupts == 1
+
+            await speak_pcm(
+                gen, byte_chunks(float_to_int16_bytes(tone_floats(16000, 0.2)), 640), 16000
+            )
+            items, _videos, _audios = await collected(gen)
+            assert items[-1].interrupted is False
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())

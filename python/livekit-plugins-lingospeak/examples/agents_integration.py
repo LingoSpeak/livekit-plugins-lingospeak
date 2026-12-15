@@ -16,6 +16,9 @@ def attach_avatar(agent_session: Any, room: Any, avatar: Any) -> None:
     Call this before starting the agent session, then start the avatar
     beside it with `await avatar.start(agent_session, room=room)`. The
     avatar binds its audio to the agent that calls `start()`, and audio
-    from any other participant is ignored.
+    from any other participant is ignored. The room must also be created
+    with its own audio output disabled (`RoomOptions(audio_output=False)`):
+    setting `output.audio` here is only half of the play-once wiring, and
+    without it the agent session publishes the same speech a second time.
     """
     agent_session.output.audio = avatar.create_audio_output(room)
