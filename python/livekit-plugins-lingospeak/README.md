@@ -6,16 +6,23 @@ audio tracks.
 
 ## Install
 
-Install version 0.1.3 from PyPI:
+Install from PyPI, with `livekit-api` for minting room tokens on your server:
 
 ```sh
-pip install livekit-plugins-lingospeak==0.1.3
+pip install livekit-plugins-lingospeak livekit-api
 ```
 
-As an alternative (for example, offline installs), install the same `v0.1.0`
-wheel from the GitHub Release and verify its SHA-256 before installing
-(hashes also recorded in `lingospeak-ai/docs/RELEASES.md` and on the docs
-page <https://docs.lingospeak.ai/platforms/python>):
+Version requirement: the raw PCM, interruption and playback-event APIs
+documented below (`push_pcm`, `clear()`, playback events, the audio-stream
+constants) need plugin version 0.1.15 or later. That version is unreleased
+at the time of writing and will ship in the next plugins release. The
+latest published PyPI build (0.1.3) predates them, so those sections will
+not run on it yet. The Agents quickstart below does run on 0.1.3.
+
+As an alternative (for example, offline installs), install the older
+`v0.1.0` wheel from the GitHub Release and verify its SHA-256 before
+installing (hashes also recorded in `lingospeak-ai/docs/RELEASES.md` and
+on the docs page <https://docs.lingospeak.ai/platforms/python>):
 
 ```sh
 curl -LO https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases/download/v0.1.0/livekit_plugins_lingospeak-0.1.0-py3-none-any.whl
@@ -89,8 +96,8 @@ def mint_avatar_token(room_name: str) -> str:
         room=room_name,
         can_publish=True,
         can_subscribe=False,
-        can_publish_data=False,
-        # the avatar publishes video and voice, and nothing else
+        # data stays on only so playback RPC replies reach the bound sender
+        can_publish_data=True,
         can_publish_sources=["camera", "microphone"],
     )
     return (
@@ -214,6 +221,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+`worker.start()` waits until the participant named by `sender_identity`
+has joined the room, so in a single process connect that sender first (or
+run `start()` as a task), and give the sender's token data publishing so
+its `lk.clear_buffer` RPC and the avatar's playback RPC replies flow.
+
 The agent side streams TTS audio with the framework's
 `DataStreamAudioOutput(room=agent_room, destination_identity="lingospeak-avatar")`.
 
@@ -266,7 +278,9 @@ time to the avatar worker participant. The frozen contract (also in the
 - The worker notifies only the bound sender: `lk.playback_started` when
   the first audio frame of a segment plays, and `lk.playback_finished`
   (with `playback_position` seconds and `interrupted`) when it ends or is
-  cleared.
+  cleared. A sender outside Agents must register handlers for both RPC
+  methods (`register_rpc_method`) before streaming, or these notifications
+  fail in the receiver and are retried.
 - Play-once: the avatar publishes the synced voice itself, so the sender
   must not also publish or play the same speech.
 
