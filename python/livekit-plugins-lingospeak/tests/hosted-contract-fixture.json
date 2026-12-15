@@ -157,7 +157,7 @@
     "header": "X-Lingospeak-Signature",
     "format": "v1=<hex HMAC-SHA256>",
     "key_field": "report_key",
-    "key_encoding": "base64, 32 bytes derived server-side at worker bind from the configured reporting secret and the lease_id",
+    "key_encoding": "base64, 32 bytes derived at worker bind with HKDF-SHA256 from the configured reporting secret (info carries lease_id and epoch)",
     "key_delivery": "claim response only, at the one-use worker bind",
     "canonicalization": "canonical JSON of the report body: object keys sorted, no whitespace (the plugin payload_hash canonicalization)",
     "covers": [
