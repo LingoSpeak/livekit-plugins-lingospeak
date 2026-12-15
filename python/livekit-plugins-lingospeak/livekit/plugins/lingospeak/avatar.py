@@ -172,6 +172,11 @@ _REPORTER_NOT_CONFIGURED = (
 )
 
 FRAME_SECONDS = 0.04
+# Video frames are held back this many frames behind their paired audio in
+# the runner. Presented-output measurement (issue 69 P3.4) puts the mouth
+# about 70 ms ahead of the presented voice once recorder stamp bias is
+# removed, so two frames (80 ms) centres the presented lead near zero.
+PRESENTATION_VIDEO_DELAY_FRAMES = 2
 ENGINE_ERROR_BUDGET = 3
 OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
@@ -1187,8 +1192,11 @@ class _CodecAvatarRunner(AvatarRunner):
 
     `AvatarRunner._publish_track` in livekit-agents 1.9.2 sets no `video_codec`, so this
     subclass repeats its publish step with the codec and encoding the hosted-render
-    measurement chose (H264, 2.5 Mbit/s cap). The exact version pin in `pyproject.toml`
-    is what makes overriding this private step safe.
+    measurement chose (H264, 2.5 Mbit/s cap). `_forward_video` is overridden for the
+    same reason: it holds video frames back `PRESENTATION_VIDEO_DELAY_FRAMES` behind
+    their paired audio, because the presented mouth otherwise leads the presented
+    voice (see the constant). The exact version pin in `pyproject.toml` is what
+    makes overriding these private steps safe.
     """
 
     def __init__(self, *args, codec: str = "h264", **kwargs) -> None:
@@ -1198,6 +1206,69 @@ class _CodecAvatarRunner(AvatarRunner):
         # __init__ but start()/aclose() use `_read_audio_atask`, so aclose()
         # before start() raises AttributeError and masks cancellation.
         self._read_audio_atask = None
+        self._held_video_frames: deque = deque()
+
+    async def _forward_video(self) -> None:
+        """The framework forwarding loop, with video held behind its audio.
+
+        Audio frames go straight to the synchronizer as in 1.9.2. Video
+        frames wait in a small hold queue and are pushed to the
+        synchronizer only once more than the delay count is buffered, so
+        each frame is presented that many frame periods after the audio
+        it was paired with by the generator. A normally ended segment
+        flushes the held frames before the playback-finished
+        notification; an interrupted segment drops them with the rest of
+        the stale mouth motion.
+        """
+        async for frame in self._video_gen:
+            if isinstance(frame, AudioSegmentEnd):
+                if frame.interrupted:
+                    self._held_video_frames.clear()
+                else:
+                    await self._flush_held_video()
+                # notify the agent that the audio has finished playing
+                if self._audio_playing:
+                    notify_task = self._audio_recv.notify_playback_finished(
+                        playback_position=self._playback_position,
+                        interrupted=False,
+                    )
+                    self._audio_playing = False
+                    self._playback_position = 0.0
+                    if asyncio.iscoroutine(notify_task):
+                        task = asyncio.create_task(notify_task)
+                        self._tasks.add(task)
+                        task.add_done_callback(self._tasks.discard)
+                continue
+
+            if not self._video_publication:
+                await self._publish_track()
+
+            if isinstance(frame, rtc.VideoFrame):
+                self._held_video_frames.append(frame)
+                while len(self._held_video_frames) > PRESENTATION_VIDEO_DELAY_FRAMES:
+                    await self._av_sync.push(self._held_video_frames.popleft())
+                continue
+
+            await self._av_sync.push(frame)
+            if isinstance(frame, rtc.AudioFrame):
+                if self._playback_position == 0.0 and frame.duration > 0.0:
+                    notify_task = self._audio_recv.notify_playback_started()
+                    if asyncio.iscoroutine(notify_task):
+                        task = asyncio.create_task(notify_task)
+                        self._tasks.add(task)
+                        task.add_done_callback(self._tasks.discard)
+
+                self._playback_position += frame.duration
+
+    async def _flush_held_video(self) -> None:
+        """Pushes every held video frame to the synchronizer, in order."""
+        while self._held_video_frames:
+            await self._av_sync.push(self._held_video_frames.popleft())
+
+    def _on_clear_buffer(self) -> None:
+        """Drops held video with the stale queue, then the framework step."""
+        self._held_video_frames.clear()
+        super()._on_clear_buffer()
 
     async def _publish_track(self) -> None:
         async with self._lock:
