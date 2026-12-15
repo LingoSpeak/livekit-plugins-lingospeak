@@ -28,7 +28,12 @@ CMD_FLUSH = 2
 CMD_INTERRUPT = 3
 CMD_POKE = 4
 CMD_IDLE = 5
-CMD_SHUTDOWN = 6
+CMD_STATE = 6
+CMD_SHUTDOWN = 11
+
+STATE_IDLE = 0
+STATE_LISTENING = 1
+STATE_THINKING = 2
 
 MSG_FRAME = 7
 MSG_BATCH_END = 8
@@ -73,6 +78,8 @@ class Engine(Protocol):
     def pump_frames(self) -> list[EngineFrame]: ...
 
     def idle_frame(self) -> EngineFrame: ...
+
+    def set_state(self, state_code: int) -> None: ...
 
     def close(self) -> None: ...
 
@@ -264,6 +271,13 @@ class SubprocessEngine:
             if frame is None:
                 raise EngineError("the helper sent no idle frame")
             return frame
+
+    def set_state(self, state_code: int) -> None:
+        """Sends the avatar state (idle, listening, or thinking) as one u8 byte."""
+        if state_code not in (STATE_IDLE, STATE_LISTENING, STATE_THINKING):
+            raise ValueError(f"unknown avatar state code: {state_code!r}")
+        with self._lock:
+            self._write_message(CMD_STATE, bytes([state_code]))
 
     def close(self) -> None:
         """Shuts the helper down deterministically. Safe to call more than once."""
