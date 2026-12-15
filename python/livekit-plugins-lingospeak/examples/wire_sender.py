@@ -17,6 +17,8 @@ from livekit.plugins.lingospeak import (
     AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE,
     AUDIO_STREAM_TOPIC,
     RPC_CLEAR_BUFFER,
+    RPC_PLAYBACK_FINISHED,
+    RPC_PLAYBACK_STARTED,
 )
 
 
@@ -43,6 +45,19 @@ async def stream_reply(
             await writer.write(chunk)
     finally:
         await writer.aclose()
+
+
+def register_playback_handlers(room: Any, on_started: Any, on_finished: Any) -> None:
+    """Registers handlers for the avatar's playback RPCs. Call before streaming.
+
+    A sender outside Agents must register both methods or the avatar's
+    `lk.playback_started` / `lk.playback_finished` notifications fail in
+    its receiver and are retried. The started handler receives an empty
+    payload; the finished payload is JSON with `playback_position`
+    seconds and `interrupted`.
+    """
+    room.local_participant.register_rpc_method(RPC_PLAYBACK_STARTED, on_started)
+    room.local_participant.register_rpc_method(RPC_PLAYBACK_FINISHED, on_finished)
 
 
 async def interrupt_reply(room: Any, *, destination_identity: str) -> str:

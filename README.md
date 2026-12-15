@@ -13,11 +13,12 @@ byte-stream wire contract, interruption, playback events, and latency
 rules, with runnable samples in
 [`python/livekit-plugins-lingospeak/examples`](python/livekit-plugins-lingospeak/examples).
 
-The Python package is on PyPI: install version 0.1.3 with
-`pip install livekit-plugins-lingospeak==0.1.3` — see the Install section
-of the [Python package README](python/livekit-plugins-lingospeak/README.md#install).
-The same `v0.1.0` wheel from the GitHub Release, with SHA-256 verification,
-remains there as the alternative/offline path.
+The Python package is on PyPI (latest published build 0.1.3):
+`pip install livekit-plugins-lingospeak` — see the Install section of the
+[Python package README](python/livekit-plugins-lingospeak/README.md#install).
+The raw PCM, interruption and playback-event APIs need version 0.1.15 or
+later, which is unreleased at the time of writing and ships in the next
+plugins release.
 
 The Node sender package lives in
 [`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak). It
