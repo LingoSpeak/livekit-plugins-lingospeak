@@ -74,6 +74,38 @@ without emitting a finished event. A finite `playbackPosition` is clamped to
 `[0, MAX_PLAYBACK_POSITION_SECONDS]` and `synchronizedTranscript` is truncated
 to `MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH` characters.
 
+## Raw PCM
+
+After `start()`, send raw PCM without an `AgentSession` TTS path:
+
+```ts
+await avatar.pushPcm(samples, sampleRate, { numChannels });
+await avatar.flushSegment();
+```
+
+`pushPcm(samples, sampleRate, options?)` accepts `Int16Array`,
+`Float32Array`, `Float64Array`, and `Uint8Array` little-endian int16
+bytes (including `Buffer`). Float samples are clamped to [-1, 1] with
+non-finite values converted to silence, then scaled to int16. Chunking
+may split anywhere inside a segment: a trailing odd byte and a
+trailing partial multi-channel frame carry to the next call and drop
+at `flushSegment()`. `pushPcm` snapshots the sample buffer when it is
+called, so the caller may reuse or mutate the buffer immediately
+afterwards. The sample rate must be an integer between 1 and
+384000 and must stay constant within a segment; call `flushSegment()`
+before changing it. `numChannels` (default 1) must be 1 or 2, must
+also stay constant within a segment, and is preserved on the wire.
+Do not mix `pushPcm` with frames captured through
+`agentSession.output.audio` inside the same segment: finish the
+segment with `flushSegment()` before switching between raw PCM and
+the framework audio path. This package does not resample on the sender:
+the segment rate travels in the stream attributes and the avatar
+worker resamples its published track. `pushPcm` before `start()`
+rejects with a not-started error and captures nothing, as does a push
+with an invalid rate, channel count, or sample type. Calls are
+serialized in order, so `pushPcm` / `flushSegment` / `pushPcm` /
+`flushSegment` can be pipelined without awaiting each call.
+
 ## Relation to the Python package
 
 The Python package exposes both sides: `LingospeakAvatarSession` (sender plus
