@@ -309,3 +309,38 @@ def test_push_audio_downmixes_stereo_frames() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_idle_flush_segment_is_a_noop() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            await gen.flush_segment()
+            item = await asyncio.wait_for(gen.__aiter__().__anext__(), timeout=3)
+            assert isinstance(item, rtc.VideoFrame)
+            assert fake.flush_count == 0
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_double_flush_segment_yields_exactly_one_end() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            await gen.push_pcm(tone_floats(16000, 0.2), 16000)
+            await gen.flush_segment()
+            await gen.flush_segment()
+            items = await collect_until_segment_end(gen.__aiter__())
+            ends = [i for i in items if isinstance(i, AudioSegmentEnd)]
+            assert len(ends) == 1
+            await gen.flush_segment()
+            item = await asyncio.wait_for(gen.__aiter__().__anext__(), timeout=3)
+            assert isinstance(item, rtc.VideoFrame)
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
