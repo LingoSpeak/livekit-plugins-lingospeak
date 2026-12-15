@@ -4,6 +4,8 @@ LingoSpeak avatar plugin for LiveKit Agents: push speech audio in, get a
 lip-synced talking avatar participant out, with synchronized video and speech
 audio tracks.
 
+The plugin is avatar-only: it includes no speech-to-text, language model, text-to-speech or voice activity detection. Bring your own providers, or push raw PCM audio.
+
 The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak);
 its README covers install, usage, credential rules, and how the companion
 renderer program is installed separately and selected by config. The
