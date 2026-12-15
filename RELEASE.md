@@ -8,7 +8,9 @@ READMEs in this repository. Anything not directly evidenced in those sources
 or in the published `v0.1.0` GitHub Release is marked `[INFERENCE]`.
 
 There is no release script and no CI workflow in this repository; every step
-below is run by hand from a clean checkout.
+below is run by hand from a clean checkout. The one exception is
+`scripts/sync_version.py`, which derives and checks the Node version
+surfaces from `version.py` (see "Single version source" below).
 
 ## Artifacts in one cut
 
@@ -25,18 +27,30 @@ the `v` belongs only to the tag and release name. The `v0.1.0` cut shipped
 the wheel, sdist and helper tarball with recorded sizes and SHA-256 hashes in
 its release notes; the Node package did not exist in that cut.
 
-## Version literals (one release commit)
+## Single version source (one hand-edited literal)
 
-Both literals carry the same version string and are edited in the same
-release-prep commit, with no other version surface hand-edited (RELEASES.md
-§2; root README: the Node package "numbers `0.1.0` to pair with the Python
-release"):
+There is exactly one hand-edited version literal:
+`python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py`
+— `__version__ = "<VERSION>"`, bare `MAJOR.MINOR.PATCH` with no `v` prefix.
+`pyproject.toml` declares `dynamic = ["version"]` and hatch reads this
+file, so there is no literal version in `pyproject.toml`.
 
-1. `python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py`
-   — `__version__ = "<VERSION>"`. This is the Python source of truth:
-   `pyproject.toml` declares `dynamic = ["version"]` and hatch reads this
-   file, so there is no literal version in `pyproject.toml`.
-2. `nodejs/livekit-plugins-lingospeak/package.json` — `"version": "<VERSION>"`.
+Every other version surface is derived from `version.py` by
+`scripts/sync_version.py` (stdlib only, run from the repository root):
+
+```sh
+python3 scripts/sync_version.py           # sync Node surfaces from version.py
+python3 scripts/sync_version.py --check   # exit 1 if any surface differs
+```
+
+The script syncs `nodejs/livekit-plugins-lingospeak/package.json`
+(`"version"`) and both root-package versions in
+`nodejs/livekit-plugins-lingospeak/package-lock.json` (top-level and
+`packages[""]`). Never hand-edit those Node versions: bump `version.py`,
+run the sync script in the same commit, and commit the derived files.
+The Python test `tests/test_version_sync.py` and the Node test
+`tests/version-sync.test.ts` fail when the surfaces disagree, as does
+`scripts/sync_version.py --check`.
 
 Cut rules (RELEASES.md §2): a minor release bumps `MINOR` and resets
 `PATCH` to `0` (e.g. `0.1.0` -> `0.2.0`); only minor versions are tagged.
@@ -62,6 +76,8 @@ Gates that must be green before building (RELEASES.md §5.1, §7.3; package
 README Development sections):
 
 ```sh
+python3 scripts/sync_version.py --check   # Node versions must agree with version.py
+
 # Python (from the repository root, per python README "Development")
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python pytest build twine
@@ -83,8 +99,11 @@ way.
 
 ## Step 1: version commit
 
-Edit exactly the two literals above to `<VERSION>`, run the gates again,
-and commit on `main` as the release-prep commit. That commit is
+Edit only `version.py` to `<VERSION>`, run
+`python3 scripts/sync_version.py` to derive the Node `package.json` and
+`package-lock.json` versions, verify with
+`python3 scripts/sync_version.py --check`, run the gates again, and
+commit on `main` as the release-prep commit. That commit is
 `BUILD_COMMIT`. Nothing is built before this commit exists, and nothing is
 rebuilt after tagging.
 
@@ -282,7 +301,8 @@ and unscoped names.
 
 ## Step 9: corrective releases
 
-Defective release -> fix forward on `main`, bump `PATCH` in both literals
-(`version.py` and `package.json`), rerun Steps 1-8 as the next `vX.Y.Z`.
+Defective release -> fix forward on `main`, bump `PATCH` in `version.py`
+and run `python3 scripts/sync_version.py` to derive the Node versions,
+rerun Steps 1-8 as the next `vX.Y.Z`.
 The defective release stays published, gains a "superseded by" line, and
 its tag is never moved (RELEASES.md §5.7, §2).
