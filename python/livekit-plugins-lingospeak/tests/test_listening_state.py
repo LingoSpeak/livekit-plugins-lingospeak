@@ -31,7 +31,11 @@ from livekit.plugins.lingospeak._engine import (
     SubprocessEngine,
     _HEADER,
 )
-from livekit.plugins.lingospeak.avatar import _make_runner, _register_set_state_rpc
+from livekit.plugins.lingospeak.avatar import (
+    _BoundedDataStreamAudioReceiver,
+    _make_runner,
+    _register_set_state_rpc,
+)
 from test_unit import FakeEngine, collect_until_segment_end, make_generator
 from test_wire_contract import BOUND, OTHER, FakeRoom
 
@@ -289,6 +293,7 @@ def test_make_runner_registers_the_set_state_rpc() -> None:
             assert handler(bound) == "ok"
             await settle(lambda: fake.states == [STATE_THINKING])
             assert runner is not None
+            assert isinstance(receiver, _BoundedDataStreamAudioReceiver)
         finally:
             await receiver.aclose()
             await gen.aclose()
