@@ -30,15 +30,22 @@ import { RPC_PLAYBACK_FINISHED, RPC_PLAYBACK_STARTED } from "./constants.js";
  * to their own output instead of a process-global handler map keyed
  * only by caller identity. On the first room in a process the SDK's
  * own registration may overwrite these handlers with its dispatcher;
- * both paths forward to the same output with the same payload rules,
- * so the observable behavior is identical.
+ * both paths forward to the same output, but only these handlers apply
+ * the validation below (the SDK path keeps its defaulting parser).
  *
- * The finished-payload parsing mirrors the SDK's internal
+ * Finished-payload parsing extends the SDK's internal
  * `parsePlaybackFinishedPayload` (`dist/voice/avatar/playback_payload.js`
- * in 1.11.0, not exported from the package entry point): snake_case
- * wire fields with camelCase fallbacks, non-finite positions default
- * to 0, non-string transcripts to undefined, non-boolean
- * `interrupted` to false, and invalid JSON to all defaults.
+ * in 1.11.0, not exported from the package entry point) with validation
+ * (security review F10): snake_case wire fields with camelCase
+ * fallbacks, but invalid JSON, non-object payloads, and wrong-typed
+ * present fields are rejected instead of defaulted into a finished
+ * event, positions are clamped to a bounded range, transcripts are
+ * capped, and receipt timestamps always come from local clocks (wire
+ * timestamp fields are ignored). Missing fields keep the SDK defaults
+ * (position 0, interrupted false, no transcript). The SDK's own
+ * first-registration handler path still applies the SDK parser; the
+ * per-room handlers registered here (including on reconnect) apply
+ * these rules.
  */
 export interface PlaybackRpcInvocationData {
   callerIdentity: string;
@@ -63,53 +70,88 @@ export interface PlaybackRpcTarget {
  * A finished event plus its receipt timestamps. `receivedAtMs` is the
  * wall-clock epoch millisecond at which the RPC was received and
  * `monotonicMs` the matching `performance.now()` reading, so receivers
- * can align playback completion with frame/monotonic timelines. A
- * worker-stamped `received_at_ms` / `monotonic_ms` wire field (or its
- * camelCase fallback) wins when present and finite; otherwise the local
- * receipt clocks supply the values, so pre-timestamp payloads parse
- * unchanged apart from the added fields.
+ * can align playback completion with frame/monotonic timelines. Both
+ * always come from the local receipt clocks: wire timestamp fields
+ * (`received_at_ms` / `monotonic_ms` and camelCase fallbacks) are
+ * ignored, so the destination identity cannot forge alignment times.
  */
 export interface PlaybackFinishedPayload extends PlaybackFinishedEvent {
   receivedAtMs: number;
   monotonicMs: number;
 }
 
+/**
+ * Upper bound for a clamped `playbackPosition`, in seconds. Segments
+ * are per-reply (the stream closes on flush), so an hour is far above
+ * any legitimate reply; the bound only stops absurd wire values from
+ * poisoning downstream playback metrics.
+ */
+export const MAX_PLAYBACK_POSITION_SECONDS = 3600;
+
+/** Upper bound for a clamped `synchronizedTranscript`, in characters. */
+export const MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH = 10_000;
+
 function finiteNumberOr(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+/**
+ * Parses and validates one `lk.playback_finished` payload. Returns
+ * `null` for payloads that must not become a finished event: invalid
+ * JSON, a non-object document (null, array, or primitive), or a
+ * present field with the wrong type (non-number or non-finite
+ * `playback_position`, non-boolean `interrupted`, non-string
+ * non-null `synchronized_transcript`). Missing fields default like
+ * the SDK parser, a finite position is clamped to
+ * `[0, MAX_PLAYBACK_POSITION_SECONDS]`, and a transcript is truncated
+ * to `MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH`. Receipt stamps always come
+ * from the local clocks; wire timestamp fields are ignored.
+ */
 export function parsePlaybackFinishedPayload(
   payload: string,
   now: () => number = Date.now,
   monotonicNow: () => number = () => performance.now(),
-): PlaybackFinishedPayload {
-  let raw: Record<string, unknown> = {};
+): PlaybackFinishedPayload | null {
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(payload);
-    if (typeof parsed === "object" && parsed !== null) {
-      raw = parsed as Record<string, unknown>;
-    }
+    parsed = JSON.parse(payload);
   } catch {
-    raw = {};
+    return null;
   }
-  const rawPosition = raw.playback_position ?? raw.playbackPosition;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const raw = parsed as Record<string, unknown>;
+  const rawPosition = "playback_position" in raw ? raw.playback_position : raw.playbackPosition;
+  if (
+    rawPosition !== undefined &&
+    (typeof rawPosition !== "number" || !Number.isFinite(rawPosition))
+  ) {
+    return null;
+  }
   const playbackPosition =
-    typeof rawPosition === "number" && Number.isFinite(rawPosition)
-      ? rawPosition
-      : 0;
+    rawPosition === undefined
+      ? 0
+      : Math.min(Math.max(rawPosition, 0), MAX_PLAYBACK_POSITION_SECONDS);
+  if (raw.interrupted !== undefined && typeof raw.interrupted !== "boolean") {
+    return null;
+  }
+  const interrupted = raw.interrupted === true;
   const rawTranscript =
     raw.synchronized_transcript ?? raw.synchronizedTranscript;
+  if (
+    rawTranscript !== undefined &&
+    rawTranscript !== null &&
+    typeof rawTranscript !== "string"
+  ) {
+    return null;
+  }
   const synchronizedTranscript =
-    typeof rawTranscript === "string" ? rawTranscript : undefined;
-  const interrupted = typeof raw.interrupted === "boolean" ? raw.interrupted : false;
-  const receivedAtMs = finiteNumberOr(
-    raw.received_at_ms ?? raw.receivedAtMs,
-    now(),
-  );
-  const monotonicMs = finiteNumberOr(
-    raw.monotonic_ms ?? raw.monotonicMs,
-    monotonicNow(),
-  );
+    typeof rawTranscript === "string"
+      ? rawTranscript.slice(0, MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH)
+      : undefined;
+  const monotonicMs = finiteNumberOr(monotonicNow(), 0);
+  const receivedAtMs = finiteNumberOr(now(), monotonicMs);
   return { playbackPosition, interrupted, synchronizedTranscript, receivedAtMs, monotonicMs };
 }
 
@@ -119,13 +161,21 @@ export function createPlaybackFinishedHandler(
   now: () => number = Date.now,
   monotonicNow: () => number = () => performance.now(),
 ): PlaybackRpcHandler {
+  let lastMonotonicMs = -Infinity;
   return async (data) => {
     if (data.callerIdentity !== destinationIdentity) {
       return "reject";
     }
-    target.onPlaybackFinished(
-      parsePlaybackFinishedPayload(data.payload, now, monotonicNow),
-    );
+    const parsed = parsePlaybackFinishedPayload(data.payload, now, monotonicNow);
+    if (parsed === null) {
+      return "reject";
+    }
+    if (parsed.monotonicMs < lastMonotonicMs) {
+      parsed.monotonicMs = lastMonotonicMs;
+    } else {
+      lastMonotonicMs = parsed.monotonicMs;
+    }
+    target.onPlaybackFinished(parsed);
     return "ok";
   };
 }

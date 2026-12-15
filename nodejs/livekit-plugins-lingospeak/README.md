@@ -66,8 +66,13 @@ audio but never receive `playbackStarted` / `playbackFinished`.
 
 The exported `parsePlaybackFinishedPayload` also stamps each finished payload
 with receipt times (`receivedAtMs` wall clock and `monotonicMs` from
-`performance.now()`); worker-stamped `received_at_ms` / `monotonic_ms` wire
-fields win when present, so older payloads without them still parse.
+`performance.now()`), always from the local clocks: worker-stamped
+`received_at_ms` / `monotonic_ms` wire fields are ignored. It returns `null`
+for invalid payloads (unparseable JSON, a non-object document, or a
+wrong-typed field), and the finished handler rejects those with `"reject"`
+without emitting a finished event. A finite `playbackPosition` is clamped to
+`[0, MAX_PLAYBACK_POSITION_SECONDS]` and `synchronizedTranscript` is truncated
+to `MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH` characters.
 
 ## Relation to the Python package
 
