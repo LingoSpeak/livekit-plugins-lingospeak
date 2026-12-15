@@ -18,6 +18,7 @@ import logging
 import socket
 import threading
 import time
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +30,7 @@ from livekit.plugins.lingospeak.version import __version__
 from livekit.plugins.lingospeak.metering import (
     HostedLease,
     HttpServiceReporter,
+    _StripAuthorizationOnRedirectHandler,
     LeaseGuard,
     LeaseRejected,
     MeterInterval,
@@ -1117,3 +1119,36 @@ def test_frozen_h0_renewal_bytes_match_reporter_wire(stub_server):
         "<expected_expires_at_ms>", str(claim_lease["expires_at_unix_ms"])
     )
     assert stub_server.state.renew_holds(claim_lease["lease_id"]) == 1
+
+
+def test_redirect_handler_strips_authorization_cross_host_and_on_downgrade():
+    handler = _StripAuthorizationOnRedirectHandler()
+
+    def redirected_headers(start_url: str, new_url: str) -> dict:
+        request = urllib.request.Request(
+            start_url,
+            data=b"{}",
+            headers={"Authorization": "Bearer token", "Content-Type": "application/json"},
+            method="POST",
+        )
+        new_request = handler.redirect_request(request, None, 302, "Found", {}, new_url)
+        assert new_request is not None
+        return new_request.headers
+
+    same_host = redirected_headers(
+        "https://api.example.test/v1/service/hosted/intervals",
+        "https://api.example.test/other",
+    )
+    assert same_host.get("Authorization") == "Bearer token"
+
+    cross_host = redirected_headers(
+        "https://api.example.test/v1/service/hosted/intervals",
+        "https://other.example.test/other",
+    )
+    assert "Authorization" not in cross_host
+
+    downgrade = redirected_headers(
+        "https://api.example.test/v1/service/hosted/intervals",
+        "http://api.example.test/other",
+    )
+    assert "Authorization" not in downgrade

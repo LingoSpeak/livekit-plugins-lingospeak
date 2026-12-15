@@ -169,6 +169,8 @@ def test_hosted_lease_from_dict_aliases_and_validation():
         {"lease_id": "l", "epoch": True, "fence": 1},
         {"lease_id": "l", "epoch": 1},
         {"lease_id": "l", "epoch": 1, "fence": 1.5},
+        {"lease_id": "l", "epoch": -1, "fence": 1},
+        {"lease_id": "l", "epoch": 1, "fence": -2},
     ]
     for payload in bad_payloads:
         with pytest.raises(ValueError):
@@ -696,6 +698,15 @@ def test_http_report_ack_merges_partial_renewal_only_on_epoch_match():
         assert mismatch_outcome.status == "ack"
         assert mismatch_outcome.lease is None
 
+        stripped_transport = FakeTransport()
+        stripped_transport.script = [(200, json.dumps({"fence": 5, "worker_id": ""}).encode("utf-8"))]
+        stripped_reporter = HttpServiceReporter(
+            "https://api.test", "token", transport=stripped_transport, sleep=FakeSleep()
+        )
+        stripped_outcome = await stripped_reporter.report(make_interval())
+        assert stripped_outcome.status == "ack"
+        assert stripped_outcome.lease is None
+
     asyncio.run(scenario())
 
 
@@ -813,7 +824,7 @@ def test_http_report_malformed_transport_returns_are_retryable():
     asyncio.run(scenario())
 
 
-def test_http_report_fifo_head_blocks_later_and_pending_max_drops_oldest_and_logs(caplog):
+def test_http_report_fifo_head_blocks_later_and_pending_overflow_fails_closed_and_logs(caplog):
     caplog.set_level(logging.WARNING)
 
     async def scenario() -> None:
@@ -833,7 +844,9 @@ def test_http_report_fifo_head_blocks_later_and_pending_max_drops_oldest_and_log
         attempted_before_recovery = [json.loads(call[3].decode("utf-8"))["seq"] for call in transport.interval_calls()]
         assert attempted_before_recovery == [1, 1]
 
-        assert (await reporter.report(make_interval(seq=3))).status == "retry"
+        overflow_outcome = await reporter.report(make_interval(seq=3))
+        assert overflow_outcome.status == "stop"
+        assert overflow_outcome.reason == StopReason.STOPPED.value
         assert reporter.pending_count == 2
         assert reporter.dropped == 1
         overflow_messages = [
@@ -842,10 +855,11 @@ def test_http_report_fifo_head_blocks_later_and_pending_max_drops_oldest_and_log
         assert overflow_messages
         assert "lease_id=lease-1" in overflow_messages[-1]
         assert "dropped=1" in overflow_messages[-1]
+        assert "pending_count=2" in overflow_messages[-1]
         assert "served_ms" not in overflow_messages[-1]
         assert "occurred_at_ms" not in overflow_messages[-1]
         attempted_before_recovery = [json.loads(call[3].decode("utf-8"))["seq"] for call in transport.interval_calls()]
-        assert attempted_before_recovery == [1, 1, 2]
+        assert attempted_before_recovery == [1, 1]
 
         transport.handler = lambda method, url, headers, body: (200, b"{}")
         assert (await reporter.drain()).status == "ack"
@@ -853,7 +867,7 @@ def test_http_report_fifo_head_blocks_later_and_pending_max_drops_oldest_and_log
         successful_seqs = [
             json.loads(body.decode("utf-8"))["seq"] for body in transport.successful_interval_bodies()
         ]
-        assert successful_seqs == [2, 3]
+        assert successful_seqs == [1, 2]
 
     asyncio.run(scenario())
 
@@ -1767,5 +1781,123 @@ def test_metering_session_hung_renew_hard_stop_independent_of_watchdog():
             await session.aclose(final=False)
             assert asyncio.get_running_loop().time() - started < 2.0
         assert len(entered) == 1
+
+    asyncio.run(scenario())
+
+
+def test_http_reporter_rejects_non_https_and_non_loopback_base_urls():
+    for url in (
+        "http://api.example.test",
+        "http://192.168.1.10:8080",
+        "http://10.0.0.5",
+        "ftp://api.example.test",
+        "https://user:pass@api.example.test",
+        "api.example.test",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            HttpServiceReporter(url, "token")
+
+    for url in (
+        "https://api.example.test",
+        "https://api.example.test:8443/v1",
+        "http://127.0.0.1:8765",
+        "http://127.5.0.1:8765",
+        "http://[::1]:8765",
+        "http://localhost:8765",
+    ):
+        reporter = HttpServiceReporter(url, "token")
+        assert reporter.base_url == url.rstrip("/")
+
+
+def test_http_renew_ack_stripping_binding_field_is_not_accepted():
+    async def scenario() -> None:
+        transport = FakeTransport()
+        transport.script = [
+            (
+                200,
+                json.dumps(
+                    {
+                        "fence": 2,
+                        "expires_at_unix_ms": 1700000120000,
+                        "worker_id": "",
+                    }
+                ).encode("utf-8"),
+            )
+        ] * 3
+        reporter = HttpServiceReporter("https://api.test", "token", transport=transport, sleep=FakeSleep())
+        lease = make_lease(expires_at_unix_ms=1700000060000)
+        assert await reporter.renew(lease, remaining_s=30.0, clock=FakeClock().monotonic) is None
+        assert len(transport.renew_calls()) == 3
+
+    asyncio.run(scenario())
+
+
+def test_meter_interval_from_dict_rejects_negative_counters():
+    base = make_interval().envelope()
+    for key in ("epoch", "fence", "seq", "served_ms", "speaking_ms"):
+        payload = dict(base)
+        payload[key] = -1
+        with pytest.raises(ValueError):
+            MeterInterval.from_dict(payload)
+
+
+def test_accumulator_clamps_cumulative_speaking_to_wall_time_plus_two_seconds():
+    frozen_clock = FakeClock()
+    frozen_guard = LeaseGuard(
+        make_lease(), enabled=True, clock=frozen_clock.monotonic, wall=frozen_clock.wall_time
+    )
+    frozen = IntervalAccumulator(
+        frozen_guard,
+        frame_s=0.04,
+        report_interval_s=100.0,
+        clock=frozen_clock.monotonic,
+        wall=frozen_clock.wall_time,
+        emit=lambda interval: None,
+    )
+    for _ in range(200):
+        assert frozen.record_frame(speech=True, idle=False) is True
+    clamped = frozen.flush(final=True)
+    assert clamped is not None
+    assert clamped.served_ms == 8000
+    assert clamped.speaking_ms == 2000
+
+    advancing_clock = FakeClock()
+    advancing_guard = LeaseGuard(
+        make_lease(), enabled=True, clock=advancing_clock.monotonic, wall=advancing_clock.wall_time
+    )
+    advancing = IntervalAccumulator(
+        advancing_guard,
+        frame_s=0.04,
+        report_interval_s=100.0,
+        clock=advancing_clock.monotonic,
+        wall=advancing_clock.wall_time,
+        emit=lambda interval: None,
+    )
+    for _ in range(200):
+        advancing_clock.advance_mono(0.04)
+        assert advancing.record_frame(speech=True, idle=False) is True
+    unclamped = advancing.flush(final=True)
+    assert unclamped is not None
+    assert unclamped.served_ms == 8000
+    assert unclamped.speaking_ms == 8000
+
+
+def test_metering_session_queue_overflow_stops_guard_and_counts_drop():
+    async def scenario() -> None:
+        clock = FakeClock()
+        guard = LeaseGuard(make_lease(), enabled=True, clock=clock.monotonic, wall=clock.wall_time)
+        session = MeteringSession(
+            guard,
+            NullReporter(),
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            queue_max=1,
+        )
+        session._enqueue(make_interval(seq=1))
+        session._enqueue(make_interval(seq=2))
+        assert session.stats["intervals_emitted"] == 2
+        assert session.stats["intervals_dropped"] == 1
+        assert guard.stop_reason is StopReason.STOPPED
 
     asyncio.run(scenario())

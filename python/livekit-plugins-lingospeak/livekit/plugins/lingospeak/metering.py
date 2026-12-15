@@ -12,6 +12,7 @@ import collections
 import dataclasses
 import hashlib
 import inspect
+import ipaddress
 import json
 import logging
 import time
@@ -22,6 +23,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from .version import __version__ as _PACKAGE_VERSION
 
@@ -104,6 +106,55 @@ def _to_stop_reason(value: object) -> StopReason:
 
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_loopback_host(host: str) -> bool:
+    candidate = host.strip().lower()
+    if candidate == "localhost" or candidate.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_service_base_url(base_url: object) -> str:
+    text = str(base_url or "").strip()
+    parsed = urlsplit(text)
+    scheme = parsed.scheme.lower()
+    try:
+        hostname = parsed.hostname
+        _port = parsed.port
+    except ValueError as exc:
+        raise ValueError("hosted billing service URL is invalid") from exc
+    if scheme not in ("https", "http") or not hostname:
+        raise ValueError("hosted billing service URL must be an absolute https URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("hosted billing service URL must not embed credentials")
+    if scheme == "http" and not _is_loopback_host(hostname):
+        raise ValueError(
+            "hosted billing service URL must use https (http is allowed only on loopback)"
+        )
+    return text.rstrip("/")
+
+
+class _StripAuthorizationOnRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drops Authorization on cross-host redirects and https downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_request is None:
+            return None
+        old = urlsplit(req.full_url)
+        target = urlsplit(newurl)
+        cross_host = (old.hostname or "").lower() != (target.hostname or "").lower()
+        downgrade = old.scheme.lower() == "https" and target.scheme.lower() != "https"
+        if cross_host or downgrade:
+            for header_map in (new_request.headers, new_request.unredirected_hdrs):
+                for key in list(header_map):
+                    if key.lower() == "authorization":
+                        del header_map[key]
+        return new_request
 
 
 def _optional_string(data: Mapping, key: str) -> str:
@@ -323,6 +374,8 @@ class HostedLease:
         fence = data.get("fence")
         if not _is_int(epoch) or not _is_int(fence):
             raise ValueError("hosted lease requires integer epoch and fence")
+        if int(epoch) < 0 or int(fence) < 0:
+            raise ValueError("hosted lease epoch and fence must be non-negative")
         return cls(
             lease_id=lease_id,
             epoch=int(epoch),
@@ -608,6 +661,22 @@ class MeterInterval:
         def _int(key: str) -> int:
             return _parse_optional_int(data.get(key)) or 0
 
+        for key in (
+            "epoch",
+            "fence",
+            "seq",
+            "served_ms",
+            "speaking_ms",
+            "occurred_at_ms",
+            "monotonic_ms",
+            "frame_seq",
+            "frame_monotonic_ms",
+        ):
+            if _int(key) < 0:
+                raise ValueError(f"meter interval {key} must be non-negative")
+        if version is not None and int(version) < 0:
+            raise ValueError("meter interval envelope_version must be non-negative")
+
         return cls(
             lease_id=_optional_string(data, "lease_id"),
             epoch=_int("epoch"),
@@ -685,7 +754,16 @@ class NullReporter:
 
 
 class HttpServiceReporter:
-    """HTTP reporter for hosted intervals and lease renewals."""
+    """HTTP reporter for hosted intervals and lease renewals.
+
+    The bearer token authenticates this reporter process to the billing
+    service. It is not scoped to a lease: the service must verify that
+    interval and renewal envelopes match the lease it issued. The base
+    URL must use https, except http on a loopback host for local tests
+    and development. Pending intervals are retained and retried in
+    order; when the pending bound is reached, reporting fails closed
+    with a stop outcome instead of dropping the oldest interval.
+    """
 
     def __init__(
         self,
@@ -699,12 +777,14 @@ class HttpServiceReporter:
         pending_max: int = 240,
         sleep=None,
     ) -> None:
-        self.base_url = str(base_url).rstrip("/")
+        self.base_url = _validate_service_base_url(base_url)
         self._token = token
         self.timeout_s = float(timeout_s)
         self.max_attempts = int(max_attempts)
         self.backoff_s = float(backoff_s)
         self.pending_max = int(pending_max)
+        if self.pending_max < 1:
+            raise ValueError("hosted interval pending_max must be at least 1")
         self._transport = transport
         self._sleep = sleep if sleep is not None else asyncio.sleep
         self._pending: collections.deque[MeterInterval] = collections.deque()
@@ -723,7 +803,8 @@ class HttpServiceReporter:
     def _urllib_transport(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, bytes]:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            opener = urllib.request.build_opener(_StripAuthorizationOnRedirectHandler())
+            with opener.open(request, timeout=timeout) as response:
                 return int(response.status), response.read()
         except urllib.error.HTTPError as exc:
             try:
@@ -759,6 +840,9 @@ class HttpServiceReporter:
             return None
         if "epoch" in data and data["epoch"] != interval.epoch:
             return None
+        for field in ("worker_id", "room", "dispatch_job_id", "rate_revision"):
+            if field in data and _optional_string(data, field) != getattr(interval, field):
+                return None
         merged: dict = {
             "lease_id": interval.lease_id,
             "epoch": interval.epoch,
@@ -839,17 +923,16 @@ class HttpServiceReporter:
 
     async def report(self, interval: MeterInterval) -> ReportOutcome:
         async with self._lock:
-            self._pending.append(interval)
-            while len(self._pending) > self.pending_max:
-                dropped_interval = self._pending.popleft()
+            if len(self._pending) >= self.pending_max:
                 self.dropped += 1
                 log.warning(
-                    "hosted interval pending overflow lease_id=%s dropped=%s",
-                    dropped_interval.lease_id,
+                    "hosted interval pending overflow lease_id=%s dropped=%s pending_count=%s",
+                    interval.lease_id,
                     self.dropped,
+                    len(self._pending),
                 )
-            if not self._pending:
-                return ReportOutcome(status="retry")
+                return ReportOutcome(status="stop", reason=StopReason.STOPPED.value)
+            self._pending.append(interval)
             return await self._drain_locked(attempts_per_interval=self.max_attempts)
 
     async def drain(self) -> ReportOutcome:
@@ -964,9 +1047,7 @@ class HttpServiceReporter:
                         )
                     else:
                         bindings_match = all(
-                            not getattr(renewed_lease, field)
-                            or not getattr(lease, field)
-                            or getattr(renewed_lease, field) == getattr(lease, field)
+                            getattr(renewed_lease, field) == getattr(lease, field)
                             for field in (
                                 "worker_id",
                                 "room",
@@ -1070,6 +1151,11 @@ class IntervalAccumulator:
         self._seq = 0
         self._frame_seq = 0
         self._last_frame_monotonic_ms = 0
+        try:
+            self._started_mono = float(clock())
+        except Exception:
+            self._started_mono = 0.0
+        self._reported_speaking_ms = 0
 
     @property
     def total_served_s(self) -> float:
@@ -1118,6 +1204,14 @@ class IntervalAccumulator:
         self._seq += 1
         served_ms = int(round(self._served_s * 1000))
         speaking_ms = min(int(round(self._speaking_s * 1000)), served_ms)
+        try:
+            elapsed_ms = max(
+                0, int(round((float(self.clock()) - self._started_mono) * 1000))
+            )
+            allowance_ms = elapsed_ms + 2000 - self._reported_speaking_ms
+            speaking_ms = min(speaking_ms, max(0, allowance_ms))
+        except Exception:
+            pass
         interval = MeterInterval(
             lease_id=lease.lease_id,
             epoch=lease.epoch,
@@ -1154,6 +1248,7 @@ class IntervalAccumulator:
         self._served_s = 0.0
         self._speaking_s = 0.0
         self._last_frame_monotonic_ms = 0
+        self._reported_speaking_ms += speaking_ms
         self.emit(interval)
         return interval
 
@@ -1174,12 +1269,16 @@ class MeteringSession:
         renew_before_s: float = 3.0,
         drain_timeout_s: float = 5.0,
         on_stop=None,
+        queue_max: int = 240,
         run_id: str = "",
         run_digest: str = "",
         scenario_digest: str = "",
         helper_digest: str = "",
         avatar_digest: str = "",
     ) -> None:
+        if int(queue_max) < 1:
+            raise ValueError("hosted metering queue_max must be at least 1")
+        self._queue_max = int(queue_max)
         self.guard = guard
         self.reporter = reporter
         self._guard = guard
@@ -1239,9 +1338,19 @@ class MeteringSession:
 
     def _enqueue(self, interval: MeterInterval) -> None:
         if self._queue is None:
-            self._queue = asyncio.Queue()
+            self._queue = asyncio.Queue(maxsize=self._queue_max)
         self._intervals_emitted += 1
-        self._queue.put_nowait(interval)
+        try:
+            self._queue.put_nowait(interval)
+        except asyncio.QueueFull:
+            self._intervals_dropped += 1
+            log.warning(
+                "hosted metering queue overflow lease_id=%s dropped=%s queue_max=%s",
+                interval.lease_id,
+                self._intervals_dropped,
+                self._queue_max,
+            )
+            self.guard.stop(StopReason.STOPPED)
 
     def record_frame(self, *, speech: bool, idle: bool) -> bool:
         if not self.enabled:
@@ -1280,7 +1389,7 @@ class MeteringSession:
             return
         self._started = True
         if self._queue is None:
-            self._queue = asyncio.Queue()
+            self._queue = asyncio.Queue(maxsize=self._queue_max)
         if self._stop_event is None:
             self._stop_event = asyncio.Event()
         self._install_chained_on_stop()
