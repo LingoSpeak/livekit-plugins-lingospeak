@@ -1405,7 +1405,16 @@ class MeteringSession:
                                 )
                                 new_lease = None
                             if new_lease is not None:
-                                self.guard.accept_renewal(new_lease)
+                                if not self.guard.accept_renewal(new_lease):
+                                    log.warning(
+                                        "hosted lease renew ack rejected lease_id=%s expected_expires_at_ms=%s",
+                                        self.guard.lease.lease_id
+                                        if self.guard.lease is not None
+                                        else "",
+                                        self.guard.expected_expires_at_ms,
+                                    )
+                                    if not self.guard.check():
+                                        break
             if not self.guard.check():
                 break
             await asyncio.sleep(self._poll_s)
