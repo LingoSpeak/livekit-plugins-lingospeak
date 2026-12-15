@@ -18,6 +18,7 @@ from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
 from livekit.plugins.lingospeak import (
+    AvatarWorker,
     HttpServiceReporter,
     LeaseGuard,
     LingospeakAvatarConfig,
@@ -227,6 +228,58 @@ def test_teardown_releases_the_engine_once_and_closes_the_iterator():
         )
         items = [item async for item in gen.__aiter__()]
         assert items == []
+
+    asyncio.run(scenario())
+
+
+def test_generator_aclose_shuts_executor_when_metering_close_raises():
+    async def scenario() -> None:
+        gen = make_generator(FakeEngine())
+
+        class FailingMetering:
+            async def aclose(self) -> None:
+                raise KeyboardInterrupt
+
+        gen.metering = FailingMetering()
+        with pytest.raises(KeyboardInterrupt):
+            await gen.aclose()
+        with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+            gen._executor.submit(lambda: None)
+
+    asyncio.run(scenario())
+
+
+def test_avatar_worker_aclose_attempts_every_release_step():
+    closed: list[str] = []
+
+    class FakeRunner:
+        async def aclose(self) -> None:
+            closed.append("runner")
+            raise RuntimeError("runner failed")
+
+    class FakeGenerator:
+        async def aclose(self) -> None:
+            closed.append("generator")
+
+    class FakeRoom:
+        def isconnected(self) -> bool:
+            return True
+
+        async def disconnect(self) -> None:
+            closed.append("room")
+
+    async def scenario() -> None:
+        worker = AvatarWorker(SimpleNamespace())
+        worker._runner = FakeRunner()
+        worker._generator = FakeGenerator()
+        worker._room = FakeRoom()
+        with pytest.raises(RuntimeError, match="runner failed"):
+            await worker.aclose()
+        assert closed == ["runner", "generator", "room"]
+        assert worker._runner is None
+        assert worker._generator is None
+        assert worker._room is None
+        await worker.aclose()
 
     asyncio.run(scenario())
 
