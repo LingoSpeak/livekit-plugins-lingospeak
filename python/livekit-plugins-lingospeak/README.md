@@ -139,6 +139,11 @@ flushes the buffered tail and ends the segment after the last frame.
 Do not mix `push_pcm` and the Agents data-stream path inside one
 segment.
 
+Runnable versions of every sample on the
+[Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)
+live in [`examples/`](examples/) in this package and run in
+`tests/test_examples.py` against the fake-room harness.
+
 ## Standalone-worker audio wire contract
 
 A sender that is not using the Agents path streams one reply segment at a

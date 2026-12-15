@@ -6,7 +6,12 @@ audio tracks.
 
 The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak);
 its README covers install, usage, credential rules, and how the companion
-renderer program is installed separately and selected by config.
+renderer program is installed separately and selected by config. The
+[Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)
+covers PCM formats and rates, WAV files, microphone pipelines, the raw
+byte-stream wire contract, interruption, playback events, and latency
+rules, with runnable samples in
+[`python/livekit-plugins-lingospeak/examples`](python/livekit-plugins-lingospeak/examples).
 
 The Python package is on PyPI: install version 0.1.3 with
 `pip install livekit-plugins-lingospeak==0.1.3` — see the Install section
