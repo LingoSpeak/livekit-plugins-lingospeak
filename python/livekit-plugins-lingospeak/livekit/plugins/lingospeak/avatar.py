@@ -28,6 +28,43 @@ ends normally flushes the engine tail and emits `AudioSegmentEnd(interrupted=Fal
 right after the frame that ends the reply, which is what makes the runner notify the
 agent that playback finished.
 
+Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
+
+- Stream topic: byte streams on topic `lk.audio_stream`
+  (`AUDIO_STREAM_TOPIC`), one stream per reply segment. Closing the stream
+  (its trailer) ends the segment.
+- Destination identity: the avatar worker participant identity. The sender
+  addresses the stream to that identity only (the Agents path does this in
+  `create_audio_output` via `destination_identity`). In Agents mode that
+  identity is `LingospeakAvatarConfig.identity`; standalone, it is the
+  identity minted into the worker token.
+- Stream attributes: `sample_rate` and `num_channels`, both string-encoded
+  integers (`AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE` /
+  `AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE`). A stream missing either attribute
+  fails the receiver. Payload is little-endian int16 PCM bytes, sent in any
+  chunking; the receiver reframes it to audio frames at `sample_rate`.
+- Sender binding: the receiver accepts frames only from the bound sender
+  identity (`LingospeakAvatarConfig.sender_identity`): the `start()`-calling
+  agent in Agents mode, the claim-bound identity in hosted mode. Streams
+  from any other participant are ignored, and a `lk.clear_buffer` RPC from
+  anyone else is rejected. When `sender_identity` is unset, the framework
+  receiver binds to the first agent participant to join the room instead.
+- Segment end: a normally closed stream yields
+  `AudioSegmentEnd(interrupted=False)` after the engine tail flush. An
+  interruption (below) yields `AudioSegmentEnd(interrupted=True)`.
+- Interrupt: the bound sender calls RPC `lk.clear_buffer` on the avatar
+  participant (`RPC_CLEAR_BUFFER`). The receiver discards the rest of the
+  open stream, drops queued receiver frames, and emits `clear_buffer`; the
+  runner calls `clear_buffer` here, which drops every queued generator
+  frame and partial chunk and interrupts the engine.
+- Playback events: the runner notifies only the bound sender, by RPC
+  `lk.playback_started` (`RPC_PLAYBACK_STARTED`) on the first played audio
+  frame and `lk.playback_finished` (`RPC_PLAYBACK_FINISHED`, JSON payload
+  with `playback_position` seconds and `interrupted`) when the segment ends
+  or is cleared.
+- Play-once: the avatar publishes the synced voice itself (`avatar_audio`),
+  so the sender's agent must not also publish or play the same speech.
+
 Credentials are never minted or logged here. A worker/token pair is session config
 (`LingospeakAvatarConfig.url` / `.token`, falling back to the `LIVEKIT_URL` /
 `LIVEKIT_TOKEN` environment variable names): minting stays server-side, where the API
@@ -88,6 +125,13 @@ _REPORTER_NOT_CONFIGURED = (
 FRAME_SECONDS = 0.04
 OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
+
+AUDIO_STREAM_TOPIC = "lk.audio_stream"
+AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate"
+AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE = "num_channels"
+RPC_CLEAR_BUFFER = "lk.clear_buffer"
+RPC_PLAYBACK_STARTED = "lk.playback_started"
+RPC_PLAYBACK_FINISHED = "lk.playback_finished"
 
 
 @dataclass

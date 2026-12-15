@@ -9,6 +9,12 @@ apart from the agent. See `avatar.py` for the data flow and credential rules.
 """
 
 from .avatar import (
+    AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE,
+    AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE,
+    AUDIO_STREAM_TOPIC,
+    RPC_CLEAR_BUFFER,
+    RPC_PLAYBACK_FINISHED,
+    RPC_PLAYBACK_STARTED,
     AvatarWorker,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
@@ -32,6 +38,9 @@ from .version import __version__
 AvatarSession = LingospeakAvatarSession
 
 __all__ = [
+    "AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE",
+    "AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE",
+    "AUDIO_STREAM_TOPIC",
     "AvatarSession",
     "AvatarWorker",
     "HostedLease",
@@ -43,6 +52,9 @@ __all__ = [
     "LingospeakVideoGenerator",
     "MeterInterval",
     "MeteringSession",
+    "RPC_CLEAR_BUFFER",
+    "RPC_PLAYBACK_FINISHED",
+    "RPC_PLAYBACK_STARTED",
     "NullReporter",
     "ReportOutcome",
     "StopReason",
