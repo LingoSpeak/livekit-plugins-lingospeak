@@ -44,9 +44,11 @@ from livekit.plugins.lingospeak import (
     RPC_CLEAR_BUFFER,
     RPC_PLAYBACK_STARTED,
     LingospeakAvatarConfig,
+    LingospeakAvatarSession,
 )
 from livekit.plugins.lingospeak.avatar import _make_runner
 from livekit.plugins.lingospeak._resample import float_to_int16_bytes
+from test_listening_state import FakeAgentSession
 from test_unit import FakeEngine
 
 BOUND = "agent-bound"
@@ -69,6 +71,7 @@ def server_binary() -> str | None:
 def _port_free(port: int, *, tcp: bool) -> bool:
     kind = socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
     sock = socket.socket(socket.AF_INET, kind)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind(("127.0.0.1", port))
     except OSError:
@@ -403,6 +406,116 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
                 )
             finally:
                 await counter.close()
+                if runner is not None:
+                    await runner.aclose()
+                if generator is not None:
+                    await generator.aclose()
+                for room in rooms:
+                    if room.isconnected():
+                        await room.disconnect()
+                stop_server(process)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(server_binary() is None, reason="no livekit-server binary present")
+def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
+    """Datastream sender auto-wiring reaches the standalone worker.
+
+    The bound agent attaches a sender session to a fake AgentSession; the
+    standalone worker runs the real helper 0.2.11 against the Maria
+    package (both from the environment, skipped when absent). Emitting
+    user/agent state on the sender must land as generator state on the
+    worker, and the helper READY payload must report the state cap.
+    """
+    helper_bin = os.environ.get("LINGOSPEAK_HELPER_BIN")
+    avatar_package = os.environ.get("LINGOSPEAK_AVATAR_PACKAGE")
+    if not helper_bin or not avatar_package:
+        pytest.skip("LINGOSPEAK_HELPER_BIN / LINGOSPEAK_AVATAR_PACKAGE not set")
+
+    async def scenario() -> None:
+        binary = server_binary()
+        assert binary is not None
+        with tempfile.TemporaryDirectory(prefix="lingospeak-real-sfu-state-") as tmp:
+            process, url, api_key, api_secret = await _start_server(binary, Path(tmp))
+            rooms: list[rtc.Room] = []
+            runner = None
+            generator = None
+            sender = None
+            try:
+                room_name = f"real-sfu-state-{secrets.token_hex(4)}"
+                bound_room = rtc.Room()
+                await bound_room.connect(
+                    url,
+                    mint_token(
+                        api_key, api_secret, BOUND, room_name,
+                        can_publish=False, can_subscribe=True, can_publish_data=True,
+                    ),
+                )
+                rooms.append(bound_room)
+
+                avatar_token = mint_token(
+                    api_key, api_secret, AVATAR, room_name,
+                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                )
+                config = LingospeakAvatarConfig(
+                    avatar_package=avatar_package,
+                    encoder_resource=os.environ.get("LINGOSPEAK_ENCODER_RESOURCE"),
+                    helper_binary=helper_bin,
+                    identity=AVATAR,
+                    sender_identity=BOUND,
+                )
+                avatar_room = rtc.Room()
+                await avatar_room.connect(url, avatar_token)
+                rooms.append(avatar_room)
+                runner, _receiver, generator = _make_runner(avatar_room, config)
+                await runner.start()
+
+                engine = generator._engine
+                assert engine.helper_version == "0.2.11"
+                assert engine._state_supported
+
+                assert await wait_until(
+                    lambda: AVATAR in bound_room.remote_participants
+                    and len(bound_room.remote_participants[AVATAR].track_publications) > 0,
+                    20,
+                    "avatar publications visible to the bound agent",
+                )
+
+                agent_session = FakeAgentSession()
+                sender = LingospeakAvatarSession(
+                    LingospeakAvatarConfig(identity=AVATAR)
+                )
+                sender.create_audio_output(bound_room)
+                sender.attach_to_agent_session(agent_session, bound_room)
+
+                agent_session.emit_user_state("speaking")
+                assert await wait_until(
+                    lambda: generator.current_state == "listening",
+                    20,
+                    "listening state reached the standalone worker",
+                )
+
+                agent_session.emit_user_state("listening")
+                agent_session.emit_agent_state("thinking")
+                assert await wait_until(
+                    lambda: generator.current_state == "thinking",
+                    20,
+                    "thinking state reached the standalone worker",
+                )
+
+                agent_session.emit_agent_state("speaking")
+                assert await wait_until(
+                    lambda: generator.current_state == "idle",
+                    20,
+                    "idle state reached the standalone worker",
+                )
+            finally:
+                if sender is not None:
+                    try:
+                        sender.detach_from_agent_session()
+                    except Exception:
+                        pass
                 if runner is not None:
                     await runner.aclose()
                 if generator is not None:

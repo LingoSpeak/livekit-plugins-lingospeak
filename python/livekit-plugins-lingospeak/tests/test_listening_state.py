@@ -37,7 +37,7 @@ from livekit.plugins.lingospeak.avatar import (
     _register_set_state_rpc,
 )
 from test_unit import FakeEngine, collect_until_segment_end, make_generator
-from test_wire_contract import BOUND, OTHER, FakeRoom
+from test_wire_contract import AVATAR, BOUND, OTHER, FakeRoom
 
 STATE_CODES = {"idle": STATE_IDLE, "listening": STATE_LISTENING, "thinking": STATE_THINKING}
 
@@ -229,6 +229,103 @@ def test_agents_wiring_speech_wins_while_avatar_speaks() -> None:
             await settle(lambda: fake.states and fake.states[-1] == STATE_LISTENING)
         finally:
             await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class FakeSenderParticipant:
+    """Bound agent participant recording `perform_rpc` calls."""
+
+    def __init__(self) -> None:
+        self.identity = BOUND
+        self.rpc_handlers: dict = {}
+        self.calls: list[tuple[str, str, str]] = []
+        self.fail_next = 0
+
+    def register_rpc_method(self, method: str, handler) -> None:
+        self.rpc_handlers[method] = handler
+
+    def unregister_rpc_method(self, method: str) -> None:
+        self.rpc_handlers.pop(method, None)
+
+    async def perform_rpc(self, *, destination_identity, method, payload, response_timeout=None):
+        self.calls.append((destination_identity, method, payload))
+        if self.fail_next:
+            self.fail_next -= 1
+            raise RuntimeError("rpc unavailable")
+        return "ok"
+
+
+class FakeSenderRoom(FakeRoom):
+    def __init__(self) -> None:
+        super().__init__(connected=False)
+        self.local_participant = FakeSenderParticipant()
+
+
+def test_datastream_sender_wires_agent_state_to_set_state_rpc() -> None:
+    async def scenario() -> None:
+        agent_session = FakeAgentSession()
+        room = FakeSenderRoom()
+        avatar = LingospeakAvatarSession(
+            LingospeakAvatarConfig(avatar_package="unused")
+        )
+        avatar.create_audio_output(room)
+        avatar.attach_to_agent_session(agent_session, room)
+        with pytest.raises(RuntimeError, match="already attached"):
+            avatar.attach_to_agent_session(agent_session, room)
+        await asyncio.sleep(0.02)
+        # Initial wired state is idle, the worker default: no RPC sent.
+        assert room.local_participant.calls == []
+
+        agent_session.emit_user_state("speaking")
+        await settle(
+            lambda: room.local_participant.calls
+            == [(AVATAR, RPC_SET_STATE, "listening")]
+        )
+
+        # Listening wins over agent thinking; unchanged state is not resent.
+        agent_session.emit_agent_state("thinking")
+        await asyncio.sleep(0.05)
+        assert room.local_participant.calls == [(AVATAR, RPC_SET_STATE, "listening")]
+
+        agent_session.emit_user_state("listening")
+        await settle(
+            lambda: room.local_participant.calls[-1]
+            == (AVATAR, RPC_SET_STATE, "thinking")
+        )
+        agent_session.emit_agent_state("speaking")
+        await settle(
+            lambda: room.local_participant.calls[-1] == (AVATAR, RPC_SET_STATE, "idle")
+        )
+
+        # A failed RPC is not raised and not marked sent; the next state
+        # change retries the still-desired listening state.
+        room.local_participant.fail_next = 1
+        agent_session.emit_user_state("speaking")
+        await settle(lambda: len(room.local_participant.calls) == 4)
+        await asyncio.sleep(0.05)
+        assert avatar._sender_sent_state == "idle"
+        agent_session.emit_agent_state("thinking")
+        await settle(lambda: avatar._sender_sent_state == "listening")
+        assert room.local_participant.calls[-2:] == [
+            (AVATAR, RPC_SET_STATE, "listening"),
+            (AVATAR, RPC_SET_STATE, "listening"),
+        ]
+
+        # Hand-driven set_state sends the same RPC, deduplicated.
+        avatar.set_state("thinking")
+        await settle(lambda: avatar._sender_sent_state == "thinking")
+        calls_after_manual = list(room.local_participant.calls)
+        avatar.set_state("thinking")
+        await asyncio.sleep(0.05)
+        assert room.local_participant.calls == calls_after_manual
+        with pytest.raises(ValueError, match="unknown avatar state"):
+            avatar.set_state("bogus")  # type: ignore[arg-type]
+
+        avatar.detach_from_agent_session()
+        agent_session.emit_user_state("listening")
+        await asyncio.sleep(0.05)
+        assert room.local_participant.calls == calls_after_manual
 
     asyncio.run(scenario())
 

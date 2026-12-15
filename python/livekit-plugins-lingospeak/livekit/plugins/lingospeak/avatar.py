@@ -91,7 +91,15 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   automatically: the user speaking means listening, the agent thinking
   means thinking, otherwise idle. The avatar never switches to listening
   while it is itself speaking: speech wins, and a listening request made
-  during speech is applied when the segment ends.
+  during speech is applied when the segment ends. The same wiring and
+  mapping apply in datastream sender mode (no in-process generator):
+  `attach_to_agent_session(agent_session, room)` after
+  `create_audio_output(room)` sends the wired state to the standalone
+  worker by that RPC, addressed to this session's avatar identity, only
+  when the wired state changes; a failed RPC is logged at debug and
+  retried on the next state change, never raised into the session. In
+  that mode `set_state(...)` sends the same RPC for hand-driven
+  customers.
 - Play-once: the avatar publishes the synced voice itself (`avatar_audio`),
   so the sender's agent must not also publish or play the same speech.
 
@@ -1468,6 +1476,10 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._user_state: str = "listening"
         self._agent_state: str = "initializing"
         self._agent_unsubscribers: list = []
+        self._sender_room: rtc.Room | None = None
+        self._sender_desired_state: AvatarState = "idle"
+        self._sender_sent_state: AvatarState = "idle"
+        self._sender_task: asyncio.Task | None = None
 
     @property
     def config(self) -> LingospeakAvatarConfig:
@@ -1478,12 +1490,125 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         return self._config.identity
 
     def set_state(self, state: AvatarState) -> None:
-        """Sets the avatar state on the started generator. See `LingospeakVideoGenerator.set_state`."""
-        if self._generator is None:
+        """Sets the avatar state. See `LingospeakVideoGenerator.set_state`.
+
+        In avatar-session mode this sets the started generator. In
+        datastream sender mode (`attach_to_agent_session` called) it sends
+        the state to the standalone worker by the `lingospeak.set_state`
+        RPC, deduplicated against the last acknowledged state; a failed
+        send is logged at debug and retried on the next change. Unknown
+        states raise `ValueError` in both modes.
+        """
+        if self._generator is not None:
+            self._generator.set_state(state)
+            return
+        if self._sender_room is None:
             raise RuntimeError(
-                "LingospeakAvatarSession is not started: call start() before set_state"
+                "LingospeakAvatarSession is not started: call start() before "
+                "set_state, or attach_to_agent_session() in datastream sender mode"
             )
-        self._generator.set_state(state)
+        _avatar_state_code(state)
+        self._sender_desired_state = state
+        self._ensure_sender_task()
+
+    def attach_to_agent_session(self, agent_session: AgentSession, room: rtc.Room) -> None:
+        """Wires this datastream sender to an AgentSession's state events.
+
+        For deployments where the standalone `AvatarWorker` runs apart from
+        the agent: create the audio output with `create_audio_output(room)`
+        for the same room, then call this. User and agent state events map
+        exactly as in avatar-session mode (user speaking means listening,
+        agent thinking means thinking, otherwise idle) and are sent to the
+        worker by `lingospeak.set_state` RPC addressed to
+        `avatar_identity`, only on change. Keep this session alive for the
+        conversation and call `aclose()` to unwire. A session that
+        was `start()`ed already has its wiring; attaching again raises.
+        """
+        if self._generator is not None or self._started:
+            raise RuntimeError(
+                "LingospeakAvatarSession was already started: its agent state "
+                "events are wired, attach_to_agent_session is for datastream "
+                "sender mode only"
+            )
+        if self._sender_room is not None:
+            raise RuntimeError(
+                "LingospeakAvatarSession is already attached to an agent "
+                "session in datastream sender mode"
+            )
+        self._sender_room = room
+        self._wire_agent_state_events(agent_session)
+
+    def detach_from_agent_session(self) -> None:
+        """Unwires the datastream sender state events and drops the room."""
+        self._unwire_agent_state_events()
+        self._sender_room = None
+
+    def _ensure_sender_task(self) -> None:
+        """Starts the single RPC drain task when a state is unsent.
+
+        Never raises into the session: with no running loop the desired
+        state is kept and the next change retries the send.
+        """
+        if self._sender_task is not None and not self._sender_task.done():
+            return
+        if self._sender_room is None or self._sender_desired_state == self._sender_sent_state:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            log.debug(
+                "lingospeak datastream set_state %s deferred: no running loop; "
+                "retries on the next state change",
+                self._sender_desired_state,
+            )
+            return
+        self._sender_task = loop.create_task(self._drain_sender_state())
+
+    async def _drain_sender_state(self) -> None:
+        """Sends the desired state by RPC until acknowledged or failed.
+
+        One task at a time keeps RPCs ordered. A failure (exception or a
+        `reject` response) is logged at debug and ends the drain with the
+        state still unsent, so the next state change retries it.
+        """
+        try:
+            while (
+                self._sender_room is not None
+                and self._sender_desired_state != self._sender_sent_state
+            ):
+                state = self._sender_desired_state
+                room = self._sender_room
+                try:
+                    result = await room.local_participant.perform_rpc(
+                        destination_identity=self.avatar_identity,
+                        method=RPC_SET_STATE,
+                        payload=state,
+                        response_timeout=5.0,
+                    )
+                except Exception as exc:
+                    log.debug(
+                        "lingospeak datastream set_state %s to %s failed: %s; "
+                        "retries on the next state change",
+                        state,
+                        self.avatar_identity,
+                        exc,
+                    )
+                    break
+                if result != "ok":
+                    log.debug(
+                        "lingospeak datastream set_state %s to %s rejected; "
+                        "retries on the next state change",
+                        state,
+                        self.avatar_identity,
+                    )
+                    break
+                self._sender_sent_state = state
+        finally:
+            self._sender_task = None
+
+    def _queue_sender_state(self, state: AvatarState) -> None:
+        self._sender_desired_state = state
+        self._ensure_sender_task()
 
     def _desired_wired_state(self) -> AvatarState:
         if self._user_state == "speaking":
@@ -1495,6 +1620,8 @@ class LingospeakAvatarSession(_BaseAvatarSession):
     def _apply_wired_state(self) -> None:
         if self._generator is not None:
             self._generator.set_state(self._desired_wired_state())
+        elif self._sender_room is not None:
+            self._queue_sender_state(self._desired_wired_state())
 
     def _wire_agent_state_events(self, agent_session) -> None:
         """Wires AgentSession user/agent state events to the avatar state.
@@ -1640,6 +1767,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
 
     async def _teardown_worker(self) -> None:
         self._unwire_agent_state_events()
+        self._sender_room = None
         runner, self._runner = self._runner, None
         generator, self._generator = self._generator, None
         self._receiver = None
