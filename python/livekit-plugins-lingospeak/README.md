@@ -56,43 +56,141 @@ cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --feat
 # binary: target/release/lingospeak-avatar-helper
 ```
 
-## Usage
+## Quickstart
 
-Tokens are minted server-side (in lingospeak-web, where the API secret belongs)
-and passed to this plugin as session config. This package never mints a token,
-never reads a LiveKit API secret, and never logs a token value. The room URL and
-token come from `LingospeakAvatarConfig(url=..., token=...)` or the `LIVEKIT_URL`
-and `LIVEKIT_TOKEN` environment names. The avatar package path comes from
-`LingospeakAvatarConfig(avatar_package=...)` or `LINGOSPEAK_AVATAR_PACKAGE`; the
-shared encoder resource from `encoder_resource=` or `LINGOSPEAK_ENCODER_RESOURCE`.
+Give your LiveKit voice agent a face: the avatar joins your room as its own
+participant and publishes lip-synced video and voice. Your STT, LLM, TTS and
+turn detection stay yours. The same quickstart is at
+<https://docs.lingospeak.ai/platforms/livekit>.
 
-### With an AgentSession (in-process)
+Before you start: Python 3.11 or later, a LiveKit server or project, the
+companion renderer program and an avatar package from the Install section
+above, and your own voice providers.
+
+### 1. Mint the avatar token on your server
+
+Keep every API key and secret on your server. The browser never receives a
+secret, and this package never mints a token, never reads a LiveKit API secret
+and never logs a token value. Your server mints one publish-only token per
+room for the avatar participant, and passes it to the plugin as config or as
+`LIVEKIT_TOKEN`. Browsers join with a separate subscribe-only viewer token
+your server mints for them.
 
 ```python
-from livekit.agents import AgentSession
-from livekit.plugins.lingospeak import AvatarSession, LingospeakAvatarConfig
+import os
 
-config = LingospeakAvatarConfig(
-    avatar_package="/path/to/avatar-package.lsavatar",
-    url="wss://rtc.example.com",          # minted server-side, passed in
-    token="<room token for the avatar worker identity>",
-)
-avatar = AvatarSession(config)
-session = AgentSession(
-    # ... your STT/LLM/TTS ...
-)
-session.output.audio = avatar.create_audio_output(room)
-await session.start(agent, room=room)
-await avatar.start(session, room=room)
-await avatar.wait_for_join()
+from livekit import api
+
+
+def mint_avatar_token(room_name: str) -> str:
+    """Publish-only token for the avatar participant. Run this on your server."""
+    grants = api.VideoGrants(
+        room_join=True,
+        room=room_name,
+        can_publish=True,
+        can_subscribe=False,
+        can_publish_data=False,
+        # the avatar publishes video and voice, and nothing else
+        can_publish_sources=["camera", "microphone"],
+    )
+    return (
+        api.AccessToken(os.environ["LIVEKIT_API_KEY"], os.environ["LIVEKIT_API_SECRET"])
+        .with_identity("lingospeak-avatar")
+        .with_name("lingospeak-avatar")
+        .with_grants(grants)
+        .to_jwt()
+    )
 ```
 
-`AvatarSession.start` opens a second room connection for the avatar worker,
-receives the agent's TTS segments over the LiveKit data stream on that
-connection, and publishes tracks named `avatar_video` (H264, 512x512 at 25 fps)
-and `avatar_audio` (48 kHz speech) from the worker participant
-(`lingospeak-avatar` by default). Call `await avatar.aclose()` at shutdown; it
- releases the runner, generator, companion program and worker connection.
+`livekit-api` provides `AccessToken` and `VideoGrants`
+(`pip install livekit-api`). The room URL and token come from
+`LingospeakAvatarConfig(url=..., token=...)` or the `LIVEKIT_URL` and
+`LIVEKIT_TOKEN` environment names. The avatar package path comes from
+`LingospeakAvatarConfig(avatar_package=...)` or `LINGOSPEAK_AVATAR_PACKAGE`;
+the shared encoder resource from `encoder_resource=` or
+`LINGOSPEAK_ENCODER_RESOURCE`; the renderer program from `helper_binary=` or
+`LINGOSPEAK_HELPER_BIN`.
+
+### 2. Start the avatar beside your agent session
+
+```python
+import os
+
+from livekit.agents import Agent, AgentSession, JobContext
+from livekit.agents.voice.room_io import RoomOptions
+from livekit.plugins.lingospeak import AvatarSession, LingospeakAvatarConfig
+
+
+async def entrypoint(ctx: JobContext) -> None:
+    await ctx.connect()
+    room = ctx.room
+
+    config = LingospeakAvatarConfig(
+        avatar_package=os.environ["LINGOSPEAK_AVATAR_PACKAGE"],
+        helper_binary=os.environ["LINGOSPEAK_HELPER_BIN"],
+        url=os.environ["LIVEKIT_URL"],
+        token=mint_avatar_token(room.name),  # from step 1, server-side only
+    )
+    avatar = AvatarSession(config)
+
+    session = AgentSession(
+        # ... your STT/LLM/TTS ...
+    )
+    # Stream the agent's speech to the avatar worker instead of publishing
+    # it as a room audio track. Set this before session.start().
+    session.output.audio = avatar.create_audio_output(room)
+    await session.start(
+        agent=Agent(instructions="You are a friendly assistant."),
+        room=room,
+        room_options=RoomOptions(audio_output=False),
+    )
+    await avatar.start(session, room)
+    await avatar.wait_for_join()
+```
+
+Running outside a job (a local script against a loopback server), connect
+your own `rtc.Room` with an agent token minted the same way, pass that room
+where the example passes `ctx.room`, use `await session.start(agent=..., room=...)`
+as above, and call `await avatar.aclose()` yourself at shutdown. Inside a
+job, `aclose()` is registered for you at shutdown.
+
+`AvatarSession.start` opens a second room connection for the avatar worker
+and binds its audio to the agent that called `start()`: audio streams from
+any other participant are ignored. The avatar joins publish-only as
+`lingospeak-avatar` by default and publishes:
+
+| Track | Content |
+| --- | --- |
+| `avatar_video` | H264 video, 512x512 at 25 fps |
+| `avatar_audio` | Speech audio aligned to the video, at 48 kHz |
+
+> **Warning** Play the voice once. The avatar publishes the synced voice
+> itself. Do not also publish or play your agent's voice (a room audio
+> track, a speaker stream, or a browser `<audio>` element), or listeners
+> hear it twice. The wiring above prevents the double playback by
+> construction: the agent's speech goes to the avatar over the data
+> stream, and `RoomOptions(audio_output=False)` keeps the agent from
+> publishing its own audio track.
+
+Keep one avatar session per conversation, in one room. Start it when the
+conversation starts and close it when the conversation ends.
+
+### Interruptions and close
+
+When the user interrupts, the framework clears the agent's audio output.
+The plugin drops every queued frame and partial chunk, interrupts the
+renderer, and ends the segment as interrupted, so no stale mouth motion
+survives a barge-in. Programs that drive the avatar directly can interrupt
+it themselves; see the Behavior section below and the Audio sources page in
+the docs (<https://docs.lingospeak.ai/build/audio-sources>).
+
+Call `await avatar.aclose()` when the conversation is over. It releases the
+runner, generator, companion program and worker connection in that order,
+the avatar leaves the room, and it is safe to call more than once. In a
+hosted deployment that close also flushes the final usage interval, so
+reporting stops when the session closes.
+
+## Usage
 
 ### Standalone worker (avatar apart from the agent)
 
