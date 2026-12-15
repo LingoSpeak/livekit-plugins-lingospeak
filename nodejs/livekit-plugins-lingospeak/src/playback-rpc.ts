@@ -106,11 +106,18 @@ function finiteNumberOr(value: unknown, fallback: number): number {
  * `[0, MAX_PLAYBACK_POSITION_SECONDS]`, and a transcript is truncated
  * to `MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH`. Receipt stamps always come
  * from the local clocks; wire timestamp fields are ignored.
+ *
+ * With `opts.maxPositionSeconds` set to a finite bound `P` (the
+ * output's pushed duration for the segment), validation mirrors the
+ * Python sender: a negative position or one above `P + 1.0` rejects
+ * (`null`), and a position in `(P, P + 1.0]` clamps to `P`. A missing
+ * or non-finite bound falls back to the global clamp above.
  */
 export function parsePlaybackFinishedPayload(
   payload: string,
   now: () => number = Date.now,
   monotonicNow: () => number = () => performance.now(),
+  opts?: { maxPositionSeconds?: number },
 ): PlaybackFinishedPayload | null {
   let parsed: unknown;
   try {
@@ -129,10 +136,20 @@ export function parsePlaybackFinishedPayload(
   ) {
     return null;
   }
-  const playbackPosition =
-    rawPosition === undefined
-      ? 0
-      : Math.min(Math.max(rawPosition, 0), MAX_PLAYBACK_POSITION_SECONDS);
+  const rawPlaybackPosition = rawPosition === undefined ? 0 : rawPosition;
+  const bound = opts?.maxPositionSeconds;
+  let playbackPosition: number;
+  if (typeof bound === "number" && Number.isFinite(bound) && bound >= 0) {
+    if (rawPlaybackPosition < 0 || rawPlaybackPosition > bound + 1.0) {
+      return null;
+    }
+    playbackPosition = Math.min(rawPlaybackPosition, bound);
+  } else {
+    playbackPosition = Math.min(
+      Math.max(rawPlaybackPosition, 0),
+      MAX_PLAYBACK_POSITION_SECONDS,
+    );
+  }
   if (raw.interrupted !== undefined && typeof raw.interrupted !== "boolean") {
     return null;
   }
@@ -160,14 +177,19 @@ export function createPlaybackFinishedHandler(
   destinationIdentity: string,
   now: () => number = Date.now,
   monotonicNow: () => number = () => performance.now(),
+  maxPositionSeconds?: () => number | undefined,
+  onDestinationReject?: () => void,
 ): PlaybackRpcHandler {
   let lastMonotonicMs = -Infinity;
   return async (data) => {
     if (data.callerIdentity !== destinationIdentity) {
       return "reject";
     }
-    const parsed = parsePlaybackFinishedPayload(data.payload, now, monotonicNow);
+    const parsed = parsePlaybackFinishedPayload(data.payload, now, monotonicNow, {
+      maxPositionSeconds: maxPositionSeconds?.(),
+    });
     if (parsed === null) {
+      onDestinationReject?.();
       return "reject";
     }
     if (parsed.monotonicMs < lastMonotonicMs) {
@@ -201,15 +223,28 @@ export function createPlaybackStartedHandler(
  * with `waitPlaybackStart` false the output emits started eagerly on
  * first frame and no started handler is registered. Safe to call on
  * every join: `registerRpcMethod` overwrites any existing handler for
- * the method on that participant.
+ * the method on that participant. Registration is also re-applied on
+ * the next immediate tick: the SDK output constructor asynchronously
+ * registers its own process-global handler, and on the first room in
+ * a process that registration would otherwise overwrite these
+ * validated handlers after this call returns.
  */
 export function registerPlaybackRpcHandlers(
   room: Room,
   target: PlaybackRpcTarget,
   destinationIdentity: string,
   waitPlaybackStart: boolean,
+  maxPositionSeconds?: () => number | undefined,
+  onDestinationReject?: () => void,
 ): void {
-  const finished = createPlaybackFinishedHandler(target, destinationIdentity);
+  const finished = createPlaybackFinishedHandler(
+    target,
+    destinationIdentity,
+    undefined,
+    undefined,
+    maxPositionSeconds,
+    onDestinationReject,
+  );
   const started = waitPlaybackStart
     ? createPlaybackStartedHandler(target, destinationIdentity)
     : null;
@@ -220,10 +255,12 @@ export function registerPlaybackRpcHandlers(
     }
   };
   register();
+  setImmediate(register);
   if (!room.isConnected) {
     const onConnectionStateChanged = (): void => {
       if (room.isConnected) {
         register();
+        setImmediate(register);
         room.off(RoomEvent.ConnectionStateChanged, onConnectionStateChanged);
       }
     };

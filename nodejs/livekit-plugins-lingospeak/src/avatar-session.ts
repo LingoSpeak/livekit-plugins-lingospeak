@@ -1,5 +1,9 @@
 import { AvatarSession, DataStreamAudioOutput } from "@livekit/agents";
-import type { AgentSession } from "@livekit/agents";
+import type {
+  AgentSession,
+  PlaybackFinishedEvent,
+  PlaybackStartedEvent,
+} from "@livekit/agents";
 import { TrackKind } from "@livekit/rtc-node";
 import type { Room } from "@livekit/rtc-node";
 import {
@@ -54,6 +58,16 @@ function snapshotPcmSamples(samples: PcmSamples): PcmSamples {
 export interface PushPcmOptions {
   /** Interleaved channel count: 1 (default) or 2. Channels stay on the wire. */
   numChannels?: number;
+}
+
+function pushedDurationSeconds(
+  output: DataStreamAudioOutput,
+): number | undefined {
+  const holder = output as unknown as Record<string, unknown>;
+  const value = holder.pushedDuration;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
 }
 
 export interface LingospeakAvatarSessionOptions {
@@ -144,7 +158,15 @@ export class LingospeakAvatarSession extends AvatarSession {
   #segmentRate: number | null = null;
   #segmentChannels: number | null = null;
   #segmentOpen = false;
+  #segmentOrdinal = 0;
+  #finishedSegmentOrdinal = 0;
+  #inflightCaptures = 0;
   #queue: Promise<void> = Promise.resolve();
+  #lastHeardMs = 0;
+  readonly #playbackFinishedHandlers = new Map<
+    DataStreamAudioOutput,
+    (event: PlaybackFinishedEvent) => void
+  >();
 
   constructor(options: LingospeakAvatarSessionOptions = {}) {
     super();
@@ -197,6 +219,16 @@ export class LingospeakAvatarSession extends AvatarSession {
     }
   }
 
+  /**
+   * Played duration reported by the worker's most recent
+   * `playbackFinished` event, in milliseconds (0 until the first one).
+   * `clear()` never updates it: a sender cannot know heard audio
+   * synchronously, so the value arrives with the worker's finish RPC.
+   */
+  get lastHeardMs(): number {
+    return this.#lastHeardMs;
+  }
+
   /** Builds the sender output for a room. Mirrors the Python `create_audio_output`. */
   createAudioOutput(room: Room): DataStreamAudioOutput {
     this.#requireBoundSender(room);
@@ -213,12 +245,43 @@ export class LingospeakAvatarSession extends AvatarSession {
       output,
       this.#destinationIdentity,
       this.#waitPlaybackStart,
+      () => pushedDurationSeconds(output),
+      () => {
+        if (
+          output === this.#audioOutput &&
+          this.#finishedSegmentOrdinal < this.#segmentOrdinal
+        ) {
+          this.#finishedSegmentOrdinal += 1;
+        }
+      },
     );
+    const onPlaybackFinished = (event: PlaybackFinishedEvent): void => {
+      if (output !== this.#audioOutput) {
+        return;
+      }
+      this.#lastHeardMs = Math.round(event.playbackPosition * 1000);
+      this.#finishedSegmentOrdinal += 1;
+      if (
+        event.interrupted &&
+        this.#finishedSegmentOrdinal === this.#segmentOrdinal
+      ) {
+        this.#resetSegmentTracking();
+      }
+      this.#emitPlayback("playbackFinished", event);
+    };
+    this.#playbackFinishedHandlers.set(output, onPlaybackFinished);
+    output.on("playbackFinished", onPlaybackFinished);
+    output.on("playbackStarted", (event: PlaybackStartedEvent) => {
+      if (output === this.#audioOutput) {
+        this.#emitPlayback("playbackStarted", event);
+      }
+    });
     const captureFrame = output.captureFrame.bind(output);
     output.captureFrame = async (frame) => {
       validateSampleRate(frame.sampleRate, "sampleRate", 1000);
       this.#requireBoundSender(this.#presetRoom);
-      if (output === this.#audioOutput) {
+      const counted = output === this.#audioOutput;
+      if (counted) {
         const wasOpen = this.#segmentOpen;
         if (
           this.#maxSegmentSeconds > 0 &&
@@ -240,13 +303,20 @@ export class LingospeakAvatarSession extends AvatarSession {
           }
           return;
         }
+        this.#inflightCaptures += 1;
       }
-      await captureFrame(frame);
-      if (output === this.#audioOutput) {
-        this.#segmentRate = frame.sampleRate;
-        this.#segmentChannels = frame.channels;
-        this.#segmentOpen = true;
-        this.#segmentPushedFrames += frame.samplesPerChannel;
+      try {
+        await captureFrame(frame);
+        if (counted) {
+          this.#segmentRate = frame.sampleRate;
+          this.#segmentChannels = frame.channels;
+          this.#markSegmentOpen();
+          this.#segmentPushedFrames += frame.samplesPerChannel;
+        }
+      } finally {
+        if (counted) {
+          this.#inflightCaptures -= 1;
+        }
       }
     };
     const flush = output.flush.bind(output);
@@ -292,6 +362,92 @@ export class LingospeakAvatarSession extends AvatarSession {
     return this.#enqueue(() => this.#flushSegment());
   }
 
+  /**
+   * Interrupts the open segment: drops its buffered and unsent audio
+   * at the worker (`lk.clear_buffer` to the destination identity only)
+   * and flushes locally, so the next push opens a fresh segment
+   * instead of landing in the discarded stream. The returned promise
+   * resolves once that discarded writer's close has completed, so a
+   * capture issued right after `await clear()` opens a fresh segment.
+   * Heard audio is still never reported synchronously: the heard
+   * duration arrives on the output's `playbackFinished` event and in
+   * `lastHeardMs` when the worker reports it. A flushed segment whose
+   * finish has not arrived yet is interrupted too, like Python. With
+   * no open or flushed-pending segment it sends no RPC, but held
+   * partial-frame bytes are still dropped.
+   * In-flight framework captures settle before the open check, so a
+   * clear racing a first frame still interrupts that segment. Throws
+   * synchronously before `start()`. Serialized with `pushPcm()` /
+   * `flushSegment()` on one queue.
+   */
+  clear(): Promise<void> {
+    this.#requireStartedOutput("clear");
+    return this.#enqueue(async () => {
+      await this.#clearSegmentNow();
+    });
+  }
+
+  async #clearSegmentNow(): Promise<void> {
+    await this.#waitForCapturesToSettle();
+    const wasOpen = this.#segmentOpen;
+    const flushedPending =
+      this.#finishedSegmentOrdinal < this.#segmentOrdinal;
+    this.#resetSegmentTracking();
+    if (!wasOpen && !flushedPending) {
+      return;
+    }
+    const output = this.#audioOutput;
+    if (output === null) {
+      return;
+    }
+    let thrown: unknown;
+    let didThrow = false;
+    try {
+      output.clearBuffer();
+    } catch (error) {
+      thrown = error;
+      didThrow = true;
+    }
+    await this.#flushAndAwaitClose(output);
+    if (didThrow) {
+      throw thrown;
+    }
+  }
+
+  #emitPlayback(
+    event: "playbackStarted" | "playbackFinished",
+    payload: PlaybackStartedEvent | PlaybackFinishedEvent,
+  ): void {
+    const emitter = this as unknown as {
+      emit(name: string, data: unknown): boolean;
+    };
+    emitter.emit(event, payload);
+  }
+
+  #markSegmentOpen(): void {
+    if (!this.#segmentOpen) {
+      this.#segmentOrdinal += 1;
+    }
+    this.#segmentOpen = true;
+  }
+
+  async #waitForCapturesToSettle(): Promise<void> {
+    const deadlineMs = Date.now() + WRITER_CLEAR_TIMEOUT_MS;
+    for (;;) {
+      if (this.#inflightCaptures === 0) {
+        return;
+      }
+      if (Date.now() >= deadlineMs) {
+        throw new Error(
+          `timed out after ${WRITER_CLEAR_TIMEOUT_MS} ms waiting for in-flight captures to settle before clear()`,
+        );
+      }
+      const yielded = Promise.withResolvers<void>();
+      setImmediate(yielded.resolve);
+      await yielded.promise;
+    }
+  }
+
   #enqueue(operation: () => Promise<void>): Promise<void> {
     const run = this.#queue.then(operation);
     this.#queue = run.then(
@@ -301,7 +457,9 @@ export class LingospeakAvatarSession extends AvatarSession {
     return run;
   }
 
-  #requireStartedOutput(method: "pushPcm" | "flushSegment"): DataStreamAudioOutput {
+  #requireStartedOutput(
+    method: "pushPcm" | "flushSegment" | "clear",
+  ): DataStreamAudioOutput {
     if (this.#audioOutput === null) {
       throw new Error(
         `LingospeakAvatarSession is not started: call start() before ${method}`,
@@ -399,7 +557,7 @@ export class LingospeakAvatarSession extends AvatarSession {
     }
     this.#segmentRate = rate;
     this.#segmentChannels = numChannels;
-    this.#segmentOpen = true;
+    this.#markSegmentOpen();
     this.#segmentPushedFrames += usable.length / numChannels;
   }
 
@@ -446,6 +604,9 @@ export class LingospeakAvatarSession extends AvatarSession {
       writer.close = originalClose;
     }
     await this.#awaitWriterCleared(output);
+    if (output === this.#audioOutput) {
+      this.#resetSegmentTracking();
+    }
     if (hasCloseError) {
       throw closeError;
     }
@@ -537,6 +698,10 @@ export class LingospeakAvatarSession extends AvatarSession {
   override async aclose(): Promise<void> {
     this.#started = false;
     this.#resetSegmentTracking();
+    for (const [finishedOutput, handler] of this.#playbackFinishedHandlers) {
+      finishedOutput.off("playbackFinished", handler);
+    }
+    this.#playbackFinishedHandlers.clear();
     // Detach only if the session still points at our output; user code may
     // have replaced it, and that replacement is not ours to clear.
     if (

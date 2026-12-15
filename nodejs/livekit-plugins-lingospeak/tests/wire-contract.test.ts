@@ -5,8 +5,11 @@
  * contract, asserted independently of the implementation under test.
  */
 import { DataStreamAudioOutput, initializeLogger } from "@livekit/agents";
+import type { AgentSession } from "@livekit/agents";
 import { AudioFrame, type Room } from "@livekit/rtc-node";
+import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it } from "vitest";
+import { LingospeakAvatarSession } from "../src/avatar-session.js";
 import {
   AUDIO_STREAM_TOPIC,
   RPC_CLEAR_BUFFER,
@@ -240,6 +243,49 @@ describe("DataStreamAudioOutput -> mock receiver", () => {
       playbackPosition: 0,
       interrupted: true,
     });
+  });
+
+  it("session clear() sends exactly one lk.clear_buffer and the next pushed segment arrives intact (flush-after-clear)", async () => {
+    const room = new FakeRoom(DESTINATION);
+    class FakeAgentSession extends EventEmitter {
+      _started = false;
+      output: { audio: unknown } = { audio: null };
+    }
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession({
+      destinationIdentity: DESTINATION,
+    });
+    await session.start(
+      agent as unknown as AgentSession,
+      room as unknown as Room,
+    );
+
+    const discarded = new Int16Array(6400).fill(7);
+    await session.pushPcm(discarded, 16000);
+    await nextTick();
+    await session.clear();
+
+    expect(room.receiver.openWriter).toBeNull();
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: DESTINATION, method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+    expect(room.receiver.segments).toHaveLength(0);
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    expect(room.receiver.segments[0]!.attributes).toEqual({
+      sample_rate: "16000",
+      num_channels: "1",
+    });
+    await session.aclose();
   });
 
   it("clearBuffer before the output starts is a no-op (no RPC sent)", async () => {
