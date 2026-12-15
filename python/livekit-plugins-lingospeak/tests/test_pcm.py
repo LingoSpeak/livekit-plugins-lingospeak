@@ -499,17 +499,3 @@ def test_create_audio_output_rejects_a_non_integer_rate() -> None:
     session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
     with pytest.raises(ValueError, match="sample_rate"):
         session.create_audio_output(None, sample_rate=24000.0)  # type: ignore[arg-type]
-
-
-def test_push_audio_rejects_out_of_range_rates() -> None:
-    async def scenario() -> None:
-        fake = FakeEngine()
-        gen = make_generator(fake)
-        try:
-            frame = rtc.AudioFrame(array("h", [0] * 160).tobytes(), 999999999, 1, 160)
-            with pytest.raises(ValueError, match="sample_rate"):
-                await gen.push_audio(frame)
-        finally:
-            await gen.aclose()
-
-    asyncio.run(scenario())

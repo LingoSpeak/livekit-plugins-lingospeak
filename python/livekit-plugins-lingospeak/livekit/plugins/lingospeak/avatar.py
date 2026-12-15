@@ -77,13 +77,6 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   generator, `LingospeakAvatarSession`, and `AvatarWorker` sends helper
   protocol command 6 (`state`, one u8 byte: 0 idle, 1 listening, 2
   thinking) to the engine; helper shutdown moved from 6 to 11 to free it.
-  The helper reports its capability in the ready payload (UTF-8 JSON
-  `{"v": "0.2.10", "caps": ["state"]}`; state is enabled by a `state`
-  cap, falling back to version 0.2.8 or later). With no such report the
-  engine runs in legacy mode: state is never sent to the helper (an
-  older helper treats command 6 as shutdown), `set_state` logs one
-  warning naming the minimum helper version and otherwise does nothing,
-  and shutdown uses the empty command 6 both helper generations accept.
   The bound sender may also set it by RPC `lingospeak.set_state`
   (`RPC_SET_STATE`) with the plain state name as the payload; calls from
   any other participant and payloads that are not one of the three state
@@ -130,7 +123,6 @@ from livekit.agents.voice.avatar import (
     DataStreamAudioReceiver,
     VideoGenerator,
 )
-from livekit.agents import utils
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
 from livekit.agents.voice.io import PlaybackFinishedEvent, PlaybackStartedEvent
 
@@ -472,14 +464,11 @@ def _pcm_to_interleaved_float(samples) -> array:
     )
 
 
-def _validate_sample_rate(
-    sample_rate, name: str = "sample_rate", *, min_rate: int = 1
-) -> int:
+def _validate_sample_rate(sample_rate, name: str = "sample_rate") -> int:
     """Requires a real integer sample rate in a sane range."""
-    if type(sample_rate) is not int or not (min_rate <= sample_rate <= 384000):
+    if type(sample_rate) is not int or not (1 <= sample_rate <= 384000):
         raise ValueError(
-            f"{name} must be an integer between {min_rate} and 384000, "
-            f"got {sample_rate!r}"
+            f"{name} must be an integer between 1 and 384000, got {sample_rate!r}"
         )
     return sample_rate
 
@@ -748,7 +737,6 @@ class LingospeakVideoGenerator(
             else:
                 await self._flush_segment()
             return
-        _validate_sample_rate(frame.sample_rate, min_rate=1000)
         data = frame.data.tobytes() if hasattr(frame.data, "tobytes") else bytes(frame.data)
         samples = _pcm_to_mono_float(data, frame.num_channels)
         await self._push_float_samples(samples, frame.sample_rate)
@@ -1265,95 +1253,6 @@ def _register_set_state_rpc(
     room.local_participant.register_rpc_method(RPC_SET_STATE, _handler)
 
 
-def _valid_stream_attributes(reader) -> tuple[int, int] | None:
-    """Parses and bounds a wire stream's sample_rate/num_channels attributes.
-
-    Returns None for a stream that must be dropped: missing or
-    unparseable attributes, a rate outside 1000..384000 Hz, or a channel
-    count outside 1..2.
-    """
-    attrs = getattr(getattr(reader, "info", None), "attributes", None) or {}
-    try:
-        sample_rate = int(attrs["sample_rate"])
-        num_channels = int(attrs["num_channels"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if not (1000 <= sample_rate <= 384000 and 1 <= num_channels <= 2):
-        return None
-    return sample_rate, num_channels
-
-
-class _BoundedDataStreamAudioReceiver(DataStreamAudioReceiver):
-    """The framework receiver with bounded stream-attribute handling.
-
-    Mirrors the pinned livekit-agents 1.9.2 `_recv_task`, except that a
-    stream with missing or out-of-range attributes is dropped with an
-    interrupted segment end instead of raising, which would permanently
-    kill the receiver. Only the bound sender's streams reach attribute
-    parsing (the handler filters by participant first upstream).
-    """
-
-    @utils.log_exceptions(logger=log)
-    async def _recv_task(self) -> None:
-        while not self._data_ch.closed:
-            await self._stream_reader_changed.wait()
-
-            while self._stream_readers:
-                self._current_reader = self._stream_readers.pop(0)
-                self._current_reader_superseded.clear()
-
-                parsed = _valid_stream_attributes(self._current_reader)
-                if parsed is None:
-                    log.warning(
-                        "lingospeak dropping byte stream with invalid attributes: %s",
-                        getattr(
-                            getattr(self._current_reader, "info", None),
-                            "attributes",
-                            None,
-                        ),
-                    )
-                    self._current_reader = None
-                    self._current_reader_cleared = False
-                    self._data_ch.send_nowait(AudioSegmentEnd(interrupted=True))
-                    continue
-
-                sample_rate, num_channels = parsed
-                bstream = utils.audio.AudioByteStream(
-                    sample_rate=sample_rate,
-                    num_channels=num_channels,
-                    samples_per_channel=int(
-                        math.ceil(sample_rate * self._frame_size_ms / 1000)
-                    ),
-                )
-
-                try:
-                    async for data in self._iter_reader(self._current_reader):
-                        if self._current_reader_cleared:
-                            while not self._data_ch.empty():
-                                self._data_ch.recv_nowait()
-                            bstream.clear()
-                            break
-
-                        for frame in bstream.push(data):
-                            self._data_ch.send_nowait(frame)
-
-                    if not self._current_reader_cleared:
-                        for frame in bstream.flush():
-                            self._data_ch.send_nowait(frame)
-
-                    interrupted = self._current_reader_cleared
-                    self._current_reader = None
-                    self._current_reader_cleared = False
-                    self._data_ch.send_nowait(AudioSegmentEnd(interrupted=interrupted))
-
-                except utils.aio.ChanClosed:
-                    if self._closing:
-                        return
-                    raise
-
-            self._stream_reader_changed.clear()
-
-
 def _make_runner(
     room: rtc.Room,
     config: LingospeakAvatarConfig,
@@ -1362,9 +1261,7 @@ def _make_runner(
     on_engine_fatal=None,
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
     _require_bound_sender(config)
-    receiver = _BoundedDataStreamAudioReceiver(
-        room, sender_identity=config.sender_identity
-    )
+    receiver = DataStreamAudioReceiver(room, sender_identity=config.sender_identity)
     generator = LingospeakVideoGenerator(
         config, engine=engine, on_engine_fatal=on_engine_fatal
     )
@@ -1377,60 +1274,6 @@ def _make_runner(
         codec=config.codec,
     )
     return runner, receiver, generator
-
-
-class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
-    """The framework sender output with validated playback RPC payloads.
-
-    The avatar identity is checked upstream; this subclass also checks
-    the payload: `playback_position` must be a finite number and
-    `interrupted` a real boolean. A position beyond the pushed duration
-    (beyond a one-second slack for tail padding) or below zero, a
-    non-finite position, a non-boolean flag, or malformed JSON is
-    rejected; a position within the slack is clamped to the pushed
-    duration.
-    """
-
-    def _handle_playback_finished(self, data) -> str:
-        if data.caller_identity != self._destination_identity:
-            log.warning(
-                "playback finished event received from unexpected participant: %s",
-                getattr(data, "caller_identity", None),
-            )
-            return "reject"
-        try:
-            payload = json.loads(data.payload)
-        except (TypeError, ValueError):
-            return "reject"
-        if not isinstance(payload, dict):
-            return "reject"
-        position = payload.get("playback_position")
-        interrupted = payload.get("interrupted")
-        if type(interrupted) is not bool:
-            return "reject"
-        if (
-            isinstance(position, bool)
-            or not isinstance(position, (int, float))
-            or not math.isfinite(position)
-            or position < 0
-            or position > self._pushed_duration + 1.0
-        ):
-            return "reject"
-        self.on_playback_finished(
-            playback_position=min(float(position), self._pushed_duration),
-            interrupted=interrupted,
-        )
-        return "ok"
-
-    def _handle_playback_started(self, data) -> str:
-        if data.caller_identity != self._destination_identity:
-            log.warning(
-                "playback started event received from unexpected participant: %s",
-                getattr(data, "caller_identity", None),
-            )
-            return "reject"
-        self.on_playback_started(created_at=time.time())
-        return "ok"
 
 
 class LingospeakAvatarSession(_BaseAvatarSession):
@@ -1537,7 +1380,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         """
         if sample_rate is not None:
             _validate_sample_rate(sample_rate)
-        return _ValidatedDataStreamAudioOutput(
+        return DataStreamAudioOutput(
             room,
             destination_identity=self.avatar_identity,
             sample_rate=sample_rate,

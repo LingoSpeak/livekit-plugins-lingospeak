@@ -116,7 +116,8 @@
       "lease",
       "livekit_url",
       "worker_token",
-      "sender_identity"
+      "sender_identity",
+      "report_key"
     ],
     "response_headers": {
       "cache-control": "no-store"
@@ -148,8 +149,22 @@
       },
       "livekit_url": "wss://example.invalid",
       "worker_token": "example-worker-token-not-a-secret",
-      "sender_identity": "lingospeak-avatar"
+      "sender_identity": "lingospeak-avatar",
+      "report_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
     }
+  },
+  "report_signing": {
+    "header": "X-Lingospeak-Signature",
+    "format": "v1=<hex HMAC-SHA256>",
+    "key_field": "report_key",
+    "key_encoding": "base64, 32 bytes derived server-side at worker bind from the configured reporting secret and the lease_id",
+    "key_delivery": "claim response only, at the one-use worker bind",
+    "canonicalization": "canonical JSON of the report body: object keys sorted, no whitespace (the plugin payload_hash canonicalization)",
+    "covers": [
+      "intervals",
+      "renew"
+    ],
+    "body_field_added": false
   },
   "renewal": {
     "operation": "hosted_renew",
