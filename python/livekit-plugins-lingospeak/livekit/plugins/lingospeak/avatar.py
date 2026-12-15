@@ -670,7 +670,8 @@ class LingospeakVideoGenerator(
             else:
                 await self._flush_segment()
             return
-        samples = int16_to_float(frame.data.tobytes() if hasattr(frame.data, "tobytes") else bytes(frame.data))
+        data = frame.data.tobytes() if hasattr(frame.data, "tobytes") else bytes(frame.data)
+        samples = _pcm_to_mono_float(data, frame.num_channels)
         await self._push_float_samples(samples, frame.sample_rate)
 
     async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:

@@ -288,3 +288,24 @@ def test_clear_before_drain_does_not_leak_into_next_segment() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_push_audio_downmixes_stereo_frames() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            interleaved = array("h", [16384, 0] * 3200)
+            frame = rtc.AudioFrame(interleaved.tobytes(), 16000, 2, 3200)
+            await gen.push_audio(frame)
+            fed = fake.fed_samples()
+            assert len(fed) == 3200
+            assert all(abs(v - 0.25) < 1e-6 for v in fed)
+            await gen.flush_segment()
+            items = await collect_until_segment_end(gen.__aiter__())
+            audios = [i for i in items if isinstance(i, rtc.AudioFrame)]
+            assert sum(a.samples_per_channel for a in audios) == 9600
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())

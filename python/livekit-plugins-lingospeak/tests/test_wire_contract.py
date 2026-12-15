@@ -328,3 +328,46 @@ def test_session_start_rejects_a_preset_sender_that_is_not_the_caller(monkeypatc
             await session.aclose()
 
     asyncio.run(scenario())
+
+
+def test_stereo_wire_stream_is_downmixed_to_true_duration() -> None:
+    async def scenario() -> None:
+        room = FakeRoom()
+        receiver = DataStreamAudioReceiver(room, sender_identity=BOUND)
+        await receiver.start()
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            rate, seconds = 16000, 0.4
+            frames_total = int(rate * seconds)
+            interleaved = array("h", [16384, 0] * frames_total)
+            reader = FakeReader(
+                [interleaved.tobytes()],
+                {
+                    AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE: str(rate),
+                    AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE: "2",
+                },
+            )
+            room.byte_stream_handlers[AUDIO_STREAM_TOPIC](reader, BOUND)
+            received = []
+            async for item in receiver:
+                received.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+            for item in received:
+                await gen.push_audio(item)
+            fed = fake.fed_samples()
+            assert len(fed) == frames_total
+            assert all(abs(v - 0.25) < 1e-6 for v in fed)
+            items = []
+            async for item in gen.__aiter__():
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+            audios = [i for i in items if isinstance(i, rtc.AudioFrame)]
+            assert sum(a.samples_per_channel for a in audios) == 19200
+        finally:
+            await receiver.aclose()
+            await gen.aclose()
+
+    asyncio.run(scenario())
