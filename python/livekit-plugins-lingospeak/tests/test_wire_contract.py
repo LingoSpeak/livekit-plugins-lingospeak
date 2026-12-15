@@ -26,9 +26,11 @@ from livekit.plugins.lingospeak import (
     RPC_CLEAR_BUFFER,
     RPC_PLAYBACK_FINISHED,
     RPC_PLAYBACK_STARTED,
+    AvatarWorker,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
 )
+from livekit.plugins.lingospeak.avatar import _bind_agents_sender, _make_runner
 from livekit.plugins.lingospeak._resample import float_to_int16_bytes
 from test_unit import FakeEngine, make_generator
 
@@ -229,5 +231,100 @@ def test_stream_without_required_attributes_fails_the_receiver() -> None:
                     pass
         finally:
             await receiver.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_standalone_worker_refuses_to_start_without_a_bound_sender() -> None:
+    async def scenario() -> None:
+        worker = AvatarWorker(
+            LingospeakAvatarConfig(
+                avatar_package="unused", url="wss://127.0.0.1:7880", token="worker-token"
+            )
+        )
+        with pytest.raises(ValueError, match="unbound sender"):
+            await worker.start()
+        assert worker._room is None
+        assert worker._started is False
+        await worker.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_make_runner_refuses_an_unbound_sender() -> None:
+    config = LingospeakAvatarConfig(avatar_package="unused")
+    with pytest.raises(ValueError, match="unbound sender"):
+        _make_runner(FakeRoom(), config, engine=FakeEngine())
+
+
+def test_agents_mode_binds_to_the_calling_agent() -> None:
+    unbound = LingospeakAvatarConfig(avatar_package="unused")
+    bound = _bind_agents_sender(unbound, "agent-calling")
+    assert bound.sender_identity == "agent-calling"
+    assert unbound.sender_identity is None
+
+    preset = LingospeakAvatarConfig(avatar_package="unused", sender_identity="agent-calling")
+    assert _bind_agents_sender(preset, "agent-calling") is preset
+
+    with pytest.raises(ValueError, match="start\\(\\)-calling agent"):
+        _bind_agents_sender(preset, "agent-other")
+
+
+def test_session_start_rejects_a_preset_sender_that_is_not_the_caller(monkeypatch) -> None:
+    connected: list[tuple[str, str]] = []
+
+    class FakeWorkerRoom:
+        def __init__(self) -> None:
+            self._connected = False
+
+        async def connect(self, url: str, token: str) -> None:
+            connected.append((url, token))
+            self._connected = True
+
+        def isconnected(self) -> bool:
+            return False
+
+        async def disconnect(self) -> None:
+            self._connected = False
+
+    monkeypatch.setattr(rtc, "Room", FakeWorkerRoom)
+
+    class FakeAgentRoom:
+        def __init__(self) -> None:
+            self.local_participant = SimpleNamespace(identity="agent-calling")
+            self.name = "test-room"
+
+        def isconnected(self) -> bool:
+            return False
+
+        def on(self, *args) -> None:
+            pass
+
+        def off(self, *args) -> None:
+            pass
+
+    class FakeAgentSession:
+        def on(self, *args) -> None:
+            pass
+
+        def off(self, *args) -> None:
+            pass
+
+    async def scenario() -> None:
+        config = LingospeakAvatarConfig(
+            avatar_package="unused",
+            url="wss://127.0.0.1:7880",
+            token="worker-token",
+            sender_identity="agent-someone-else",
+        )
+        session = LingospeakAvatarSession(config)
+        try:
+            with pytest.raises(ValueError, match="start\\(\\)-calling agent"):
+                await session.start(FakeAgentSession(), FakeAgentRoom())
+            assert connected == [("wss://127.0.0.1:7880", "worker-token")]
+            assert session._runner is None
+            assert session._generator is None
+        finally:
+            await session.aclose()
 
     asyncio.run(scenario())
