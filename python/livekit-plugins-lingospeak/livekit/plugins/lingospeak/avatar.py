@@ -561,6 +561,18 @@ class _SegmentState:
     input_samples: int = 0
 
 
+def _frame_is_protected(frame) -> bool:
+    """Fade-tail and reply-ending frames survive queue pressure.
+
+    Reply-end tail frames (non-idle, non-speech: the silent fade steps)
+    and the `ends_reply` frame carry the mouth closing; dropping them
+    under backpressure presents a cut instead of a fade.
+    """
+    return bool(getattr(frame, "ends_reply", False)) or (
+        not getattr(frame, "idle", False) and not getattr(frame, "is_speech", False)
+    )
+
+
 class LingospeakVideoGenerator(
     VideoGenerator, rtc.EventEmitter[Literal["playback_started", "playback_finished"]]
 ):
@@ -571,6 +583,8 @@ class LingospeakVideoGenerator(
     that same executor, paces yielded frames at the configured video rate, yields idle
     frames while no reply is open, and ends each segment right after its last frame.
     """
+
+    _debug_frames = False
 
     def __init__(
         self,
@@ -623,6 +637,8 @@ class LingospeakVideoGenerator(
         self._warmed = False
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
+        self._debug_frames = log.isEnabledFor(logging.DEBUG)
+        self._debug_drop_reasons: dict[str, int] = {}
 
     @property
     def current_state(self) -> AvatarState:
@@ -1096,6 +1112,16 @@ class LingospeakVideoGenerator(
                         )
                     segment.heard_frames += 1
                     segment.idle_after_reply_end = 0
+                if self._debug_frames:
+                    log.debug(
+                        "lingospeak frame yield t=%.3f kind=%s queue=%d idle_after=%d",
+                        time.monotonic(),
+                        "idle"
+                        if frame.idle
+                        else ("ends_reply" if frame.ends_reply else "speech"),
+                        len(self._queue),
+                        segment.idle_after_reply_end,
+                    )
                 audio = self._to_audio_frame(frame)
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
@@ -1110,7 +1136,6 @@ class LingospeakVideoGenerator(
                         segment.end_after_frame = True
                 continue
             if self._producer_segment is not None:
-                producer = self._producer_segment
                 epoch = self._epoch
                 try:
                     frames = await self._run_engine(self._engine.pump_frames)
@@ -1159,19 +1184,7 @@ class LingospeakVideoGenerator(
                     await asyncio.sleep(0.05)
                     continue
                 self._note_engine_success()
-                if (
-                    epoch != self._epoch
-                    or self._producer_segment is not producer
-                    or (segment is not None and segment.end_pending)
-                ):
-                    continue
                 await self._pace()
-                if (
-                    epoch != self._epoch
-                    or self._producer_segment is not producer
-                    or (segment is not None and segment.end_pending)
-                ):
-                    continue
                 self.stats["idle_frames"] += 1
                 if self.metering is not None:
                     ok = self.metering.record_frame(speech=False, idle=True)
@@ -1181,12 +1194,51 @@ class LingospeakVideoGenerator(
                             self._emit_playback_finished(lease_segment, True)
                             yield AudioSegmentEnd(interrupted=True)
                         return
+                segment = self._yield_segment()
                 if segment is not None and (
                     segment.flushed or segment.ends_reply_yielded
                 ):
                     segment.idle_after_reply_end += 1
+                if self._debug_frames:
+                    log.debug(
+                        "lingospeak frame yield t=%.3f kind=idle queue=%d idle_after=%d",
+                        time.monotonic(),
+                        len(self._queue),
+                        segment.idle_after_reply_end if segment is not None else -1,
+                    )
                 yield self._to_video_frame(idle)
-            epoch = self._epoch
+                continue
+            # No producer: reply tail frames can still sit in the engine
+            # queue, so pump before drawing idle. A head segment that stays
+            # pending past the idle grace expires instead of blocking, and
+            # paced idle frames are yielded either way: presentation must
+            # never starve behind a pending segment.
+            if self._segments:
+                try:
+                    frames = await self._run_engine(self._engine.pump_frames)
+                except EngineError as e:
+                    self._note_engine_error(e, "pump")
+                    self._queue.clear()
+                    for pending in self._segments:
+                        pending.end_pending = True
+                        pending.end_interrupted = True
+                        pending.end_after_frame = False
+                    self._producer_segment = None
+                    continue
+                self._note_engine_success()
+                if frames:
+                    self._enqueue(frames)
+                    continue
+                segment = self._yield_segment()
+                if (
+                    segment is not None
+                    and not segment.end_pending
+                    and segment.idle_after_reply_end >= SEGMENT_END_IDLE_GRACE_FRAMES
+                ):
+                    segment.end_pending = True
+                    segment.end_interrupted = False
+                    segment.end_after_frame = True
+                    continue
             try:
                 idle = await self._run_engine(self._engine.idle_frame)
             except EngineError as e:
@@ -1196,8 +1248,6 @@ class LingospeakVideoGenerator(
                 await asyncio.sleep(0.05)
                 continue
             self._note_engine_success()
-            if epoch != self._epoch or self._producer_segment is not None or self._segments:
-                continue
             await self._pace()
             self.stats["idle_frames"] += 1
             if self.metering is not None:
@@ -1208,14 +1258,50 @@ class LingospeakVideoGenerator(
                         self._emit_playback_finished(lease_segment, True)
                         yield AudioSegmentEnd(interrupted=True)
                     return
+            segment = self._yield_segment()
+            if segment is not None and not segment.end_pending:
+                segment.idle_after_reply_end += 1
+            if self._debug_frames:
+                log.debug(
+                    "lingospeak frame yield t=%.3f kind=idle queue=%d idle_after=%d",
+                    time.monotonic(),
+                    len(self._queue),
+                    segment.idle_after_reply_end if segment is not None else -1,
+                )
             yield self._to_video_frame(idle)
+            continue
 
     def _enqueue(self, frames: list) -> None:
         for frame in frames:
             self._queue.append(frame)
             while len(self._queue) > self._config.max_queued_frames:
+                drop_index = next(
+                    (
+                        index
+                        for index, queued in enumerate(self._queue)
+                        if not _frame_is_protected(queued)
+                    ),
+                    None,
+                )
+                if drop_index is None:
+                    drop_index = 0
+                    reason = "protected_oldest"
+                else:
+                    reason = "unprotected"
+                self._queue.rotate(-drop_index)
                 self._queue.popleft()
+                self._queue.rotate(drop_index)
                 self.stats["frames_dropped"] += 1
+                if self._debug_frames:
+                    self._debug_drop_reasons[reason] = (
+                        self._debug_drop_reasons.get(reason, 0) + 1
+                    )
+                    log.debug(
+                        "lingospeak enqueue drop reason=%s queue=%d dropped=%d",
+                        reason,
+                        len(self._queue),
+                        self.stats["frames_dropped"],
+                    )
 
     async def _pace(self) -> None:
         interval = 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
@@ -1271,6 +1357,8 @@ class _CodecAvatarRunner(AvatarRunner):
     makes overriding these private steps safe.
     """
 
+    _debug_frames = False
+
     def __init__(self, *args, codec: str = "h264", **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._codec_name = codec.lower()
@@ -1279,6 +1367,8 @@ class _CodecAvatarRunner(AvatarRunner):
         # before start() raises AttributeError and masks cancellation.
         self._read_audio_atask = None
         self._held_video_frames: deque = deque()
+        self._debug_frames = log.isEnabledFor(logging.DEBUG)
+        self._debug_forward_counts: dict[str, int] = {}
 
     async def _forward_video(self) -> None:
         """The framework forwarding loop, with video held behind its audio.
@@ -1295,9 +1385,17 @@ class _CodecAvatarRunner(AvatarRunner):
         async for frame in self._video_gen:
             if isinstance(frame, AudioSegmentEnd):
                 if frame.interrupted:
+                    self._debug_count("video_dropped_held", len(self._held_video_frames))
                     self._held_video_frames.clear()
                 else:
                     await self._flush_held_video()
+                if self._debug_frames:
+                    log.debug(
+                        "lingospeak forward segment end t=%.3f interrupted=%s counts=%s",
+                        time.monotonic(),
+                        frame.interrupted,
+                        getattr(self, "_debug_forward_counts", {}),
+                    )
                 # notify the agent that the audio has finished playing
                 if self._audio_playing:
                     notify_task = self._audio_recv.notify_playback_finished(
@@ -1317,8 +1415,10 @@ class _CodecAvatarRunner(AvatarRunner):
 
             if isinstance(frame, rtc.VideoFrame):
                 self._held_video_frames.append(frame)
+                self._debug_count("video_received")
                 while len(self._held_video_frames) > PRESENTATION_VIDEO_DELAY_FRAMES:
                     await self._av_sync.push(self._held_video_frames.popleft())
+                    self._debug_count("video_pushed")
                 continue
 
             await self._av_sync.push(frame)
@@ -1336,9 +1436,25 @@ class _CodecAvatarRunner(AvatarRunner):
         """Pushes every held video frame to the synchronizer, in order."""
         while self._held_video_frames:
             await self._av_sync.push(self._held_video_frames.popleft())
+            self._debug_count("video_flushed")
+
+    def _debug_count(self, key: str, delta: int = 1) -> None:
+        """Counts forwarded frames for debug diagnostics; no-op when off."""
+        if not self._debug_frames:
+            return
+        counts = getattr(self, "_debug_forward_counts", None)
+        if counts is None:
+            counts = self._debug_forward_counts = {
+                "video_received": 0,
+                "video_pushed": 0,
+                "video_flushed": 0,
+                "video_dropped_held": 0,
+            }
+        counts[key] += delta
 
     def _on_clear_buffer(self) -> None:
         """Drops held video with the stale queue, then the framework step."""
+        self._debug_count("video_dropped_held", len(self._held_video_frames))
         self._held_video_frames.clear()
         super()._on_clear_buffer()
 

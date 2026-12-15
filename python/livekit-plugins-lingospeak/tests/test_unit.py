@@ -9,6 +9,7 @@ without a Rust binary, an avatar package, or a network.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from array import array
 from collections import deque
@@ -1158,3 +1159,175 @@ def test_no_idle_frames_while_speech_frames_are_available() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+class TailEngine(FakeEngine):
+    """Flush appends five silent fade-tail chunks; the last ends the reply."""
+
+    def flush_tail(self) -> None:
+        super().flush_tail()
+        reply = self._replies[-1]
+        chunk = int(self.rate * 0.04)
+        for _ in range(5):
+            reply[0].append(array("f", [0.0] * chunk))
+
+
+def _prefed_implicit_generator(fake: FakeEngine) -> LingospeakVideoGenerator:
+    """A generator whose warmup frames create a pending segment with no producer."""
+    chunk = array("f", [0.3] * 960)
+    fake.feed(chunk, 24000)
+    fake.feed(chunk, 24000)
+    fake.flush_tail()
+    return make_generator(fake)
+
+
+def test_idle_frames_keep_yielding_while_segment_pending_without_producer() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = _prefed_implicit_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            items = []
+            for _ in range(6):
+                items.append(await asyncio.wait_for(agen.__anext__(), timeout=5))
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            assert len(videos) == 4
+            assert bytes(videos[0].data)[0] != 255
+            assert bytes(videos[1].data)[0] != 255
+            assert all(bytes(v.data)[0] == 255 for v in videos[2:])
+            assert gen._producer_segment is None
+            assert gen._segments
+            assert not gen._segments[0].end_pending
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_stale_pending_segment_expires_after_grace_without_producer() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = _prefed_implicit_generator(fake)
+        events: list = []
+        _record_playback(gen, events)
+        agen = gen.__aiter__()
+        try:
+            items = await collect_until_segment_end(agen)
+            idle_videos = [
+                i
+                for i in items
+                if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
+            ]
+            assert len(idle_videos) == SEGMENT_END_IDLE_GRACE_FRAMES
+            assert items[-1].interrupted is False
+            assert events == [("started",), ("finished", False, 0.08)]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_short_replies_back_to_back_present_fade_tail_before_rest() -> None:
+    async def scenario() -> None:
+        fake = TailEngine()
+        gen = make_generator(fake)
+        events: list = []
+        _record_playback(gen, events)
+        agen = gen.__aiter__()
+        try:
+            turns = []
+            for _ in range(5):
+                for frame in tone_frames(24000, 0.2):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+                turns.append(await collect_until_segment_end(agen))
+            for items in turns:
+                videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+                audios = [i for i in items if isinstance(i, rtc.AudioFrame)]
+                assert len(videos) == 10
+                assert len(audios) == 10
+                # Five tail audios follow the speech audios; the first tail
+                # frame still carries resampler decay from the speech chunk.
+                assert sum(1 for a in audios[5:] if not any(a.data)) == 4
+                assert items[-1].interrupted is False
+            tags = [
+                bytes(v.data)[0]
+                for items in turns
+                for v in items
+                if isinstance(v, rtc.VideoFrame)
+            ]
+            longest = 1
+            run = 1
+            for previous, current in zip(tags, tags[1:]):
+                run = run + 1 if current == previous else 1
+                longest = max(longest, run)
+            assert longest <= 25
+            assert [e for e in events if e[0] == "finished"] == [
+                ("finished", False, 0.4)
+            ] * 5
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_fade_and_ends_reply_frames_survive_queue_pressure() -> None:
+    async def scenario() -> None:
+        fake = TailEngine()
+        gen = make_generator(fake, max_queued_frames=12)
+        agen = gen.__aiter__()
+        try:
+            for _ in range(2):
+                for frame in tone_frames(24000, 0.2):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            first = await collect_until_segment_end(agen)
+            silent_first = [
+                a
+                for a in first
+                if isinstance(a, rtc.AudioFrame) and not any(a.data)
+            ]
+            assert len(silent_first) == 5
+            assert first[-1].interrupted is False
+            second = await collect_until_segment_end(agen)
+            assert second[-1].interrupted is False
+            assert gen.stats["frames_dropped"] > 0
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_debug_frame_logging_only_when_debug_enabled(caplog) -> None:
+    async def scenario():
+        fake = EndsReplyEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            await gen.push_audio(next(tone_frames(24000, 0.04)))
+            for _ in range(3):
+                await asyncio.wait_for(agen.__anext__(), timeout=5)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+        return gen
+
+    with caplog.at_level(logging.DEBUG, logger="livekit.plugins.lingospeak"):
+        gen = asyncio.run(scenario())
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("kind=idle" in message for message in messages)
+    assert any("kind=ends_reply" in message for message in messages)
+    assert gen._debug_frames is True
+    assert gen._debug_drop_reasons == {}
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.lingospeak"):
+        quiet_gen = asyncio.run(scenario())
+    assert not any(
+        "lingospeak frame yield" in record.getMessage() for record in caplog.records
+    )
+    assert quiet_gen._debug_frames is False
