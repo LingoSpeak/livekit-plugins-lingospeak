@@ -1379,6 +1379,60 @@ def _make_runner(
     return runner, receiver, generator
 
 
+class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
+    """The framework sender output with validated playback RPC payloads.
+
+    The avatar identity is checked upstream; this subclass also checks
+    the payload: `playback_position` must be a finite number and
+    `interrupted` a real boolean. A position beyond the pushed duration
+    (beyond a one-second slack for tail padding) or below zero, a
+    non-finite position, a non-boolean flag, or malformed JSON is
+    rejected; a position within the slack is clamped to the pushed
+    duration.
+    """
+
+    def _handle_playback_finished(self, data) -> str:
+        if data.caller_identity != self._destination_identity:
+            log.warning(
+                "playback finished event received from unexpected participant: %s",
+                getattr(data, "caller_identity", None),
+            )
+            return "reject"
+        try:
+            payload = json.loads(data.payload)
+        except (TypeError, ValueError):
+            return "reject"
+        if not isinstance(payload, dict):
+            return "reject"
+        position = payload.get("playback_position")
+        interrupted = payload.get("interrupted")
+        if type(interrupted) is not bool:
+            return "reject"
+        if (
+            isinstance(position, bool)
+            or not isinstance(position, (int, float))
+            or not math.isfinite(position)
+            or position < 0
+            or position > self._pushed_duration + 1.0
+        ):
+            return "reject"
+        self.on_playback_finished(
+            playback_position=min(float(position), self._pushed_duration),
+            interrupted=interrupted,
+        )
+        return "ok"
+
+    def _handle_playback_started(self, data) -> str:
+        if data.caller_identity != self._destination_identity:
+            log.warning(
+                "playback started event received from unexpected participant: %s",
+                getattr(data, "caller_identity", None),
+            )
+            return "reject"
+        self.on_playback_started(created_at=time.time())
+        return "ok"
+
+
 class LingospeakAvatarSession(_BaseAvatarSession):
     """An in-process avatar session: the worker joining the agent's room as its own participant.
 
@@ -1483,7 +1537,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         """
         if sample_rate is not None:
             _validate_sample_rate(sample_rate)
-        return DataStreamAudioOutput(
+        return _ValidatedDataStreamAudioOutput(
             room,
             destination_identity=self.avatar_identity,
             sample_rate=sample_rate,

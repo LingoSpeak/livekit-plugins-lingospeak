@@ -406,3 +406,45 @@ def test_stereo_wire_stream_is_downmixed_to_true_duration() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_sender_rejects_unvalidated_playback_finished_payloads() -> None:
+    async def scenario() -> None:
+        import json as _json
+
+        room = FakeRoom(connected=False)
+        session = LingospeakAvatarSession(
+            LingospeakAvatarConfig(avatar_package="unused", identity="my-avatar")
+        )
+        output = session.create_audio_output(room)
+        output._pushed_duration = 2.0
+        calls: list = []
+        output.on_playback_finished = lambda **kw: calls.append(kw)  # type: ignore[method-assign]
+
+        def finished(payload: str, caller: str = "my-avatar"):
+            return output._handle_playback_finished(
+                SimpleNamespace(caller_identity=caller, payload=payload)
+            )
+
+        assert finished(_json.dumps({"playback_position": 1.5, "interrupted": False})) == "ok"
+        assert calls == [{"playback_position": 1.5, "interrupted": False}]
+        calls.clear()
+
+        assert finished('{"playback_position": NaN, "interrupted": false}') == "reject"
+        assert finished('{"playback_position": Infinity, "interrupted": false}') == "reject"
+        assert finished(_json.dumps({"playback_position": -1.0, "interrupted": False})) == "reject"
+        assert finished(_json.dumps({"playback_position": 99.0, "interrupted": False})) == "reject"
+        assert finished(_json.dumps({"playback_position": 1.0, "interrupted": "yes"})) == "reject"
+        assert finished(_json.dumps({"playback_position": 1.0, "interrupted": 1})) == "reject"
+        assert finished("not json") == "reject"
+        assert finished(_json.dumps([1.5, False])) == "reject"
+        assert finished(
+            _json.dumps({"playback_position": 1.5, "interrupted": False}),
+            caller="someone-else",
+        ) == "reject"
+        assert calls == []
+
+        assert finished(_json.dumps({"playback_position": 2.04, "interrupted": True})) == "ok"
+        assert calls == [{"playback_position": 2.0, "interrupted": True}]
+
+    asyncio.run(scenario())
