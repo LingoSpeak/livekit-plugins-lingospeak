@@ -104,6 +104,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import time
 from array import array
 from collections import deque
@@ -393,40 +394,65 @@ class LingospeakAvatarConfig:
         )
 
 
-def _pcm_to_mono_float(samples, num_channels: int) -> array:
-    """Converts a PCM buffer to mono float samples in [-1, 1].
+def _memoryview_typecode(samples: memoryview) -> tuple[str, bool]:
+    """The item typecode of a memoryview and whether it is byte-swapped here."""
+    fmt = samples.format or "B"
+    typecode = fmt.lstrip("<>@=")
+    swapped = (fmt[0] == ">" and sys.byteorder == "little") or (
+        fmt[0] == "<" and sys.byteorder == "big"
+    )
+    return typecode, swapped
 
-    Accepts little-endian int16 bytes-like data, `array` buffers of type
-    `h`, `f` or `d`, and numpy-like buffers with an int16, float32 or
-    float64 dtype. Multi-channel buffers are downmixed by averaging each
-    frame's channels. Anything else is a `TypeError`.
+
+def _pcm_to_interleaved_float(samples) -> array:
+    """Converts a PCM buffer to interleaved mono-rate float samples in [-1, 1].
+
+    Memoryviews dispatch on their item format (`h`, `f`, or `d`) before
+    the bytes-like branch, so a float memoryview is never misread as
+    int16 bytes. Anything unsupported is a `TypeError`.
     """
-    if num_channels < 1:
-        raise ValueError("num_channels must be at least 1")
-    if isinstance(samples, (bytes, bytearray, memoryview)):
-        values = int16_to_float(bytes(samples))
-    else:
-        dtype = str(getattr(samples, "dtype", ""))
-        if dtype == "int16":
-            values = int16_to_float(samples.tobytes())
-        elif dtype == "float32":
-            raw = array("f")
+    if isinstance(samples, memoryview):
+        typecode, swapped = _memoryview_typecode(samples)
+        if typecode == "h":
+            return int16_to_float(samples.tobytes())
+        if typecode in ("f", "d"):
+            raw = array(typecode)
             raw.frombytes(samples.tobytes())
-            values = raw
-        elif dtype == "float64":
-            raw = array("d")
-            raw.frombytes(samples.tobytes())
-            values = array("f", raw)
-        elif isinstance(samples, array) and samples.typecode == "h":
-            values = int16_to_float(samples.tobytes())
-        elif isinstance(samples, array) and samples.typecode in ("f", "d"):
-            values = array("f", samples)
-        else:
-            raise TypeError(
-                "push_pcm samples must be int16 or float PCM: bytes, bytearray, "
-                "memoryview, array('h'), array('f'), array('d'), or a numpy-like "
-                f"int16/float32/float64 buffer, got {type(samples).__name__}"
-            )
+            if swapped:
+                raw.byteswap()
+            return array("f", raw)
+        if typecode in ("B", "b"):
+            return int16_to_float(samples.tobytes())
+        raise TypeError(
+            "push_pcm memoryview must have item format 'h', 'f' or 'd', "
+            f"got {samples.format!r}"
+        )
+    if isinstance(samples, (bytes, bytearray)):
+        return int16_to_float(bytes(samples))
+    dtype = str(getattr(samples, "dtype", ""))
+    if dtype == "int16":
+        return int16_to_float(samples.tobytes())
+    if dtype == "float32":
+        raw = array("f")
+        raw.frombytes(samples.tobytes())
+        return raw
+    if dtype == "float64":
+        raw = array("d")
+        raw.frombytes(samples.tobytes())
+        return array("f", raw)
+    if isinstance(samples, array) and samples.typecode == "h":
+        return int16_to_float(samples.tobytes())
+    if isinstance(samples, array) and samples.typecode in ("f", "d"):
+        return array("f", samples)
+    raise TypeError(
+        "push_pcm samples must be int16 or float PCM: bytes, bytearray, "
+        "memoryview, array('h'), array('f'), array('d'), or a numpy-like "
+        f"int16/float32/float64 buffer, got {type(samples).__name__}"
+    )
+
+
+def _downmix_to_mono(values: array, num_channels: int) -> array:
+    """Averages interleaved multi-channel samples down to mono."""
     if num_channels == 1:
         return values
     mono = array("f")
@@ -434,6 +460,22 @@ def _pcm_to_mono_float(samples, num_channels: int) -> array:
         frame = values[start : start + num_channels]
         mono.append(sum(frame) / num_channels)
     return mono
+
+
+def _pcm_to_mono_float(samples, num_channels: int) -> array:
+    """Converts a PCM buffer to mono float samples in [-1, 1].
+
+    Accepts little-endian int16 bytes-like data, memoryviews of `h`, `f`
+    or `d` items, `array` buffers of type `h`, `f` or `d`, and numpy-like
+    buffers with an int16, float32 or float64 dtype. Multi-channel
+    buffers are downmixed by averaging each frame's channels. Anything
+    else is a `TypeError`. A trailing partial frame is dropped; the
+    generator's `push_pcm` path carries partial frames across calls
+    instead (see `LingospeakVideoGenerator.push_pcm`).
+    """
+    if num_channels < 1:
+        raise ValueError("num_channels must be at least 1")
+    return _downmix_to_mono(_pcm_to_interleaved_float(samples), num_channels)
 
 
 def _bgra_to_rgba(bgra: bytes) -> bytes:
@@ -518,6 +560,8 @@ class LingospeakVideoGenerator(
         self._segments: deque[_SegmentState] = deque()
         self._producer_segment: _SegmentState | None = None
         self._next_segment_seq = 0
+        self._pcm_byte_carry = b""
+        self._pcm_sample_carry = array("f")
         self._out_resampler: Resampler | None = None
         self._out_rate: int | None = None
         self._next_due: float | None = None
@@ -682,16 +726,51 @@ class LingospeakVideoGenerator(
         buffered into 40 ms engine chunks at that rate and the published
         voice is resampled to the configured output rate, exactly as on
         the `push_audio` path. Call `flush_segment()` at the end of a
-        reply, and do not mix both paths inside one segment.
+        reply, and do not mix both paths inside one segment. Chunking
+        may split anywhere inside a segment, including mid-sample (odd
+        trailing bytes) and mid-frame (partial multi-channel frames):
+        remainders carry to the next call, and a trailing partial
+        sample or frame at segment end is dropped.
         """
         if sample_rate <= 0:
             raise ValueError("sample_rate must be positive")
-        float_samples = _pcm_to_mono_float(samples, num_channels)
+        float_samples = self._push_pcm_to_mono(samples, num_channels)
         if not float_samples:
             return
         if not self._accepting_audio():
             return
         await self._push_float_samples(float_samples, sample_rate)
+
+    def _push_pcm_to_mono(self, samples, num_channels: int) -> array:
+        """Converts one `push_pcm` buffer, carrying split remainders across calls.
+
+        Holds a trailing odd byte for int16 bytes-like input and trailing
+        partial multi-channel frames, so any chunking inside a segment
+        matches one whole-buffer push. Carries reset at segment flush
+        and interrupt.
+        """
+        if num_channels < 1:
+            raise ValueError("num_channels must be at least 1")
+        if isinstance(samples, (bytes, bytearray)) or (
+            isinstance(samples, memoryview)
+            and _memoryview_typecode(samples)[0] in ("B", "b", "h")
+        ):
+            data = self._pcm_byte_carry + bytes(samples)
+            if len(data) % 2:
+                self._pcm_byte_carry = data[-1:]
+                data = data[:-1]
+            else:
+                self._pcm_byte_carry = b""
+            values = int16_to_float(data)
+        else:
+            values = _pcm_to_interleaved_float(samples)
+        if num_channels == 1:
+            return values
+        combined = array("f", self._pcm_sample_carry)
+        combined.extend(values)
+        usable = len(combined) // num_channels * num_channels
+        self._pcm_sample_carry = combined[usable:]
+        return _downmix_to_mono(combined[:usable], num_channels)
 
     async def flush_segment(self) -> None:
         """Ends the current reply segment, matching `AudioSegmentEnd(interrupted=False)`.
@@ -718,6 +797,8 @@ class LingospeakVideoGenerator(
         await self._run_engine_counted("flush", self._engine.flush_tail)
         if self.metering is not None:
             self.metering.flush(final=False)
+        self._pcm_byte_carry = b""
+        self._pcm_sample_carry = array("f")
         segment = self._producer_segment
         if segment is not None and not segment.end_pending:
             segment.flushed = True
@@ -749,6 +830,8 @@ class LingospeakVideoGenerator(
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
         self._queue.clear()
+        self._pcm_byte_carry = b""
+        self._pcm_sample_carry = array("f")
         self._inbuf = array("f")
         self._inbuf_rate = None
         self._out_resampler = None
