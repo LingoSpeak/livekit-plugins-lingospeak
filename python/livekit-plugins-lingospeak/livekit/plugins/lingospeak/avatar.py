@@ -227,6 +227,7 @@ class LingospeakAvatarConfig:
     audio_channels: int = 1
     codec: str = "h264"
     max_queued_frames: int = 125
+    max_segment_seconds: float = 120.0
     hosted_billing: bool = False
     hosted_lease: HostedLease | None = None
     interval_reporter: IntervalReporter | None = None
@@ -463,6 +464,15 @@ def _pcm_to_interleaved_float(samples) -> array:
     )
 
 
+def _validate_sample_rate(sample_rate, name: str = "sample_rate") -> int:
+    """Requires a real integer sample rate in a sane range."""
+    if type(sample_rate) is not int or not (1 <= sample_rate <= 384000):
+        raise ValueError(
+            f"{name} must be an integer between 1 and 384000, got {sample_rate!r}"
+        )
+    return sample_rate
+
+
 def _downmix_to_mono(values: array, num_channels: int) -> array:
     """Averages interleaved multi-channel samples down to mono."""
     if num_channels == 1:
@@ -517,6 +527,7 @@ class _SegmentState:
     heard_frames: int = 0
     finished_ms: int | None = None
     implicit: bool = False
+    input_samples: int = 0
 
 
 class LingospeakVideoGenerator(
@@ -742,10 +753,14 @@ class LingospeakVideoGenerator(
         may split anywhere inside a segment, including mid-sample (odd
         trailing bytes) and mid-frame (partial multi-channel frames):
         remainders carry to the next call, and a trailing partial
-        sample or frame at segment end is dropped.
+        sample or frame at segment end is dropped. Float samples
+        outside [-1, 1] are clamped and non-finite samples become
+        silence. The sample rate must stay constant within a segment;
+        call `flush_segment()` before changing it. A segment longer
+        than `LingospeakAvatarConfig.max_segment_seconds` is
+        interrupted instead of being fed without bound.
         """
-        if sample_rate <= 0:
-            raise ValueError("sample_rate must be positive")
+        _validate_sample_rate(sample_rate)
         float_samples = self._push_pcm_to_mono(samples, num_channels)
         if not float_samples:
             return
@@ -820,11 +835,33 @@ class LingospeakVideoGenerator(
             empty.end_pending = True
 
     async def _push_float_samples(self, samples: array, sample_rate: int) -> None:
-        if self._inbuf_rate is not None and sample_rate != self._inbuf_rate:
-            await self._flush_input_buffer()
+        producer = self._producer_segment
+        if (
+            producer is not None
+            and not producer.flushed
+            and not producer.end_pending
+            and self._inbuf_rate is not None
+            and sample_rate != self._inbuf_rate
+        ):
+            raise ValueError(
+                "sample rate must stay constant within a segment: "
+                f"segment started at {self._inbuf_rate} Hz, got {sample_rate} Hz; "
+                "call flush_segment() before changing the rate"
+            )
+        segment = self._producer_for_push()
+        segment.input_samples += len(samples)
+        limit = self._config.max_segment_seconds
+        if limit and limit > 0 and segment.input_samples > limit * sample_rate:
+            log.warning(
+                "lingospeak segment exceeded %.3f s at %s Hz: interrupting it",
+                limit,
+                sample_rate,
+            )
+            self._interrupt_local()
+            await self._run_engine(self._engine.interrupt)
+            return
         self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
-        self._producer_for_push()
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
         while len(self._inbuf) >= chunk:
             piece = self._inbuf[:chunk]
@@ -1337,6 +1374,8 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         Buffering until the worker's video track is published is deliberate: no speech
         segment is sent to an avatar that is not on screen yet.
         """
+        if sample_rate is not None:
+            _validate_sample_rate(sample_rate)
         return DataStreamAudioOutput(
             room,
             destination_identity=self.avatar_identity,

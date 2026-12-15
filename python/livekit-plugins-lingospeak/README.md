@@ -247,7 +247,10 @@ segment rate and the published voice is resampled to the configured
 output rate. `flush_segment()` matches a clean `AudioSegmentEnd`: it
 flushes the buffered tail and ends the segment after the last frame.
 Do not mix `push_pcm` and the Agents data-stream path inside one
-segment.
+segment. The sample rate must stay constant within one segment; flush
+before changing it, or the push is rejected. A segment longer than
+`max_segment_seconds` (120 seconds by default) is interrupted rather
+than fed without bound.
 
 Runnable versions of every sample on the
 [Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)

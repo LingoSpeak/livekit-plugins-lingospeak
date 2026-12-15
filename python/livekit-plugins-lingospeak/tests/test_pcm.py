@@ -441,3 +441,61 @@ def test_float_to_int16_bytes_tolerates_non_finite_samples() -> None:
     data = float_to_int16_bytes(array("f", [float("nan"), float("inf"), 0.5]))
     assert len(data) == 6
     assert data[:4] == b"\x00\x00\x00\x00"
+
+
+def test_push_pcm_rejects_non_integer_rates() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            for bad_rate in (16000.0, True, "16000"):
+                with pytest.raises(ValueError, match="sample_rate"):
+                    await gen.push_pcm(array("f", [0.1] * 640), bad_rate)  # type: ignore[arg-type]
+            assert gen.stats["segments"] == 0
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_mid_segment_rate_change_is_rejected_across_segments_allowed() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            await gen.push_pcm(tone_floats(16000, 0.08), 16000)
+            with pytest.raises(ValueError, match="constant within a segment"):
+                await gen.push_pcm(array("f", [0.1] * 441), 44100)
+            await gen.flush_segment()
+            await gen.push_pcm(array("f", [0.1] * 4410), 44100)
+            await gen.flush_segment()
+            items = await collect_two_segment_ends(gen)
+            ends = [i for i in items if isinstance(i, AudioSegmentEnd)]
+            assert [e.interrupted for e in ends] == [False, False]
+            assert gen.stats["segments"] == 2
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_segment_longer_than_the_cap_is_interrupted() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake, max_segment_seconds=0.1)
+        try:
+            await gen.push_pcm(tone_floats(16000, 0.4), 16000)
+            item = await asyncio.wait_for(gen.__aiter__().__anext__(), timeout=3)
+            assert isinstance(item, AudioSegmentEnd)
+            assert item.interrupted is True
+            assert fake.interrupts >= 1
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_create_audio_output_rejects_a_non_integer_rate() -> None:
+    session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
+    with pytest.raises(ValueError, match="sample_rate"):
+        session.create_audio_output(None, sample_rate=24000.0)  # type: ignore[arg-type]
