@@ -1,0 +1,224 @@
+{
+  "contract": "lingospeak-web hosted issue32 H0",
+  "contract_version": "hosted-issue32-h0/v1",
+  "mode_rules": {
+    "hosted_live": "shadow_only",
+    "ondevice_live": "client_beats_only",
+    "shadow_fallback_to_client_beats": false,
+    "public_v1_shape_frozen": true
+  },
+  "public_hosted_start": {
+    "required_fields": [
+      "session_id",
+      "rate",
+      "livekit"
+    ],
+    "livekit_fields": [
+      "url",
+      "room"
+    ],
+    "optional_fields": [
+      "idempotent_replay"
+    ],
+    "forbidden_fields": [
+      "dispatch_ref",
+      "dispatch_id",
+      "job_id",
+      "dispatch_job_id",
+      "worker_token",
+      "lease",
+      "lease_id"
+    ]
+  },
+  "idempotency": {
+    "table": "billing_idempotency",
+    "unique_triple": [
+      "organization_id",
+      "operation",
+      "idempotency_key"
+    ],
+    "subject_type": "hosted_reservation",
+    "hash_algorithm": "sha256 hex of canonical JSON (object keys sorted recursively, arrays in order, no whitespace)",
+    "operations": [
+      "hosted_dispatch_intent",
+      "hosted_worker_bind",
+      "hosted_renew"
+    ]
+  },
+  "dispatch_intent": {
+    "operation": "hosted_dispatch_intent",
+    "key_template": "hosted-dispatch-intent:<lease_id>",
+    "keyed_by": "lease_id",
+    "subject": "lease_id",
+    "dispatch_ref_source": "billing_idempotency.id row UUID of the intent record",
+    "agent_name": "lingospeak-playground-hosted",
+    "metadata_fields": [
+      "avatar_id",
+      "participant_identity",
+      "dispatch_ref"
+    ],
+    "canonical_request": {
+      "lease_id": "lease_issue32h0_1",
+      "organization_id": "org_issue32h0",
+      "session_id": "ses_issue32h0",
+      "room": "ses_issue32h0",
+      "environment": "dev",
+      "epoch": 1,
+      "fence": 1,
+      "agent_name": "lingospeak-playground-hosted",
+      "avatar_id": "avatar_issue32h0",
+      "participant_identity": "usr_issue32h0"
+    },
+    "metadata_example": {
+      "avatar_id": "avatar_issue32h0",
+      "participant_identity": "usr_issue32h0",
+      "dispatch_ref": "0f8fad5b-d9cb-469f-a165-70867728950e"
+    }
+  },
+  "worker_bind": {
+    "operation": "hosted_worker_bind",
+    "key_template": "hosted-worker-bind:<lease_id>",
+    "keyed_by": "lease_id",
+    "subject": "lease_id",
+    "wire_request_fields": [
+      "dispatch_ref",
+      "room",
+      "dispatch_id",
+      "job_id"
+    ],
+    "required_wire_fields": [
+      "dispatch_ref",
+      "room",
+      "job_id"
+    ],
+    "optional_wire_fields": [
+      "dispatch_id"
+    ],
+    "dispatch_id_rule": "server-authoritative: when presented, dispatch_id must equal the dispatch bound to the lease at dispatch time; when omitted, the bound dispatch or the control-plane dispatch carrying dispatch_ref supplies it. The bind canonical request always carries the verified dispatch_id.",
+    "canonical_request": {
+      "lease_id": "lease_issue32h0_1",
+      "dispatch_ref": "0f8fad5b-d9cb-469f-a165-70867728950e",
+      "room": "ses_issue32h0",
+      "dispatch_id": "dispatch_issue32h0_1",
+      "job_id": "job_issue32h0_1"
+    },
+    "bind_worker_id": "lingospeak-avatar",
+    "sender_identity": "lingospeak-avatar",
+    "one_use": true,
+    "subsequent_redemption_status": 409,
+    "pending_assignment_status": 425,
+    "pending_retry": {
+      "interval_ms": 100,
+      "max_ms": 3000,
+      "bounded_by": "lease_expiry"
+    },
+    "response_fields": [
+      "lease",
+      "livekit_url",
+      "worker_token",
+      "sender_identity"
+    ],
+    "response_headers": {
+      "cache-control": "no-store"
+    },
+    "lease_ack_fields": [
+      "lease_id",
+      "epoch",
+      "fence",
+      "room",
+      "session_id",
+      "worker_id",
+      "dispatch_job_id",
+      "rate_revision",
+      "expires_at_unix_ms",
+      "stop_after_ms"
+    ],
+    "claim_response_example": {
+      "lease": {
+        "lease_id": "lease_issue32h0_1",
+        "epoch": 1,
+        "fence": 1,
+        "room": "ses_issue32h0",
+        "session_id": "ses_issue32h0",
+        "worker_id": "lingospeak-avatar",
+        "dispatch_job_id": "dispatch_issue32h0_1",
+        "rate_revision": "2026-12-11",
+        "expires_at_unix_ms": 1767225600000,
+        "stop_after_ms": 15000
+      },
+      "livekit_url": "wss://example.invalid",
+      "worker_token": "example-worker-token-not-a-secret",
+      "sender_identity": "lingospeak-avatar"
+    }
+  },
+  "renewal": {
+    "operation": "hosted_renew",
+    "key_template": "hosted-renew:<lease_id>:<epoch>:<fence>:<expected_expires_at_ms>",
+    "keyed_by": "lease_id epoch fence expected_expires_at_ms",
+    "subject": "lease_id",
+    "generation_definition": "one generation per (epoch, fence, expected_expires_at_ms) triple. expected_expires_at_ms is expires_at_unix_ms from the claim ack, then from the latest accepted extension",
+    "wire_request_fields": [
+      "lease_id",
+      "epoch",
+      "fence",
+      "worker_id",
+      "room",
+      "dispatch_job_id",
+      "rate_revision",
+      "expected_expires_at_ms"
+    ],
+    "canonical_request": {
+      "lease_id": "lease_issue32h0_1",
+      "epoch": 1,
+      "fence": 1,
+      "worker_id": "lingospeak-avatar",
+      "room": "ses_issue32h0",
+      "dispatch_job_id": "dispatch_issue32h0_1",
+      "rate_revision": "2026-12-11",
+      "expected_expires_at_ms": 1767225600000
+    }
+  },
+  "interval_wire": {
+    "fields": [
+      "lease_id",
+      "epoch",
+      "fence",
+      "seq",
+      "served_ms",
+      "speaking_ms",
+      "worker_id",
+      "room",
+      "dispatch_job_id",
+      "rate_revision",
+      "occurred_at_ms",
+      "monotonic_ms",
+      "final"
+    ],
+    "dispatch_job_id_semantics": "bound dispatch ID (AgentDispatch.id), never the worker job ID (ctx.job.id)"
+  },
+  "livekit_verification": {
+    "client": "livekit-server-sdk AgentDispatchClient",
+    "read": "getDispatch(dispatchId, roomName)",
+    "read_semantics": "ListDispatch RPC filtered by dispatchId and room, first match or undefined",
+    "verifies": [
+      "dispatch_id equals AgentDispatch.id, with a presented dispatch_id equal to the bound dispatch when both are present, and the bound or control-plane dispatch supplying it when omitted",
+      "room equals AgentDispatch.room",
+      "agent_name equals lingospeak-playground-hosted",
+      "metadata.dispatch_ref equals presented dispatch_ref",
+      "state.jobs contains a running job whose id equals presented job_id, whose dispatchId equals dispatch_id, and whose id differs from dispatch_id, with participant_identity present in the room as an agent participant"
+    ],
+    "not_reverified_at_claim": [
+      "metadata.avatar_id",
+      "metadata.participant_identity"
+    ],
+    "absent_dispatch_outcome": "425 assignment pending inside the retry window, then fail closed",
+    "mismatch_outcome": "409 fail closed, no lease and no worker token",
+    "job_id": {
+      "field": "job_id",
+      "source": "ctx.job.id presented by the worker agent process",
+      "distinct_from": "dispatch_id (ctx.job.dispatch_id, surfaced as AgentDispatch.id)",
+      "server_verified_by_control_plane_read": true,
+      "binding_rule": "bound once at worker_bind, carried distinctly in the claim canonical request, and required to stay consistent afterwards. The locked protocol AgentDispatchState carries jobs with id, dispatchId, status and participantIdentity, so getDispatch verifies a running job matching job_id and dispatch_id before redemption. Participant count alone never redeems."
+    }
+  }
+}
