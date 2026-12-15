@@ -444,6 +444,27 @@ def _bgra_to_rgba(bgra: bytes) -> bytes:
     return bytes(rgba)
 
 
+@dataclass
+class _SegmentState:
+    """One reply segment's producer and consumer accounting.
+
+    Segments are pipelined: a producer may push and flush the next
+    segment before the iterator has yielded the previous segment's end,
+    so every flag and counter lives per segment, never in scalars shared
+    across segments.
+    """
+
+    seq: int
+    flushed: bool = False
+    end_pending: bool = False
+    end_interrupted: bool = False
+    end_after_frame: bool = False
+    started: bool = False
+    heard_frames: int = 0
+    finished_ms: int | None = None
+    implicit: bool = False
+
+
 class LingospeakVideoGenerator(
     VideoGenerator, rtc.EventEmitter[Literal["playback_started", "playback_finished"]]
 ):
@@ -492,15 +513,11 @@ class LingospeakVideoGenerator(
             "lease_dropped_audio": 0,
             "last_heard_ms": 0,
         }
-        self._segment_frames_yielded = 0
-        self._segment_playback_started = False
-        self._finished_position_ms: int | None = None
         self._inbuf = array("f")
         self._inbuf_rate: int | None = None
-        self._segment_open = False
-        self._segment_flushed = False
-        self._segment_end_pending = False
-        self._segment_end_interrupted = False
+        self._segments: deque[_SegmentState] = deque()
+        self._producer_segment: _SegmentState | None = None
+        self._next_segment_seq = 0
         self._out_resampler: Resampler | None = None
         self._out_rate: int | None = None
         self._next_due: float | None = None
@@ -515,9 +532,36 @@ class LingospeakVideoGenerator(
         return self._sent_state
 
     def _is_speaking(self) -> bool:
-        return bool(
-            self._segment_open or self._segment_flushed or self._segment_playback_started
-        )
+        if self._producer_segment is not None:
+            return True
+        segment = self._yield_segment()
+        return bool(segment is not None and segment.started)
+
+    def _yield_segment(self) -> _SegmentState | None:
+        """The oldest unended segment, the one frames are attributed to."""
+        return self._segments[0] if self._segments else None
+
+    def _new_segment(
+        self, *, count_stat: bool = True, implicit: bool = False
+    ) -> _SegmentState:
+        segment = _SegmentState(seq=self._next_segment_seq, implicit=implicit)
+        self._next_segment_seq += 1
+        self._segments.append(segment)
+        if count_stat:
+            self.stats["segments"] += 1
+        return segment
+
+    def _producer_for_push(self) -> _SegmentState:
+        """The segment new samples belong to, opening one when the previous
+        segment is flushed or already owes its end."""
+        segment = self._producer_segment
+        if segment is None or segment.flushed or segment.end_pending:
+            oldest = self._yield_segment()
+            if segment is None and oldest is not None and oldest.implicit:
+                self._segments.popleft()
+            segment = self._new_segment()
+            self._producer_segment = segment
+        return segment
 
     def set_state(self, state: AvatarState) -> None:
         """Sets the avatar state and sends it to the engine as one u8 byte.
@@ -659,24 +703,20 @@ class LingospeakVideoGenerator(
         await self._run_engine_counted("flush", self._engine.flush_tail)
         if self.metering is not None:
             self.metering.flush(final=False)
-        self._segment_flushed = True
-        if not self._segment_open:
-            self._segment_end_pending = True
-            self._segment_end_interrupted = False
+        segment = self._producer_segment
+        if segment is not None and not segment.end_pending:
+            segment.flushed = True
+        elif segment is None:
+            empty = self._new_segment(count_stat=False)
+            empty.flushed = True
+            empty.end_pending = True
 
     async def _push_float_samples(self, samples: array, sample_rate: int) -> None:
         if self._inbuf_rate is not None and sample_rate != self._inbuf_rate:
             await self._flush_input_buffer()
         self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
-        if not self._segment_open:
-            self._segment_open = True
-            self._segment_flushed = False
-            self.stats["segments"] += 1
-            if not self._segment_end_pending:
-                self._segment_frames_yielded = 0
-                self._segment_playback_started = False
-                self._finished_position_ms = None
+        self._producer_for_push()
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
         while len(self._inbuf) >= chunk:
             piece = self._inbuf[:chunk]
@@ -698,12 +738,15 @@ class LingospeakVideoGenerator(
         self._inbuf_rate = None
         self._out_resampler = None
         self._out_rate = None
-        if self._segment_open or self._segment_flushed:
+        if self._producer_segment is not None or any(
+            s.flushed and not s.end_pending for s in self._segments
+        ):
             self.stats["interrupts"] += 1
-        self._segment_open = False
-        self._segment_flushed = False
-        self._segment_end_pending = True
-        self._segment_end_interrupted = True
+        for segment in self._segments:
+            segment.end_pending = True
+            segment.end_interrupted = True
+            segment.end_after_frame = False
+        self._producer_segment = None
 
     def clear_buffer(self) -> None:
         """Framework interruption hook: drop everything stale, interrupt the engine.
@@ -729,26 +772,25 @@ class LingospeakVideoGenerator(
         iterator yields its interrupted segment end, with the same heard
         position.
         """
-        if self._closed or not (self._segment_open or self._segment_flushed):
+        segment = self._yield_segment()
+        if self._closed or segment is None or segment.end_pending:
             return 0
-        heard_ms = int(round(self._segment_frames_yielded * FRAME_SECONDS * 1000))
-        self._finished_position_ms = heard_ms
-        self._segment_frames_yielded = 0
+        heard_ms = int(round(segment.heard_frames * FRAME_SECONDS * 1000))
+        segment.finished_ms = heard_ms
         self.clear_buffer()
         return heard_ms
 
-    def _emit_playback_finished(self, interrupted: bool) -> None:
-        """Emits `playback_finished` once per started segment, then resets its accounting."""
-        if not self._segment_playback_started:
+    def _emit_playback_finished(
+        self, segment: _SegmentState | None, interrupted: bool
+    ) -> None:
+        """Emits `playback_finished` once per started segment."""
+        if segment is None or not segment.started:
             return
         position_ms = (
-            self._finished_position_ms
-            if self._finished_position_ms is not None
-            else int(round(self._segment_frames_yielded * FRAME_SECONDS * 1000))
+            segment.finished_ms
+            if segment.finished_ms is not None
+            else int(round(segment.heard_frames * FRAME_SECONDS * 1000))
         )
-        self._segment_playback_started = False
-        self._segment_frames_yielded = 0
-        self._finished_position_ms = None
         self.stats["last_heard_ms"] = position_ms
         self.emit(
             "playback_finished",
@@ -757,16 +799,20 @@ class LingospeakVideoGenerator(
             ),
         )
 
-    async def _lease_stop_pending_end(self) -> bool:
-        """Stops locally for a dead lease and reports whether a segment end is owed."""
+    async def _lease_stop_pending_end(self) -> _SegmentState | None:
+        """Stops locally for a dead lease and returns the segment owed an end."""
         self.stats["lease_stops"] += 1
-        was_segment_open = self._segment_open or self._segment_flushed
+        segment = self._yield_segment()
+        was_segment_open = segment is not None and (
+            self._producer_segment is not None
+            or any(s.flushed for s in self._segments)
+        )
         self._interrupt_local()
         future = self._executor.submit(self._engine.interrupt)
         future.add_done_callback(_log_future_error)
         if self.metering is not None:
             self.metering.flush(final=True)
-        return was_segment_open
+        return segment if was_segment_open else None
 
     async def aclose(self) -> None:
         """Closes the engine and its executor thread. Safe to call more than once."""
@@ -806,15 +852,19 @@ class LingospeakVideoGenerator(
                 if frames:
                     self._enqueue(frames)
         while not self._closed:
-            if self._segment_end_pending and not self._queue:
-                interrupted = self._segment_end_interrupted
-                self._segment_end_pending = False
-                self._segment_end_interrupted = False
-                self._segment_open = False
-                self._segment_flushed = False
+            segment = self._yield_segment()
+            if (
+                segment is not None
+                and segment.end_pending
+                and (segment.end_after_frame or segment.end_interrupted or not self._queue)
+            ):
+                self._segments.popleft()
+                if self._producer_segment is segment:
+                    self._producer_segment = None
+                interrupted = segment.end_interrupted
                 self._out_resampler = None
                 self._out_rate = None
-                self._emit_playback_finished(interrupted)
+                self._emit_playback_finished(segment, interrupted)
                 self._submit_pending_state()
                 yield AudioSegmentEnd(interrupted=interrupted)
                 if self._fatal:
@@ -835,39 +885,45 @@ class LingospeakVideoGenerator(
                         idle=bool(getattr(frame, "idle", False)),
                     )
                 if not ok:
-                    if await self._lease_stop_pending_end():
-                        self._emit_playback_finished(True)
+                    lease_segment = await self._lease_stop_pending_end()
+                    if lease_segment is not None:
+                        self._emit_playback_finished(lease_segment, True)
                         yield AudioSegmentEnd(interrupted=True)
                     return
+                segment = self._yield_segment()
+                if segment is None:
+                    segment = self._new_segment(count_stat=False, implicit=True)
                 if not frame.idle:
-                    if not self._segment_playback_started:
-                        self._segment_playback_started = True
+                    if not segment.started:
+                        segment.started = True
                         self.emit(
                             "playback_started",
                             PlaybackStartedEvent(created_at=time.time()),
                         )
-                    self._segment_frames_yielded += 1
+                    segment.heard_frames += 1
                 audio = self._to_audio_frame(frame)
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
                     self.stats["audio_samples_yielded"] += audio.samples_per_channel
                     yield audio
                 yield self._to_video_frame(frame)
-                if frame.ends_reply and self._segment_flushed:
-                    self._segment_end_pending = True
-                    self._segment_end_interrupted = False
+                if frame.ends_reply and segment.flushed:
+                    segment.end_pending = True
+                    segment.end_interrupted = False
+                    segment.end_after_frame = True
                 continue
-            if self._segment_open or self._segment_flushed:
+            if self._producer_segment is not None:
                 epoch = self._epoch
                 try:
                     frames = await self._run_engine(self._engine.pump_frames)
                 except EngineError as e:
                     self._note_engine_error(e, "pump")
                     self._queue.clear()
-                    self._segment_open = False
-                    self._segment_flushed = False
-                    self._segment_end_pending = True
-                    self._segment_end_interrupted = True
+                    for pending in self._segments:
+                        pending.end_pending = True
+                        pending.end_interrupted = True
+                        pending.end_after_frame = False
+                    self._producer_segment = None
                     continue
                 self._note_engine_success()
                 if epoch != self._epoch:
@@ -887,15 +943,16 @@ class LingospeakVideoGenerator(
                 await asyncio.sleep(0.05)
                 continue
             self._note_engine_success()
-            if epoch != self._epoch or self._segment_open or self._segment_flushed:
+            if epoch != self._epoch or self._producer_segment is not None or self._segments:
                 continue
             await self._pace()
             self.stats["idle_frames"] += 1
             if self.metering is not None:
                 ok = self.metering.record_frame(speech=False, idle=True)
                 if not ok:
-                    if await self._lease_stop_pending_end():
-                        self._emit_playback_finished(True)
+                    lease_segment = await self._lease_stop_pending_end()
+                    if lease_segment is not None:
+                        self._emit_playback_finished(lease_segment, True)
                         yield AudioSegmentEnd(interrupted=True)
                     return
             yield self._to_video_frame(idle)

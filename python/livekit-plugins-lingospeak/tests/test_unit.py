@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import math
 from array import array
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -42,36 +43,70 @@ class FakeEngine:
         self.interrupts = 0
         self.closes = 0
         self.states: list[int] = []
+        self._replies: deque = deque()
+        self._current: list | None = None
+
+    def _current_reply(self) -> list:
+        if self._current is None:
+            self._current = [deque(), False]
+            self._replies.append(self._current)
+        return self._current
 
     def feed(self, samples: array, sample_rate: int) -> None:
         self.rate = sample_rate
         self.pending.extend(samples)
+        chunk = int(self.rate * 0.04)
+        reply = self._current_reply()
+        while len(self.pending) >= chunk:
+            piece = self.pending[:chunk]
+            del self.pending[:chunk]
+            reply[0].append(piece)
 
     def flush_tail(self) -> None:
         self.flushed = True
         self.flush_count += 1
+        reply = self._current_reply()
+        if self.pending:
+            chunk = int(self.rate * 0.04)
+            piece = self.pending[:]
+            self.pending = array("f")
+            piece.extend([0.0] * (chunk - len(piece)))
+            reply[0].append(piece)
+        reply[1] = True
+        self._current = None
 
     def interrupt(self) -> None:
         self.interrupts += 1
         self.pending = array("f")
         self.flushed = False
+        self._replies.clear()
+        self._current = None
+
+    def fed_samples(self) -> array:
+        """Every sample fed to the current replies, in feed order."""
+        out = array("f")
+        for chunks, _closed in self._replies:
+            for piece in chunks:
+                out.extend(piece)
+        out.extend(self.pending)
+        return out
 
     def pump_frames(self) -> list[EngineFrame]:
-        chunk = int(self.rate * 0.04)
         frames: list[EngineFrame] = []
-        while len(self.pending) >= chunk:
-            piece = self.pending[:chunk]
-            del self.pending[:chunk]
-            frames.append(self._frame(piece, ends=False))
-        if self.flushed:
+        while self._replies:
+            chunks, closed = self._replies[0]
+            if not chunks:
+                if closed:
+                    self._replies.popleft()
+                    continue
+                break
+            piece = chunks.popleft()
+            ends = closed and not chunks
+            frames.append(self._frame(piece, ends=ends))
+            if ends:
+                self._replies.popleft()
+        if not self._replies:
             self.flushed = False
-            if self.pending:
-                piece = self.pending[:]
-                self.pending = array("f")
-                piece.extend([0.0] * (chunk - len(piece)))
-                frames.append(self._frame(piece, ends=True))
-            elif frames:
-                frames[-1].ends_reply = True
         return frames
 
     def _frame(self, piece: array, *, ends: bool) -> EngineFrame:
