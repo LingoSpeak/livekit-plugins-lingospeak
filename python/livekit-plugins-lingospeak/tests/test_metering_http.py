@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from livekit.plugins.lingospeak.avatar import LingospeakAvatarConfig
+from livekit.plugins.lingospeak.version import __version__
 from livekit.plugins.lingospeak.metering import (
     HostedLease,
     HttpServiceReporter,
@@ -773,6 +774,68 @@ def test_http_env_lease_privacy_no_fence_in_logs(stub_server, monkeypatch, caplo
     assert [row["seq"] for row in stub_server.state.snapshot_rows(lease_id)] == [1]
     assert len(stub_server.state.renew_attempts(lease_id)) == 1
     assert str(SENTINEL_FENCE) not in caplog.text
+
+
+def test_http_every_request_carries_product_user_agent(stub_server):
+    expected = f"livekit-plugins-lingospeak/{__version__} (+https://lingospeak.ai)"
+    clock = FakeClock()
+    lease_id = unique_lease_id("useragent")
+    client = lease_dict(clock, lease_id, fence=1, stop_after_ms=120000, expires_in_ms=120000)
+    stub_server.state.register_lease(client)
+    reporter = make_reporter(stub_server)
+    lease = HostedLease.from_dict(client)
+    interval = MeterInterval(
+        lease_id=lease.lease_id,
+        epoch=lease.epoch,
+        fence=lease.fence,
+        seq=1,
+        served_ms=1000,
+        speaking_ms=400,
+        worker_id=lease.worker_id,
+        room=lease.room,
+        dispatch_job_id=lease.dispatch_job_id,
+        rate_revision=lease.rate_revision,
+        occurred_at_ms=int(round(clock.wall_s * 1000)),
+        monotonic_ms=int(round(clock.monotonic() * 1000)),
+        final=False,
+    )
+
+    async def scenario() -> None:
+        outcome = await reporter.report(interval)
+        assert outcome.status == "ack"
+        assert await reporter.renew(lease) is not None
+
+    asyncio.run(scenario())
+
+    assert stub_server.state.interval_attempts(lease_id)
+    assert stub_server.state.renew_attempts(lease_id)
+    for attempt in stub_server.state.interval_attempts(lease_id):
+        assert _header_value(attempt.headers, "User-Agent") == expected
+    for attempt in stub_server.state.renew_attempts(lease_id):
+        assert _header_value(attempt.headers, "User-Agent") == expected
+
+    watchdog_lease_id = unique_lease_id("useragentwatchdog")
+    watchdog_client = lease_dict(clock, watchdog_lease_id, fence=1, stop_after_ms=2000, expires_in_ms=2000)
+    stub_server.state.register_lease(watchdog_client)
+    guard = make_guard(watchdog_client, clock)
+    session_reporter = make_reporter(stub_server)
+    session = make_session(guard, session_reporter, clock)
+
+    async def watchdog_scenario() -> None:
+        await session.start()
+        try:
+            stub_server.state.expire_lease(watchdog_lease_id)
+            clock.advance(1.6)
+            await wait_until(lambda: guard.stop_reason is StopReason.EXPIRED)
+        finally:
+            await session.aclose(final=False)
+
+    asyncio.run(watchdog_scenario())
+
+    watchdog_attempts = stub_server.state.renew_attempts(watchdog_lease_id)
+    assert len(watchdog_attempts) == 1
+    for attempt in watchdog_attempts:
+        assert _header_value(attempt.headers, "User-Agent") == expected
 
 
 def test_http_watchdog_extends_four_generations_on_one_fence(stub_server):
