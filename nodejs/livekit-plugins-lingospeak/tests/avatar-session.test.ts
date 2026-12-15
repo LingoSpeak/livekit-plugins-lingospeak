@@ -15,7 +15,8 @@ import {
   DEFAULT_DESTINATION_IDENTITY,
   LingospeakAvatarSession,
 } from "../src/avatar-session.js";
-import { RPC_PLAYBACK_FINISHED } from "../src/constants.js";
+import { RPC_PLAYBACK_FINISHED, RPC_PLAYBACK_SCHEDULED } from "../src/constants.js";
+import type { PlaybackScheduledPayload } from "../src/playback-rpc.js";
 import { FakeRoom, concatChunks, nextTick } from "./mock-receiver.js";
 
 initializeLogger({ pretty: false, level: "silent" });
@@ -930,6 +931,214 @@ describe("LingospeakAvatarSession", () => {
     expect(positions).toHaveLength(2);
     expect(positions[0]).toBe(1.5);
     expect(positions[1]).toBeCloseTo(2.0, 10);
+    await session.aclose();
+  });
+
+  it("onPlaybackScheduled option receives valid schedules from the destination only", async () => {
+    const room = new FakeRoom();
+    const received: PlaybackScheduledPayload[] = [];
+    const session = new LingospeakAvatarSession({
+      onPlaybackScheduled: (event) => received.push(event),
+    });
+    session.createAudioOutput(asRoom(room));
+    await nextTick();
+
+    const handler = room.localParticipant.rpcHandlers.get(RPC_PLAYBACK_SCHEDULED);
+    expect(handler).toBeDefined();
+    const payload = JSON.stringify({
+      segment_seq: 3,
+      frame_index: 7,
+      play_at_ms: 1790000000120,
+      sample_rate: 24000,
+      samples_per_frame: 960,
+    });
+
+    await expect(
+      room.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload, "someone-else"),
+    ).resolves.toBe("reject");
+    expect(received).toEqual([]);
+
+    await expect(room.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload)).resolves.toBe("ok");
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      playAtMs: 1790000000120,
+      segmentSeq: 3,
+      frameIndex: 7,
+      sampleRate: 24000,
+      samplesPerFrame: 960,
+    });
+    expect(typeof received[0]!.receivedAtMs).toBe("number");
+    expect(typeof received[0]!.monotonicMs).toBe("number");
+    await session.aclose();
+  });
+
+  it("forwards a past-due schedule unchanged and rejects its redelivery and stale frames", async () => {
+    const room = new FakeRoom();
+    const received: PlaybackScheduledPayload[] = [];
+    const session = new LingospeakAvatarSession({
+      onPlaybackScheduled: (event) => received.push(event),
+    });
+    session.createAudioOutput(asRoom(room));
+    await nextTick();
+
+    const schedule = (segmentSeq: number, frameIndex: number, playAtMs: number) =>
+      room.receiver.invokeSenderRpc(
+        RPC_PLAYBACK_SCHEDULED,
+        JSON.stringify({
+          segment_seq: segmentSeq,
+          frame_index: frameIndex,
+          play_at_ms: playAtMs,
+          sample_rate: 24000,
+          samples_per_frame: 960,
+        }),
+      );
+
+    // play_at_ms 1000 is long past the local receipt clock: forwarded
+    // unchanged for the customer sink to play immediately.
+    await expect(schedule(3, 7, 1000)).resolves.toBe("ok");
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ segmentSeq: 3, frameIndex: 7, playAtMs: 1000 });
+    expect(received[0]!.receivedAtMs).toBeGreaterThan(1000);
+
+    // Exact redelivery and a stale frame from the same segment reject:
+    // the sink can never be handed the same frame twice.
+    await expect(schedule(3, 7, 1000)).resolves.toBe("reject");
+    await expect(schedule(3, 6, 2000)).resolves.toBe("reject");
+    expect(received).toHaveLength(1);
+
+    await expect(schedule(3, 8, 1040)).resolves.toBe("ok");
+    expect(received.map((e) => e.frameIndex)).toEqual([7, 8]);
+    await session.aclose();
+  });
+
+  it("without onPlaybackScheduled the scheduled handler still registers and returns ok", async () => {
+    const room = new FakeRoom();
+    const session = new LingospeakAvatarSession();
+    session.createAudioOutput(asRoom(room));
+    await nextTick();
+
+    expect(room.localParticipant.rpcHandlers.get(RPC_PLAYBACK_SCHEDULED)).toBeDefined();
+    const payload = JSON.stringify({
+      segment_seq: 3,
+      frame_index: 7,
+      play_at_ms: 1790000000120,
+      sample_rate: 24000,
+      samples_per_frame: 960,
+    });
+    await expect(room.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload)).resolves.toBe("ok");
+    await session.aclose();
+  });
+
+  it("detachFromAgentSession clears the scheduled callback and registration; later schedules reject", async () => {
+    const room = new FakeRoom();
+    const received: PlaybackScheduledPayload[] = [];
+    const session = new LingospeakAvatarSession({
+      onPlaybackScheduled: (event) => received.push(event),
+    });
+    session.createAudioOutput(asRoom(room));
+    await nextTick();
+    const handler = room.localParticipant.rpcHandlers.get(RPC_PLAYBACK_SCHEDULED);
+    expect(handler).toBeDefined();
+    const payload = JSON.stringify({
+      segment_seq: 3,
+      frame_index: 7,
+      play_at_ms: 1790000000120,
+      sample_rate: 24000,
+      samples_per_frame: 960,
+    });
+    const nextPayload = JSON.stringify({
+      segment_seq: 3,
+      frame_index: 8,
+      play_at_ms: 1790000000160,
+      sample_rate: 24000,
+      samples_per_frame: 960,
+    });
+
+    await expect(handler!({ callerIdentity: "lingospeak-avatar", payload })).resolves.toBe("ok");
+    expect(received).toHaveLength(1);
+
+    session.detachFromAgentSession();
+    expect(room.localParticipant.rpcHandlers.has(RPC_PLAYBACK_SCHEDULED)).toBe(false);
+    await expect(
+      handler!({ callerIdentity: "lingospeak-avatar", payload: nextPayload }),
+    ).resolves.toBe("reject");
+    expect(received).toHaveLength(1);
+    await session.aclose();
+  });
+
+  it("aclose clears the scheduled callback and registration; later schedules reject", async () => {
+    const room = new FakeRoom();
+    const received: PlaybackScheduledPayload[] = [];
+    const session = new LingospeakAvatarSession({
+      onPlaybackScheduled: (event) => received.push(event),
+    });
+    session.createAudioOutput(asRoom(room));
+    await nextTick();
+    const handler = room.localParticipant.rpcHandlers.get(RPC_PLAYBACK_SCHEDULED);
+    expect(handler).toBeDefined();
+    const payload = JSON.stringify({
+      segment_seq: 3,
+      frame_index: 7,
+      play_at_ms: 1790000000120,
+      sample_rate: 24000,
+      samples_per_frame: 960,
+    });
+    const nextPayload = JSON.stringify({
+      segment_seq: 3,
+      frame_index: 8,
+      play_at_ms: 1790000000160,
+      sample_rate: 24000,
+      samples_per_frame: 960,
+    });
+
+    await expect(handler!({ callerIdentity: "lingospeak-avatar", payload })).resolves.toBe("ok");
+    expect(received).toHaveLength(1);
+
+    await session.aclose();
+    expect(room.localParticipant.rpcHandlers.has(RPC_PLAYBACK_SCHEDULED)).toBe(false);
+    await expect(
+      handler!({ callerIdentity: "lingospeak-avatar", payload: nextPayload }),
+    ).resolves.toBe("reject");
+    expect(received).toHaveLength(1);
+  });
+
+  it("replacing the output on a second room clears the first room scheduled handler", async () => {
+    const received: PlaybackScheduledPayload[] = [];
+    const session = new LingospeakAvatarSession({
+      onPlaybackScheduled: (event) => received.push(event),
+    });
+    const firstRoom = new FakeRoom();
+    session.createAudioOutput(asRoom(firstRoom));
+    await nextTick();
+    const firstHandler = firstRoom.localParticipant.rpcHandlers.get(RPC_PLAYBACK_SCHEDULED);
+    expect(firstHandler).toBeDefined();
+    const payload = JSON.stringify({
+      segment_seq: 3,
+      frame_index: 7,
+      play_at_ms: 1790000000120,
+      sample_rate: 24000,
+      samples_per_frame: 960,
+    });
+
+    await expect(
+      firstHandler!({ callerIdentity: "lingospeak-avatar", payload }),
+    ).resolves.toBe("ok");
+    expect(received).toHaveLength(1);
+
+    const secondRoom = new FakeRoom();
+    session.createAudioOutput(asRoom(secondRoom));
+    await nextTick();
+
+    expect(firstRoom.localParticipant.rpcHandlers.has(RPC_PLAYBACK_SCHEDULED)).toBe(false);
+    await expect(
+      firstHandler!({ callerIdentity: "lingospeak-avatar", payload }),
+    ).resolves.toBe("reject");
+    expect(received).toHaveLength(1);
+
+    await expect(
+      secondRoom.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload),
+    ).resolves.toBe("ok");
+    expect(received).toHaveLength(2);
     await session.aclose();
   });
 });

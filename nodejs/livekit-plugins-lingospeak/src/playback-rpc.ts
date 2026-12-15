@@ -1,7 +1,11 @@
-import type { PlaybackFinishedEvent } from "@livekit/agents";
+import { log, type PlaybackFinishedEvent } from "@livekit/agents";
 import { RoomEvent } from "@livekit/rtc-node";
 import type { Room } from "@livekit/rtc-node";
-import { RPC_PLAYBACK_FINISHED, RPC_PLAYBACK_STARTED } from "./constants.js";
+import {
+  RPC_PLAYBACK_FINISHED,
+  RPC_PLAYBACK_SCHEDULED,
+  RPC_PLAYBACK_STARTED,
+} from "./constants.js";
 
 /**
  * Playback RPC handlers for one `DataStreamAudioOutput` on one room.
@@ -14,7 +18,7 @@ import { RPC_PLAYBACK_FINISHED, RPC_PLAYBACK_STARTED } from "./constants.js";
  * `registerPlaybackStartedRpc` (lines 191-217 and 232-258) update their
  * handler map and then return early when the flag is already set, so the
  * `registerRpcMethod` call (lines 215 and 256) runs only for the first
- * room in the process. A second session on a new room in the same
+ * room in a process. A second session on a new room in the same
  * process therefore never registers `lk.playback_started` /
  * `lk.playback_finished`, and the worker's RPCs fail with
  * "Method not supported at destination" while audio still streams.
@@ -32,6 +36,8 @@ import { RPC_PLAYBACK_FINISHED, RPC_PLAYBACK_STARTED } from "./constants.js";
  * own registration may overwrite these handlers with its dispatcher;
  * both paths forward to the same output, but only these handlers apply
  * the validation below (the SDK path keeps its defaulting parser).
+ * The returned clear function unregisters the scheduled method, so
+ * SDK-registered started and finished handlers are left in place.
  *
  * Finished-payload parsing extends the SDK's internal
  * `parsePlaybackFinishedPayload` (`dist/voice/avatar/playback_payload.js`
@@ -64,6 +70,7 @@ export type PlaybackRpcHandler = (
 export interface PlaybackRpcTarget {
   onPlaybackStarted(createdAt: number): void;
   onPlaybackFinished(options: PlaybackFinishedEvent): void;
+  onPlaybackScheduled?(event: PlaybackScheduledPayload): void;
 }
 
 /**
@@ -90,6 +97,30 @@ export const MAX_PLAYBACK_POSITION_SECONDS = 3600;
 
 /** Upper bound for a clamped `synchronizedTranscript`, in characters. */
 export const MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH = 10_000;
+
+/**
+ * A customer-playback schedule for one speech frame, plus its receipt
+ * timestamps. `playAtMs` is the worker's absolute epoch-millisecond
+ * playout time for the frame on the lip timeline. `receivedAtMs` and
+ * `monotonicMs` always come from the local receipt clocks, as on
+ * `PlaybackFinishedPayload`.
+ */
+export interface PlaybackScheduledPayload {
+  playAtMs: number;
+  segmentSeq: number;
+  frameIndex: number;
+  sampleRate: number;
+  samplesPerFrame: number;
+  receivedAtMs: number;
+  monotonicMs: number;
+}
+
+/**
+ * Maximum accepted `lingospeak.playback_scheduled` payload size, in
+ * UTF-8 bytes. Mirrors the Python sender's cap: a schedule payload is
+ * five small integers, so anything near the cap is already not one.
+ */
+export const MAX_SCHEDULE_PAYLOAD_BYTES = 4096;
 
 function finiteNumberOr(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
@@ -172,6 +203,162 @@ export function parsePlaybackFinishedPayload(
   return { playbackPosition, interrupted, synchronizedTranscript, receivedAtMs, monotonicMs };
 }
 
+const SCHEDULED_WIRE_KEYS = [
+  "segment_seq",
+  "frame_index",
+  "play_at_ms",
+  "sample_rate",
+  "samples_per_frame",
+] as const;
+
+function integerFieldOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
+}
+
+/**
+ * Scans raw JSON number tokens (outside strings) before parsing.
+ * Returns true when any token uses non-integer syntax (a fraction or
+ * exponent part, so `3.0` and `24e3` reject even though they parse to
+ * integral JS numbers, matching the Python sender's `type(x) is int`)
+ * or when an integer token's magnitude passes 2**53 - 1, past which
+ * JS numbers lose precision (Python ints do not, but `segment_seq`
+ * and `frame_index` are small counters on the wire, and `play_at_ms`
+ * is already bounded below 2**53). Runs only on payloads already
+ * inside the 4096-byte cap.
+ */
+function hasUnsafeRawNumberToken(payload: string): boolean {
+  for (let i = 0; i < payload.length;) {
+    const code = payload.charCodeAt(i);
+    if (code === 34) {
+      i += 1;
+      while (i < payload.length) {
+        const inner = payload.charCodeAt(i);
+        if (inner === 92) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (inner === 34) {
+          break;
+        }
+      }
+      continue;
+    }
+    if (code === 45 || (code >= 48 && code <= 57)) {
+      const start = i;
+      i += 1;
+      while (i < payload.length) {
+        const part = payload.charCodeAt(i);
+        if (
+          (part >= 48 && part <= 57) ||
+          part === 46 ||
+          part === 101 ||
+          part === 69 ||
+          part === 43 ||
+          part === 45
+        ) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      const token = payload.slice(start, i);
+      if (!/^-?(0|[1-9]\d*)$/.test(token)) {
+        return true;
+      }
+      const value = BigInt(token);
+      if (value > 9007199254740991n || value < -9007199254740991n) {
+        return true;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+/**
+ * Parses and validates one `lingospeak.playback_scheduled` payload.
+ * Mirrors the Python sender: the payload must be a JSON object
+ * with precisely the five snake_case wire keys, every value a true
+ * integer (booleans, floats and numeric strings reject), within the
+ * Python bounds (`segment_seq` and `frame_index` below 2**63 in
+ * Python, tightened here to the JS safe-integer range by the raw
+ * token scan, `play_at_ms` from 0 to below 2**53, `sample_rate` in
+ * 1000..384000, `samples_per_frame` in 1..sample_rate), and at most
+ * `MAX_SCHEDULE_PAYLOAD_BYTES` UTF-8 bytes. Raw number tokens are
+ * scanned before parsing, so non-integer syntax (`3.0`, `24e3`)
+ * rejects even though it parses to an integral JS number. Unlike the finished
+ * parser there is no clamping, no defaulting and no camelCase
+ * fallback: a clamped or defaulted schedule time would silently
+ * desync the customer's sink, and the worker only ever sends the
+ * five snake_case keys. Receipt stamps always come from the local
+ * clocks. Returns `null` for anything rejected.
+ */
+export function parsePlaybackScheduledPayload(
+  payload: string,
+  now: () => number = Date.now,
+  monotonicNow: () => number = () => performance.now(),
+): PlaybackScheduledPayload | null {
+  if (typeof payload !== "string" || payload.length > MAX_SCHEDULE_PAYLOAD_BYTES) {
+    return null;
+  }
+  if (new TextEncoder().encode(payload).length > MAX_SCHEDULE_PAYLOAD_BYTES) {
+    return null;
+  }
+  if (hasUnsafeRawNumberToken(payload)) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const raw = parsed as Record<string, unknown>;
+  const keys = Object.keys(raw);
+  if (
+    keys.length !== SCHEDULED_WIRE_KEYS.length ||
+    !SCHEDULED_WIRE_KEYS.every((key) => key in raw)
+  ) {
+    return null;
+  }
+  const segmentSeq = integerFieldOrNull(raw.segment_seq);
+  const frameIndex = integerFieldOrNull(raw.frame_index);
+  const playAtMs = integerFieldOrNull(raw.play_at_ms);
+  const sampleRate = integerFieldOrNull(raw.sample_rate);
+  const samplesPerFrame = integerFieldOrNull(raw.samples_per_frame);
+  if (
+    segmentSeq === null ||
+    frameIndex === null ||
+    playAtMs === null ||
+    sampleRate === null ||
+    samplesPerFrame === null
+  ) {
+    return null;
+  }
+  if (
+    segmentSeq < 0 ||
+    segmentSeq >= 2 ** 63 ||
+    frameIndex < 0 ||
+    frameIndex >= 2 ** 63 ||
+    playAtMs < 0 ||
+    playAtMs >= 2 ** 53 ||
+    sampleRate < 1000 ||
+    sampleRate > 384000 ||
+    samplesPerFrame < 1 ||
+    samplesPerFrame > sampleRate
+  ) {
+    return null;
+  }
+  const monotonicMs = finiteNumberOr(monotonicNow(), 0);
+  const receivedAtMs = finiteNumberOr(now(), monotonicMs);
+  return { playAtMs, segmentSeq, frameIndex, sampleRate, samplesPerFrame, receivedAtMs, monotonicMs };
+}
+
 export function createPlaybackFinishedHandler(
   target: PlaybackRpcTarget,
   destinationIdentity: string,
@@ -217,17 +404,92 @@ export function createPlaybackStartedHandler(
 }
 
 /**
+ * Creates the `lingospeak.playback_scheduled` handler for one target.
+ * Ordering state lives in this closure: `segment_seq` never
+ * decreases, `frame_index` strictly increases within a segment, and
+ * `play_at_ms` never decreases (mirroring the Python sender). A
+ * caller mismatch, a parse failure and an ordering violation all
+ * return `"reject"` without advancing that state, so a dropped or
+ * forged frame cannot wedge the following real ones. An accepted
+ * payload advances the state first, then calls
+ * `target.onPlaybackScheduled` when implemented, then returns
+ * `"ok"`. A throwing callback is caught and logged at warning and
+ * the handler still returns `"ok"`, mirroring the Python sender: a
+ * broken customer sink loses only that frame and cannot wedge later
+ * schedules. The event is already consumed either way: ordering
+ * advanced before the callback ran.
+ */
+export function createPlaybackScheduledHandler(
+  target: PlaybackRpcTarget,
+  destinationIdentity: string,
+  now: () => number = Date.now,
+  monotonicNow: () => number = () => performance.now(),
+): PlaybackRpcHandler {
+  let lastSegmentSeq: number | null = null;
+  let lastFrameIndex: number | null = null;
+  let lastPlayAtMs: number | null = null;
+  return async (data) => {
+    if (data?.callerIdentity !== destinationIdentity) {
+      return "reject";
+    }
+    const parsed = parsePlaybackScheduledPayload(data.payload, now, monotonicNow);
+    if (parsed === null) {
+      return "reject";
+    }
+    if (lastSegmentSeq !== null) {
+      if (parsed.segmentSeq < lastSegmentSeq) {
+        return "reject";
+      }
+      if (
+        parsed.segmentSeq === lastSegmentSeq &&
+        lastFrameIndex !== null &&
+        parsed.frameIndex <= lastFrameIndex
+      ) {
+        return "reject";
+      }
+      if (lastPlayAtMs !== null && parsed.playAtMs < lastPlayAtMs) {
+        return "reject";
+      }
+    }
+    lastSegmentSeq = parsed.segmentSeq;
+    lastFrameIndex = parsed.frameIndex;
+    lastPlayAtMs = parsed.playAtMs;
+    try {
+      target.onPlaybackScheduled?.(parsed);
+    } catch (err) {
+      try {
+        log().warn(
+          `lingospeak playback_scheduled callback failed for ` +
+            `segment_seq=${parsed.segmentSeq} ` +
+            `frame_index=${parsed.frameIndex}: ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+        );
+      } catch {
+        // No logger initialized in this process; the event is still
+        // consumed and later schedules are unaffected.
+      }
+    }
+    return "ok";
+  };
+}
+
+/**
  * Registers playback RPC handlers bound to `target` on `room`.
- * Mirrors the SDK's own registration conditions: finished always,
- * started only when playback start is awaited (`waitPlaybackStart`);
- * with `waitPlaybackStart` false the output emits started eagerly on
+ * Mirrors the SDK's own registration conditions: finished and
+ * scheduled always, started only when playback start is awaited
+ * (`waitPlaybackStart`); with `waitPlaybackStart` false the output
+ * emits started eagerly on
  * first frame and no started handler is registered. Safe to call on
  * every join: `registerRpcMethod` overwrites any existing handler for
  * the method on that participant. Registration is also re-applied on
  * the next immediate tick: the SDK output constructor asynchronously
  * registers its own process-global handler, and on the first room in
  * a process that registration would otherwise overwrite these
- * validated handlers after this call returns.
+ * validated handlers after this call returns. Returns a clear
+ * function: once called, no registration path (immediate tick or
+ * room reconnect) re-registers, the scheduled method is
+ * unregistered from the participant, and any later invoke of the
+ * captured scheduled handler rejects. Clearing is idempotent.
  */
 export function registerPlaybackRpcHandlers(
   room: Room,
@@ -236,7 +498,7 @@ export function registerPlaybackRpcHandlers(
   waitPlaybackStart: boolean,
   maxPositionSeconds?: () => number | undefined,
   onDestinationReject?: () => void,
-): void {
+): () => void {
   const finished = createPlaybackFinishedHandler(
     target,
     destinationIdentity,
@@ -248,22 +510,48 @@ export function registerPlaybackRpcHandlers(
   const started = waitPlaybackStart
     ? createPlaybackStartedHandler(target, destinationIdentity)
     : null;
+  let cleared = false;
+  const scheduledInner = createPlaybackScheduledHandler(
+    target,
+    destinationIdentity,
+    undefined,
+    undefined,
+  );
+  const scheduled: PlaybackRpcHandler = async (data) =>
+    cleared ? "reject" : scheduledInner(data);
   const register = (): void => {
+    if (cleared) {
+      return;
+    }
     room.localParticipant?.registerRpcMethod(RPC_PLAYBACK_FINISHED, finished);
+    room.localParticipant?.registerRpcMethod(RPC_PLAYBACK_SCHEDULED, scheduled);
     if (started !== null) {
       room.localParticipant?.registerRpcMethod(RPC_PLAYBACK_STARTED, started);
     }
   };
   register();
   setImmediate(register);
+  let onConnectionStateChanged: (() => void) | null = null;
   if (!room.isConnected) {
-    const onConnectionStateChanged = (): void => {
+    onConnectionStateChanged = (): void => {
       if (room.isConnected) {
         register();
         setImmediate(register);
-        room.off(RoomEvent.ConnectionStateChanged, onConnectionStateChanged);
+        room.off(RoomEvent.ConnectionStateChanged, onConnectionStateChanged!);
+        onConnectionStateChanged = null;
       }
     };
     room.on(RoomEvent.ConnectionStateChanged, onConnectionStateChanged);
   }
+  return () => {
+    if (cleared) {
+      return;
+    }
+    cleared = true;
+    if (onConnectionStateChanged !== null) {
+      room.off(RoomEvent.ConnectionStateChanged, onConnectionStateChanged);
+      onConnectionStateChanged = null;
+    }
+    room.localParticipant?.unregisterRpcMethod?.(RPC_PLAYBACK_SCHEDULED);
+  };
 }
