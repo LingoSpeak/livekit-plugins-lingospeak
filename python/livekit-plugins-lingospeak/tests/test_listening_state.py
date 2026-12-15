@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 import threading
 from array import array
 from types import SimpleNamespace
@@ -30,7 +31,11 @@ from livekit.plugins.lingospeak._engine import (
     SubprocessEngine,
     _HEADER,
 )
-from livekit.plugins.lingospeak.avatar import _make_runner, _register_set_state_rpc
+from livekit.plugins.lingospeak.avatar import (
+    _BoundedDataStreamAudioReceiver,
+    _make_runner,
+    _register_set_state_rpc,
+)
 from test_unit import FakeEngine, collect_until_segment_end, make_generator
 from test_wire_contract import BOUND, OTHER, FakeRoom
 
@@ -105,6 +110,9 @@ def test_subprocess_engine_sends_state_command_bytes() -> None:
     engine = object.__new__(SubprocessEngine)
     engine._lock = threading.Lock()
     engine._closed = False
+    engine._state_supported = True
+    engine._warned_legacy_state = False
+    engine.helper_version = "0.2.10"
     engine._proc = SimpleNamespace(stdin=stdin, poll=lambda: None)
 
     for name, code in STATE_CODES.items():
@@ -285,8 +293,138 @@ def test_make_runner_registers_the_set_state_rpc() -> None:
             assert handler(bound) == "ok"
             await settle(lambda: fake.states == [STATE_THINKING])
             assert runner is not None
+            assert isinstance(receiver, _BoundedDataStreamAudioReceiver)
         finally:
             await receiver.aclose()
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+FAKE_HELPER = '''
+import struct, sys
+pkg = sys.argv[sys.argv.index("--package") + 1]
+payload = open(pkg + ".ready", "rb").read()
+out = sys.stdout.buffer
+out.write(struct.pack("<BI", 10, len(payload)) + payload)
+out.flush()
+log = open(pkg + ".log", "w")
+while True:
+    header = sys.stdin.buffer.read(5)
+    if len(header) < 5:
+        break
+    kind, length = struct.unpack("<BI", header)
+    data = sys.stdin.buffer.read(length) if length else b""
+    log.write(f"{kind} {length} {data.hex()}\\n")
+    log.flush()
+    if kind in (6, 11) and length == 0:
+        break
+    if kind == 11:
+        break
+sys.exit(0)
+'''
+
+
+def _fake_helper(tmp_path, ready_payload: bytes):
+    script = tmp_path / "fake_helper.py"
+    script.write_text("#!" + sys.executable + "\n" + FAKE_HELPER)
+    script.chmod(0o755)
+    package = tmp_path / "pkg.lsavatar"
+    package.write_bytes(b"")
+    (tmp_path / "pkg.lsavatar.ready").write_bytes(ready_payload)
+    return script, package
+
+
+def _received(tmp_path) -> list[tuple[int, int, str]]:
+    log_path = tmp_path / "pkg.lsavatar.log"
+    if not log_path.exists():
+        return []
+    rows = []
+    for line in log_path.read_text().splitlines():
+        kind, length, hexdata = line.split(" ", 2) if line.count(" ") >= 2 else (*line.split(" "), "")
+        rows.append((int(kind), int(length), hexdata))
+    return rows
+
+
+def test_legacy_helper_gets_no_state_and_empty6_shutdown(tmp_path, caplog) -> None:
+    import logging as _logging
+
+    binary, package = _fake_helper(tmp_path, b"")
+    engine = SubprocessEngine(binary, package, startup_timeout=5)
+    try:
+        assert engine.helper_version is None
+        with caplog.at_level(_logging.WARNING, logger="livekit.plugins.lingospeak"):
+            engine.set_state(STATE_LISTENING)
+            engine.set_state(STATE_IDLE)
+        warnings = [r for r in caplog.records if "0.2.8" in r.getMessage()]
+        assert len(warnings) == 1
+    finally:
+        engine.close()
+    assert _received(tmp_path) == [(6, 0, "")]
+
+
+def test_old_version_helper_runs_legacy(tmp_path) -> None:
+    binary, package = _fake_helper(tmp_path, b'{"v":"0.2.7"}')
+    engine = SubprocessEngine(binary, package, startup_timeout=5)
+    try:
+        assert engine.helper_version == "0.2.7"
+        engine.set_state(STATE_LISTENING)
+    finally:
+        engine.close()
+    assert _received(tmp_path) == [(6, 0, "")]
+
+
+def test_new_helper_with_state_cap_gets_state_and_shutdown11(tmp_path) -> None:
+    binary, package = _fake_helper(
+        tmp_path, b'{"v":"0.2.10","caps":["state"]}'
+    )
+    engine = SubprocessEngine(binary, package, startup_timeout=5)
+    try:
+        assert engine.helper_version == "0.2.10"
+        engine.set_state(STATE_LISTENING)
+    finally:
+        engine.close()
+    assert _received(tmp_path) == [(6, 1, "01"), (11, 0, "")]
+
+
+def test_new_version_without_caps_falls_back_to_version(tmp_path) -> None:
+    binary, package = _fake_helper(tmp_path, b'{"v":"0.2.9"}')
+    engine = SubprocessEngine(binary, package, startup_timeout=5)
+    try:
+        engine.set_state(STATE_THINKING)
+    finally:
+        engine.close()
+    assert _received(tmp_path) == [(6, 1, "02"), (11, 0, "")]
+
+
+def test_caps_without_state_stays_legacy(tmp_path) -> None:
+    binary, package = _fake_helper(tmp_path, b'{"v":"0.2.10","caps":[]}')
+    engine = SubprocessEngine(binary, package, startup_timeout=5)
+    try:
+        engine.set_state(STATE_LISTENING)
+    finally:
+        engine.close()
+    assert _received(tmp_path) == [(6, 0, "")]
+
+
+def test_real_helper_ready_bytes_enable_state() -> None:
+    """Against a real runtime >= 0.2.10 helper artifact, when provided.
+
+    Set LINGOSPEAK_HELPER_BIN to the downloaded helper binary and
+    LINGOSPEAK_AVATAR_PACKAGE to a real avatar package; skipped
+    otherwise (CI has neither). The 0.2.10 helper reports
+    {"v":"0.2.10","caps":["state"]} in its ready payload.
+    """
+    import os
+
+    binary = os.environ.get("LINGOSPEAK_HELPER_BIN")
+    package = os.environ.get("LINGOSPEAK_AVATAR_PACKAGE")
+    if not binary or not package:
+        pytest.skip("LINGOSPEAK_HELPER_BIN / LINGOSPEAK_AVATAR_PACKAGE not set")
+    engine = SubprocessEngine(binary, package, startup_timeout=60)
+    try:
+        assert engine.helper_version == "0.2.10"
+        assert engine._state_supported
+        engine.set_state(STATE_LISTENING)
+    finally:
+        engine.close()

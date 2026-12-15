@@ -11,6 +11,8 @@ half-written batch.
 
 from __future__ import annotations
 
+import json
+import logging
 import select
 import struct
 import subprocess
@@ -30,6 +32,51 @@ CMD_POKE = 4
 CMD_IDLE = 5
 CMD_STATE = 6
 CMD_SHUTDOWN = 11
+
+log = logging.getLogger("livekit.plugins.lingospeak")
+
+MIN_HELPER_VERSION_FOR_STATE = (0, 2, 8)
+MIN_HELPER_VERSION_FOR_STATE_TEXT = "0.2.8"
+
+
+def _parse_version_tuple(text) -> tuple[int, int, int] | None:
+    if not isinstance(text, str):
+        return None
+    parts = text.strip().lstrip("v").split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        return tuple(int(part) for part in parts)  # type: ignore[return-value]
+    except ValueError:
+        return None
+
+
+def _parse_ready_capability(payload: bytes) -> tuple[str | None, bool]:
+    """Reads the helper's ready payload: UTF-8 JSON {"v": ..., "caps": [...]}.
+
+    State support comes from `caps` containing "state" when a caps list
+    is present, falling back to version >= 0.2.8. An empty or
+    unparsable payload means no report: legacy mode, where state is
+    never sent (an older helper treats command 6 as shutdown).
+    """
+    if not payload:
+        return None, False
+    try:
+        parsed = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, False
+    if not isinstance(parsed, dict):
+        return None, False
+    version = parsed.get("v")
+    caps = parsed.get("caps")
+    if isinstance(caps, list):
+        return (version if isinstance(version, str) else None), "state" in caps
+    parsed_version = _parse_version_tuple(version)
+    return (
+        version if isinstance(version, str) else None,
+        parsed_version is not None and parsed_version >= MIN_HELPER_VERSION_FOR_STATE,
+    )
+
 
 STATE_IDLE = 0
 STATE_LISTENING = 1
@@ -125,6 +172,9 @@ class SubprocessEngine:
     ) -> None:
         self._lock = threading.Lock()
         self._closed = False
+        self.helper_version: str | None = None
+        self._state_supported = False
+        self._warned_legacy_state = False
         self._stderr_lines: deque[str] = deque(maxlen=50)
         args = [str(binary), "--package", str(package)]
         if encoder_resource is not None:
@@ -166,11 +216,12 @@ class SubprocessEngine:
             if readable:
                 break
         try:
-            kind, _payload = self._read_message()
+            kind, payload = self._read_message()
         except EngineError as e:
             raise EngineError(f"the helper exited before ready: {e}") from e
         if kind != MSG_READY:
             raise EngineError(f"the helper sent an unexpected first message (kind {kind})")
+        self.helper_version, self._state_supported = _parse_ready_capability(payload)
 
     def _drain_stderr(self) -> None:
         assert self._proc.stderr is not None
@@ -273,9 +324,27 @@ class SubprocessEngine:
             return frame
 
     def set_state(self, state_code: int) -> None:
-        """Sends the avatar state (idle, listening, or thinking) as one u8 byte."""
+        """Sends the avatar state as one u8 byte, unless the helper is legacy.
+
+        A helper with no reported state capability (empty ready payload
+        or version below 0.2.8) treats command 6 as shutdown, so state
+        is never sent to it: one warning names the minimum helper
+        version, then this is a no-op. It must not raise, because the
+        Agents auto-wiring calls it on every state change.
+        """
         if state_code not in (STATE_IDLE, STATE_LISTENING, STATE_THINKING):
             raise ValueError(f"unknown avatar state code: {state_code!r}")
+        if not self._state_supported:
+            if not self._warned_legacy_state:
+                self._warned_legacy_state = True
+                log.warning(
+                    "lingospeak helper %s does not report the state capability: "
+                    "avatar state is disabled; upgrade the helper to "
+                    ">= %s for listening state",
+                    self.helper_version or "with no reported version",
+                    MIN_HELPER_VERSION_FOR_STATE_TEXT,
+                )
+            return
         with self._lock:
             self._write_message(CMD_STATE, bytes([state_code]))
 
@@ -289,7 +358,10 @@ class SubprocessEngine:
             if proc.poll() is None:
                 try:
                     assert proc.stdin is not None
-                    proc.stdin.write(_HEADER.pack(CMD_SHUTDOWN, 0))
+                    if self._state_supported:
+                        proc.stdin.write(_HEADER.pack(CMD_SHUTDOWN, 0))
+                    else:
+                        proc.stdin.write(_HEADER.pack(CMD_STATE, 0))
                     proc.stdin.flush()
                 except (BrokenPipeError, OSError):
                     pass
