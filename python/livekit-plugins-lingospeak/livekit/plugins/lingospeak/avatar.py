@@ -102,6 +102,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import shutil
 import sys
@@ -404,6 +405,17 @@ def _memoryview_typecode(samples: memoryview) -> tuple[str, bool]:
     return typecode, swapped
 
 
+def _sanitize_floats(values: array) -> array:
+    """Maps non-finite float samples to silence and clamps to [-1, 1]."""
+    return array(
+        "f",
+        (
+            0.0 if not math.isfinite(value) else max(-1.0, min(1.0, value))
+            for value in values
+        ),
+    )
+
+
 def _pcm_to_interleaved_float(samples) -> array:
     """Converts a PCM buffer to interleaved mono-rate float samples in [-1, 1].
 
@@ -420,7 +432,7 @@ def _pcm_to_interleaved_float(samples) -> array:
             raw.frombytes(samples.tobytes())
             if swapped:
                 raw.byteswap()
-            return array("f", raw)
+            return _sanitize_floats(array("f", raw))
         if typecode in ("B", "b"):
             return int16_to_float(samples.tobytes())
         raise TypeError(
@@ -435,15 +447,15 @@ def _pcm_to_interleaved_float(samples) -> array:
     if dtype == "float32":
         raw = array("f")
         raw.frombytes(samples.tobytes())
-        return raw
+        return _sanitize_floats(raw)
     if dtype == "float64":
         raw = array("d")
         raw.frombytes(samples.tobytes())
-        return array("f", raw)
+        return _sanitize_floats(array("f", raw))
     if isinstance(samples, array) and samples.typecode == "h":
         return int16_to_float(samples.tobytes())
     if isinstance(samples, array) and samples.typecode in ("f", "d"):
-        return array("f", samples)
+        return _sanitize_floats(array("f", samples))
     raise TypeError(
         "push_pcm samples must be int16 or float PCM: bytes, bytearray, "
         "memoryview, array('h'), array('f'), array('d'), or a numpy-like "

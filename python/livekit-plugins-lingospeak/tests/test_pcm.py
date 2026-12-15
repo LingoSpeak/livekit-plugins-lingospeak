@@ -409,3 +409,35 @@ def test_float_memoryviews_are_read_on_their_format() -> None:
                 await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_non_finite_float_samples_become_silence() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            samples = array("f", [0.25] * 3200)
+            samples[100] = float("nan")
+            samples[200] = float("inf")
+            samples[300] = float("-inf")
+            samples[400] = 2.0
+            await gen.push_pcm(samples, 16000)
+            fed = fake.fed_samples()
+            assert fed[100] == 0.0
+            assert fed[200] == 0.0
+            assert fed[300] == 0.0
+            assert fed[400] == pytest.approx(1.0)
+            await gen.flush_segment()
+            items = await collect_until_segment_end(gen.__aiter__())
+            assert isinstance(items[-1], AudioSegmentEnd)
+            assert items[-1].interrupted is False
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_float_to_int16_bytes_tolerates_non_finite_samples() -> None:
+    data = float_to_int16_bytes(array("f", [float("nan"), float("inf"), 0.5]))
+    assert len(data) == 6
+    assert data[:4] == b"\x00\x00\x00\x00"
