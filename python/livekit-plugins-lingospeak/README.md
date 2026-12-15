@@ -333,6 +333,38 @@ Required environment for the live script: `LIVEKIT_URL` (or pass `--url`),
 agent and subscriber tokens in-process, plus `LSW_LIVEKIT_API_KEY` and
 `LSW_LIVEKIT_API_SECRET` for the room-delete API call. Values are never printed.
 
+Real-SFU two-agent test (`tests/test_real_sfu_two_agent.py`): starts a local
+prebuilt `livekit-server` binary on 127.0.0.1 with a per-run throwaway key
+pair, joins two agents plus the avatar runner in one room, and asserts that
+only the bound agent's audio drives the avatar, the avatar token is
+publish-only for media with the data permission the control RPCs need, and
+no credential appears in participant metadata or attributes. The engine is
+in-memory, so no companion renderer program or avatar package is needed.
+The test skips cleanly when no server binary is present:
+
+```sh
+livekit-server --version   # or set LIVEKIT_SERVER_BIN=/path/to/livekit-server
+.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_real_sfu_two_agent.py -v
+```
+
+Locally the server uses a free port block inside 21400-21499. Pin the
+signalling port with `LIVEKIT_SERVER_PORT` (for example `7880` in CI). To
+run the test in CI, put a prebuilt server binary on `PATH` (or set
+`LIVEKIT_SERVER_BIN`), install the package as above, and run the same
+pytest command. A GitHub Actions step for a Linux runner:
+
+```yaml
+- name: Install the LiveKit server binary
+  run: |
+    curl -fsSLO https://github.com/livekit/livekit/releases/download/v1.14.0/livekit_1.14.0_linux_amd64.tar.gz
+    tar -xzf livekit_1.14.0_linux_amd64.tar.gz livekit-server
+    sudo install -m 0755 livekit-server /usr/local/bin/livekit-server
+- name: Real-SFU two-agent test
+  env:
+    LIVEKIT_SERVER_PORT: "7880"
+  run: .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_real_sfu_two_agent.py -v
+```
+
 ## License
 
 MIT

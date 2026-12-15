@@ -1,0 +1,467 @@
+"""Real-SFU two-agent integration test for the standalone-worker wire contract.
+
+P0.1 and P1.3 pinned sender binding against a fake room using the real
+livekit-agents 1.9.2 receiver. This test replaces the fake room with a real
+local `livekit-server` (prebuilt binary, loopback only): two agent
+participants join one room, the unbound agent streams a full segment and
+calls the interrupt RPC, and only the bound agent's audio may drive the
+avatar. The avatar participant runs the real `_make_runner` (receiver,
+generator, track publisher) against an in-memory engine, so the test needs
+no companion renderer binary or avatar package; the SFU, byte streams,
+RPCs and published tracks are real.
+
+The test skips cleanly when no `livekit-server` binary is present (set
+`LIVEKIT_SERVER_BIN` or put the binary on PATH). The API key and secret are
+generated per run for the throwaway local server and are asserted absent
+from every participant's metadata and attributes. Ports default to a free
+block inside 21400-21499; set `LIVEKIT_SERVER_PORT` to pin the signalling
+port (CI). See the Development section of the package README.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import math
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import urllib.error
+import urllib.request
+from array import array
+from pathlib import Path
+
+import pytest
+from livekit import rtc
+from livekit.agents.voice.avatar import DataStreamAudioOutput
+from livekit.api import AccessToken, VideoGrants
+
+from livekit.plugins.lingospeak import (
+    RPC_CLEAR_BUFFER,
+    RPC_PLAYBACK_STARTED,
+    LingospeakAvatarConfig,
+)
+from livekit.plugins.lingospeak.avatar import _make_runner
+from livekit.plugins.lingospeak._resample import float_to_int16_bytes
+from test_unit import FakeEngine
+
+BOUND = "agent-bound"
+OTHER = "agent-other"
+AVATAR = "lingospeak-avatar"
+OTHER_RATE = 24000
+OTHER_SECONDS = 1.0
+BOUND_RATE = 16000
+BOUND_SECONDS = 0.4
+
+
+def server_binary() -> str | None:
+    """The livekit-server binary from `LIVEKIT_SERVER_BIN` or PATH, else None."""
+    configured = os.environ.get("LIVEKIT_SERVER_BIN")
+    if configured:
+        return configured if Path(configured).is_file() else None
+    return shutil.which("livekit-server")
+
+
+def _port_free(port: int, *, tcp: bool) -> bool:
+    kind = socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
+    sock = socket.socket(socket.AF_INET, kind)
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    finally:
+        sock.close()
+    return True
+
+
+def allocate_ports() -> tuple[int, int, int, int]:
+    """Returns (signalling, udp_first, udp_last, rtc_tcp) free ports.
+
+    Pins to `LIVEKIT_SERVER_PORT` plus the next four ports when set;
+    otherwise scans for a free six-port block. Locally the block stays
+    inside 21400-21499.
+    """
+    pinned = os.environ.get("LIVEKIT_SERVER_PORT")
+    if pinned:
+        base = int(pinned)
+        candidates = [base, base + 1, base + 2, base + 3, base + 4, base + 5]
+        for index, port in enumerate(candidates):
+            if not _port_free(port, tcp=index in (0, 5)):
+                raise RuntimeError(f"port {port} pinned by LIVEKIT_SERVER_PORT is in use")
+        return base, base + 1, base + 4, base + 5
+    start = 21400 + (os.getpid() % 40)
+    ordered = list(range(start, 21495)) + list(range(21400, start))
+    for base in ordered:
+        if all(
+            _port_free(base + i, tcp=i in (0, 5)) for i in range(6)
+        ):
+            return base, base + 1, base + 4, base + 5
+    raise RuntimeError("no free six-port block in 21400-21499 for the local LiveKit server")
+
+
+class RecordingEngine(FakeEngine):
+    """FakeEngine that records every feed and holds one frame back.
+
+    Holding the last pumped frame mirrors the real engine's tail marking:
+    `flush_tail` can still flag that held frame `ends_reply` even when the
+    input was fully drained before the segment end arrived.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.feeds: list[tuple[int, int]] = []
+        self._held = None
+        self._tail = False
+
+    def feed(self, samples: array, sample_rate: int) -> None:
+        self.feeds.append((len(samples), sample_rate))
+        super().feed(samples, sample_rate)
+
+    def flush_tail(self) -> None:
+        self._tail = True
+        super().flush_tail()
+
+    def interrupt(self) -> None:
+        self._held = None
+        self._tail = False
+        super().interrupt()
+
+    def pump_frames(self) -> list:
+        frames = super().pump_frames()
+        combined = ([self._held] if self._held is not None else []) + frames
+        self._held = None
+        if not combined:
+            return []
+        if self._tail and not self.pending:
+            combined[-1].ends_reply = True
+            self._tail = False
+            return combined
+        self._held = combined.pop()
+        return combined
+
+
+def mint_token(api_key: str, api_secret: str, identity: str, room: str, **grants) -> str:
+    """Mints one room token. Publish-only media for the avatar is the caller's grants."""
+    video_grants = VideoGrants(room_join=True, room=room, **grants)
+    return (
+        AccessToken(api_key, api_secret)
+        .with_identity(identity)
+        .with_name(identity)
+        .with_grants(video_grants)
+        .to_jwt()
+    )
+
+
+def decode_grants(token: str) -> dict:
+    payload = token.split(".")[1]
+    payload += "=" * (-len(payload) % 4)
+    return json.loads(base64.urlsafe_b64decode(payload))["video"]
+
+
+class TrackCounter:
+    """Counts the avatar tracks one subscribing participant actually receives."""
+
+    def __init__(self) -> None:
+        self.video_frames = 0
+        self.audio_frames = 0
+        self.loud_audio_samples = 0
+        self.codecs: list[str] = []
+        self._tasks: list[asyncio.Task] = []
+
+    def on_track_subscribed(self, track, publication, participant) -> None:
+        if participant.identity != AVATAR:
+            return
+        self.codecs.append(getattr(publication, "mime_type", "") or "")
+        if track.kind == rtc.TrackKind.KIND_VIDEO:
+            self._tasks.append(asyncio.create_task(self._count_video(rtc.VideoStream(track))))
+        elif track.kind == rtc.TrackKind.KIND_AUDIO:
+            self._tasks.append(asyncio.create_task(self._count_audio(rtc.AudioStream(track))))
+
+    async def _count_video(self, stream) -> None:
+        async for _frame in stream:
+            self.video_frames += 1
+
+    async def _count_audio(self, stream) -> None:
+        async for event in stream:
+            frame = getattr(event, "frame", event)
+            self.audio_frames += 1
+            data = bytes(frame.data)
+            values = array("h")
+            values.frombytes(data[: len(data) - len(data) % 2])
+            if values and max(abs(int(value)) for value in values) > 1000:
+                self.loud_audio_samples += frame.samples_per_channel
+
+    async def close(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+def tone(rate: int, seconds: float) -> array:
+    return array(
+        "f",
+        (0.3 * math.sin(2 * math.pi * 300 * i / rate) for i in range(int(rate * seconds))),
+    )
+
+
+async def wait_until(predicate, timeout: float, what: str) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+def assert_no_secrets(participants, secrets_to_hide: list[str]) -> None:
+    """No minted credential appears in any participant identity, name,
+    metadata or attribute, and the avatar carries neither."""
+    blob = json.dumps(
+        [
+            {
+                "identity": participant.identity,
+                "name": participant.name,
+                "metadata": participant.metadata,
+                "attributes": dict(participant.attributes),
+            }
+            for participant in participants
+        ]
+    )
+    for secret in secrets_to_hide:
+        assert secret and secret not in blob
+    avatar = next(p for p in participants if p.identity == AVATAR)
+    assert avatar.metadata == ""
+    assert dict(avatar.attributes) == {}
+
+
+def test_missing_server_binary_is_reported(monkeypatch):
+    monkeypatch.setenv("LIVEKIT_SERVER_BIN", "/nonexistent/livekit-server")
+    assert server_binary() is None
+
+
+def test_allocated_ports_stay_in_local_range(monkeypatch):
+    monkeypatch.delenv("LIVEKIT_SERVER_PORT", raising=False)
+    ws_port, udp_first, udp_last, tcp_port = allocate_ports()
+    for port in (ws_port, udp_first, udp_last, tcp_port):
+        assert 21400 <= port <= 21499
+
+
+@pytest.mark.skipif(server_binary() is None, reason="no livekit-server binary present")
+def test_real_sfu_only_bound_agent_drives_the_avatar():
+    async def scenario() -> None:
+        binary = server_binary()
+        assert binary is not None
+        with tempfile.TemporaryDirectory(prefix="lingospeak-real-sfu-") as tmp:
+            process, url, api_key, api_secret = await _start_server(binary, Path(tmp))
+            rooms: list[rtc.Room] = []
+            runner = None
+            generator = None
+            counter = TrackCounter()
+            try:
+                room_name = f"real-sfu-{secrets.token_hex(4)}"
+                other_room = rtc.Room()
+                await other_room.connect(
+                    url,
+                    mint_token(
+                        api_key, api_secret, OTHER, room_name,
+                        can_publish=False, can_subscribe=True, can_publish_data=True,
+                    ),
+                )
+                rooms.append(other_room)
+
+                bound_room = rtc.Room()
+                bound_room.on("track_subscribed", counter.on_track_subscribed)
+                bound_token = mint_token(
+                    api_key, api_secret, BOUND, room_name,
+                    can_publish=False, can_subscribe=True, can_publish_data=True,
+                )
+                await bound_room.connect(url, bound_token)
+                rooms.append(bound_room)
+
+                avatar_token = mint_token(
+                    api_key, api_secret, AVATAR, room_name,
+                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                )
+                avatar_grants = decode_grants(avatar_token)
+                assert avatar_grants["canPublish"] is True
+                assert avatar_grants["canSubscribe"] is False
+                assert avatar_grants["canPublishData"] is True
+
+                started: dict[str, list[str]] = {BOUND: [], OTHER: []}
+                for identity, agent_room in ((BOUND, bound_room), (OTHER, other_room)):
+                    def record_started(data, identity=identity):
+                        started[identity].append(data.caller_identity)
+                        return "ok"
+
+                    agent_room.local_participant.register_rpc_method(
+                        RPC_PLAYBACK_STARTED, record_started
+                    )
+
+                engine = RecordingEngine()
+                config = LingospeakAvatarConfig(
+                    avatar_package="unused", identity=AVATAR, sender_identity=BOUND
+                )
+                avatar_room = rtc.Room()
+                await avatar_room.connect(url, avatar_token)
+                rooms.append(avatar_room)
+                runner, _receiver, generator = _make_runner(avatar_room, config, engine=engine)
+                await runner.start()
+
+                assert await wait_until(
+                    lambda: AVATAR in bound_room.remote_participants
+                    and len(bound_room.remote_participants[AVATAR].track_publications) > 0,
+                    20,
+                    "avatar publications visible to the bound agent",
+                )
+                assert_no_secrets(
+                    list(bound_room.remote_participants.values())
+                    + [bound_room.local_participant, other_room.local_participant],
+                    [api_key, api_secret, bound_token, avatar_token],
+                )
+                assert bound_room.local_participant.track_publications == {}
+                assert other_room.local_participant.track_publications == {}
+
+                rejected = await other_room.local_participant.perform_rpc(
+                    destination_identity=AVATAR,
+                    method=RPC_CLEAR_BUFFER,
+                    payload="",
+                    response_timeout=10.0,
+                )
+                assert rejected == "reject"
+                assert engine.interrupts == 0
+
+                finished: dict[str, list] = {BOUND: [], OTHER: []}
+
+                async def send_segment(agent_room, identity, rate, seconds):
+                    output = DataStreamAudioOutput(
+                        agent_room, destination_identity=AVATAR, sample_rate=rate
+                    )
+                    output.on(
+                        "playback_finished",
+                        lambda event: finished[identity].append(event),
+                    )
+                    segment = tone(rate, seconds)
+                    per_chunk = rate // 10
+                    for offset in range(0, len(segment), per_chunk):
+                        piece = segment[offset:offset + per_chunk]
+                        await output.capture_frame(
+                            rtc.AudioFrame(
+                                float_to_int16_bytes(piece), rate, 1, len(piece)
+                            )
+                        )
+                    output.flush()
+                    return output
+
+                await send_segment(other_room, OTHER, OTHER_RATE, OTHER_SECONDS)
+                await asyncio.sleep(2.0)
+                assert engine.feeds == []
+                assert generator.stats["segments"] == 0
+                assert engine.interrupts == 0
+                assert started[BOUND] == [] and started[OTHER] == []
+                assert finished[BOUND] == [] and finished[OTHER] == []
+
+                await send_segment(bound_room, BOUND, BOUND_RATE, BOUND_SECONDS)
+                assert await wait_until(
+                    lambda: started[BOUND] == [AVATAR], 20, "playback_started from the avatar"
+                )
+                assert await wait_until(
+                    lambda: len(finished[BOUND]) == 1, 20, "playback_finished from the avatar"
+                )
+                assert finished[BOUND][0].interrupted is False
+                assert finished[OTHER] == [] and started[OTHER] == []
+                assert sum(count for count, _rate in engine.feeds) == int(
+                    BOUND_RATE * BOUND_SECONDS
+                )
+                assert {rate for _count, rate in engine.feeds} == {BOUND_RATE}
+                assert generator.stats["segments"] == 1
+                assert await wait_until(
+                    lambda: counter.video_frames >= 5
+                    and counter.loud_audio_samples >= int(48000 * BOUND_SECONDS * 0.5),
+                    20,
+                    "avatar audio and video received by the bound agent",
+                )
+                assert any("H264" in codec for codec in counter.codecs)
+
+                accepted = await bound_room.local_participant.perform_rpc(
+                    destination_identity=AVATAR,
+                    method=RPC_CLEAR_BUFFER,
+                    payload="",
+                    response_timeout=10.0,
+                )
+                assert accepted == "ok"
+                assert await wait_until(
+                    lambda: engine.interrupts >= 1, 10, "engine interrupt from the bound clear"
+                )
+                assert_no_secrets(
+                    list(bound_room.remote_participants.values()),
+                    [api_key, api_secret, bound_token, avatar_token],
+                )
+            finally:
+                await counter.close()
+                if runner is not None:
+                    await runner.aclose()
+                if generator is not None:
+                    await generator.aclose()
+                for room in rooms:
+                    if room.isconnected():
+                        await room.disconnect()
+                stop_server(process)
+
+    asyncio.run(scenario())
+
+
+def stop_server(process: subprocess.Popen) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+
+
+async def _start_server(binary: str, workdir: Path):
+    """Starts the loopback server; returns (process, url, api_key, api_secret)."""
+    ws_port, udp_first, udp_last, tcp_port = allocate_ports()
+    api_key = f"test-{secrets.token_hex(8)}"
+    api_secret = secrets.token_hex(32)
+    config_path = workdir / "livekit.yaml"
+    config_path.write_text(
+        f"port: {ws_port}\n"
+        "rtc:\n"
+        f"  tcp_port: {tcp_port}\n"
+        f"  port_range_start: {udp_first}\n"
+        f"  port_range_end: {udp_last}\n"
+        "  use_external_ip: false\n"
+        "keys:\n"
+        f"  {api_key}: {api_secret}\n",
+        encoding="utf-8",
+    )
+    log_path = workdir / "livekit-server.log"
+    process = subprocess.Popen(
+        [binary, "--config", str(config_path)],
+        stdout=log_path.open("w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(100):
+            if process.poll() is not None:
+                tail = log_path.read_text(encoding="utf-8")[-2000:]
+                raise RuntimeError(f"livekit-server exited early:\n{tail}")
+            try:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{ws_port}/", timeout=1
+                ) as response:
+                    if response.status == 200:
+                        return process, f"ws://127.0.0.1:{ws_port}", api_key, api_secret
+            except (urllib.error.URLError, OSError):
+                await asyncio.sleep(0.2)
+        raise RuntimeError("livekit-server did not become healthy within 20s")
+    except BaseException:
+        stop_server(process)
+        raise
