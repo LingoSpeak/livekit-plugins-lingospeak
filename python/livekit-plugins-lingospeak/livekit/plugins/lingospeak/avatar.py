@@ -73,6 +73,18 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   frame and `lk.playback_finished` (`RPC_PLAYBACK_FINISHED`, JSON payload
   with `playback_position` seconds and `interrupted`) when the segment ends
   or is cleared.
+- Listening state: `set_state("idle" | "listening" | "thinking")` on the
+  generator, `LingospeakAvatarSession`, and `AvatarWorker` sends helper
+  protocol command 6 (`state`, one u8 byte: 0 idle, 1 listening, 2
+  thinking) to the engine; helper shutdown moved from 6 to 11 to free it.
+  The bound sender may also set it by RPC `lingospeak.set_state`
+  (`RPC_SET_STATE`) with the plain state name as the payload; calls from
+  any other participant and payloads that are not one of the three state
+  names are rejected. In Agents mode the session wires the state
+  automatically: the user speaking means listening, the agent thinking
+  means thinking, otherwise idle. The avatar never switches to listening
+  while it is itself speaking: speech wins, and a listening request made
+  during speech is applied when the segment ends.
 - Play-once: the avatar publishes the synced voice itself (`avatar_audio`),
   so the sender's agent must not also publish or play the same speech.
 
@@ -112,7 +124,14 @@ from livekit.agents.voice.avatar import (
 from livekit.agents.voice.avatar import AvatarSession as _BaseAvatarSession
 from livekit.agents.voice.io import PlaybackFinishedEvent, PlaybackStartedEvent
 
-from ._engine import Engine, EngineError, SubprocessEngine
+from ._engine import (
+    STATE_IDLE,
+    STATE_LISTENING,
+    STATE_THINKING,
+    Engine,
+    EngineError,
+    SubprocessEngine,
+)
 from .metering import (
     HostedLease,
     HttpServiceReporter,
@@ -145,6 +164,32 @@ AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE = "num_channels"
 RPC_CLEAR_BUFFER = "lk.clear_buffer"
 RPC_PLAYBACK_STARTED = "lk.playback_started"
 RPC_PLAYBACK_FINISHED = "lk.playback_finished"
+RPC_SET_STATE = "lingospeak.set_state"
+
+AvatarState = Literal["idle", "listening", "thinking"]
+
+_AVATAR_STATE_CODES: dict[str, int] = {
+    "idle": STATE_IDLE,
+    "listening": STATE_LISTENING,
+    "thinking": STATE_THINKING,
+}
+
+
+def _avatar_state_code(state: str) -> int:
+    """Maps a state name to its helper byte, rejecting unknown states."""
+    try:
+        return _AVATAR_STATE_CODES[state]
+    except (KeyError, TypeError):
+        raise ValueError(
+            f"unknown avatar state {state!r}: expected one of "
+            "'idle', 'listening', 'thinking'"
+        ) from None
+
+
+def _log_state_future_error(future) -> None:
+    error = future.exception()
+    if error is not None:
+        log.warning("lingospeak engine set_state failed: %s", error)
 
 
 @dataclass
@@ -461,6 +506,44 @@ class LingospeakVideoGenerator(
         self._next_due: float | None = None
         self._epoch = 0
         self._warmed = False
+        self._desired_state: AvatarState = "idle"
+        self._sent_state: AvatarState = "idle"
+
+    @property
+    def current_state(self) -> AvatarState:
+        """The last state submitted to the engine (`idle` until one is sent)."""
+        return self._sent_state
+
+    def _is_speaking(self) -> bool:
+        return bool(
+            self._segment_open or self._segment_flushed or self._segment_playback_started
+        )
+
+    def set_state(self, state: AvatarState) -> None:
+        """Sets the avatar state and sends it to the engine as one u8 byte.
+
+        Unknown states raise `ValueError`. Speech wins over listening: a
+        `listening` request made while the avatar is itself speaking is
+        remembered and applied when the segment ends, never sent to the
+        engine during speech. Like `clear_buffer`, this runs synchronously
+        and queues the engine write on the same single-thread executor, so
+        state writes stay ordered with feeds and interrupts.
+        """
+        _avatar_state_code(state)
+        self._desired_state = state
+        self._submit_pending_state()
+
+    def _submit_pending_state(self) -> None:
+        """Queues the desired state on the engine executor when it differs
+        from the last state sent and is not listening during speech."""
+        if self._closed or self._desired_state == self._sent_state:
+            return
+        if self._desired_state == "listening" and self._is_speaking():
+            return
+        code = _AVATAR_STATE_CODES[self._desired_state]
+        self._sent_state = self._desired_state
+        future = self._executor.submit(self._engine.set_state, code)
+        future.add_done_callback(_log_state_future_error)
 
     def _run_engine(self, fn, *args):
         loop = asyncio.get_running_loop()
@@ -732,6 +815,7 @@ class LingospeakVideoGenerator(
                 self._out_resampler = None
                 self._out_rate = None
                 self._emit_playback_finished(interrupted)
+                self._submit_pending_state()
                 yield AudioSegmentEnd(interrupted=interrupted)
                 if self._fatal:
                     await self._finish_fatal()
@@ -938,6 +1022,29 @@ def _forward_playback_events(generator: LingospeakVideoGenerator, target) -> Non
     generator.on("playback_finished", lambda ev: target.emit("playback_finished", ev))
 
 
+def _register_set_state_rpc(
+    room: rtc.Room, config: LingospeakAvatarConfig, generator: LingospeakVideoGenerator
+) -> None:
+    """Registers `lingospeak.set_state` for the bound sender only.
+
+    The payload is the plain state name. Non-bound callers and payloads
+    that are not one of `idle`, `listening`, `thinking` are rejected.
+    """
+
+    def _handler(data) -> str:
+        if getattr(data, "caller_identity", None) != config.sender_identity:
+            return "reject"
+        if generator._closed:
+            return "reject"
+        state = (getattr(data, "payload", "") or "").strip()
+        if state not in _AVATAR_STATE_CODES:
+            return "reject"
+        generator.set_state(state)  # type: ignore[arg-type]
+        return "ok"
+
+    room.local_participant.register_rpc_method(RPC_SET_STATE, _handler)
+
+
 def _make_runner(
     room: rtc.Room,
     config: LingospeakAvatarConfig,
@@ -950,6 +1057,7 @@ def _make_runner(
     generator = LingospeakVideoGenerator(
         config, engine=engine, on_engine_fatal=on_engine_fatal
     )
+    _register_set_state_rpc(room, config, generator)
     runner = _CodecAvatarRunner(
         room,
         audio_recv=receiver,
@@ -982,6 +1090,9 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._generator: LingospeakVideoGenerator | None = None
         self._receiver: DataStreamAudioReceiver | None = None
         self._started = False
+        self._user_state: str = "listening"
+        self._agent_state: str = "initializing"
+        self._agent_unsubscribers: list = []
 
     @property
     def config(self) -> LingospeakAvatarConfig:
@@ -990,6 +1101,62 @@ class LingospeakAvatarSession(_BaseAvatarSession):
     @property
     def avatar_identity(self) -> str:
         return self._config.identity
+
+    def set_state(self, state: AvatarState) -> None:
+        """Sets the avatar state on the started generator. See `LingospeakVideoGenerator.set_state`."""
+        if self._generator is None:
+            raise RuntimeError(
+                "LingospeakAvatarSession is not started: call start() before set_state"
+            )
+        self._generator.set_state(state)
+
+    def _desired_wired_state(self) -> AvatarState:
+        if self._user_state == "speaking":
+            return "listening"
+        if self._agent_state == "thinking":
+            return "thinking"
+        return "idle"
+
+    def _apply_wired_state(self) -> None:
+        if self._generator is not None:
+            self._generator.set_state(self._desired_wired_state())
+
+    def _wire_agent_state_events(self, agent_session) -> None:
+        """Wires AgentSession user/agent state events to the avatar state.
+
+        The user speaking means listening, the agent thinking means
+        thinking, otherwise idle. Speech still wins inside the generator:
+        a listening state is never sent while the avatar is speaking.
+        """
+        self._user_state = getattr(agent_session, "user_state", "listening") or "listening"
+        self._agent_state = (
+            getattr(agent_session, "agent_state", "initializing") or "initializing"
+        )
+
+        def _on_user_state_changed(ev) -> None:
+            self._user_state = ev.new_state
+            self._apply_wired_state()
+
+        def _on_agent_state_changed(ev) -> None:
+            self._agent_state = ev.new_state
+            self._apply_wired_state()
+
+        for event, callback in (
+            ("user_state_changed", _on_user_state_changed),
+            ("agent_state_changed", _on_agent_state_changed),
+        ):
+            unsubscribe = agent_session.on(event, callback)
+            if callable(unsubscribe):
+                self._agent_unsubscribers.append(unsubscribe)
+        self._apply_wired_state()
+
+    def _unwire_agent_state_events(self) -> None:
+        for unsubscribe in self._agent_unsubscribers:
+            try:
+                unsubscribe()
+            except Exception:
+                pass
+        self._agent_unsubscribers = []
 
     @property
     def provider(self) -> str:
@@ -1059,6 +1226,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             )
             _forward_playback_events(self._generator, self)
             await self._runner.start()
+            self._wire_agent_state_events(agent_session)
             self._started = True
         except BaseException:
             await self._teardown_worker()
@@ -1094,6 +1262,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             await super().aclose()
 
     async def _teardown_worker(self) -> None:
+        self._unwire_agent_state_events()
         runner, self._runner = self._runner, None
         generator, self._generator = self._generator, None
         self._receiver = None
@@ -1221,6 +1390,12 @@ class AvatarWorker(rtc.EventEmitter[Literal["playback_started", "playback_finish
         if self._generator is None:
             raise RuntimeError("AvatarWorker is not started: call start() before clear")
         return self._generator.clear()
+
+    def set_state(self, state: AvatarState) -> None:
+        """Sets the avatar state on the started worker. See `LingospeakVideoGenerator.set_state`."""
+        if self._generator is None:
+            raise RuntimeError("AvatarWorker is not started: call start() before set_state")
+        self._generator.set_state(state)
 
     async def wait_closed(self) -> None:
         """Waits until the worker's room connection drops."""

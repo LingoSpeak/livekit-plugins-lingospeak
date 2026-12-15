@@ -41,6 +41,7 @@ class FakeEngine:
         self.flush_count = 0
         self.interrupts = 0
         self.closes = 0
+        self.states: list[int] = []
 
     def feed(self, samples: array, sample_rate: int) -> None:
         self.rate = sample_rate
@@ -95,6 +96,9 @@ class FakeEngine:
             audio=array("f", [0.0] * 640),
             idle=True,
         )
+
+    def set_state(self, state_code: int) -> None:
+        self.states.append(state_code)
 
     def close(self) -> None:
         self.closes += 1

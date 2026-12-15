@@ -281,13 +281,22 @@ time to the avatar worker participant. The frozen contract (also in the
   cleared. A sender outside Agents must register handlers for both RPC
   methods (`register_rpc_method`) before streaming, or these notifications
   fail in the receiver and are retried.
+  cleared.
+- Listening state: `set_state("idle" | "listening" | "thinking")` on the
+  generator, `AvatarSession`, or `AvatarWorker`, or the
+  `lingospeak.set_state` RPC from the bound sender only (plain state name
+  payload; other callers and unknown states are rejected). In Agents mode
+  the state is wired automatically: the user speaking means listening,
+  the agent thinking means thinking, otherwise idle. The avatar never
+  switches to listening while it is itself speaking; speech wins, and a
+  listening request made during speech applies when the segment ends.
 - Play-once: the avatar publishes the synced voice itself, so the sender
   must not also publish or play the same speech.
 
 The contract names are exported from the package
 (`AUDIO_STREAM_TOPIC`, `AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE`,
 `AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE`, `RPC_CLEAR_BUFFER`,
-`RPC_PLAYBACK_STARTED`, `RPC_PLAYBACK_FINISHED`).
+`RPC_PLAYBACK_STARTED`, `RPC_PLAYBACK_FINISHED`, `RPC_SET_STATE`).
 
 ## Behavior
 
@@ -301,6 +310,12 @@ The contract names are exported from the package
 - `clear()` (on the generator, session, or worker) interrupts the same way
   and returns the heard milliseconds of the interrupted segment: speech
   frames already yielded, 40 ms each. It returns 0 with no segment active.
+- Avatar state: `set_state("idle" | "listening" | "thinking")` tells the
+  avatar whether the user is speaking, the agent is thinking, or neither.
+  In Agents mode `AvatarSession.start()` wires it automatically from the
+  session's user and agent state events, and the bound sender can set it
+  on the wire with the `lingospeak.set_state` RPC. Speech wins: the avatar
+  never switches to listening while it is itself speaking.
 - Playback events: `playback_started` fires on a segment's first yielded
   frame and `playback_finished` (`playback_position` seconds, `interrupted`)
   when the segment ends or is cleared. Subscribe with `.on(...)` on the
