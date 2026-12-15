@@ -1032,7 +1032,7 @@ def test_http_renew_stale_epoch_rejected(stub_server):
     assert attempts[0].response_body["error"]["code"] == "ERR_STALE_FENCE"
     assert stub_server.state.renew_holds(lease_id) == 0
 
-HOSTED_CONTRACT_FIXTURE_DIGEST = "cf8de3d7450c7bbc901f446ec66253959c1a21d497ba95c545cbf301f389e82b"
+HOSTED_CONTRACT_FIXTURE_DIGEST = "c355522b4ddbb27f832efa1028d90535509241a28a837ebc37cf3047165e30e4"
 
 
 def load_hosted_contract_fixture() -> dict:
