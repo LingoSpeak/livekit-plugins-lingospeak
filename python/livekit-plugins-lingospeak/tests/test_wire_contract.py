@@ -218,17 +218,37 @@ def test_clear_buffer_rpc_is_accepted_only_from_the_bound_sender() -> None:
     asyncio.run(scenario())
 
 
-def test_stream_without_required_attributes_fails_the_receiver() -> None:
+def test_bad_stream_is_dropped_and_the_receiver_survives() -> None:
     async def scenario() -> None:
+        from livekit.plugins.lingospeak.avatar import _BoundedDataStreamAudioReceiver
+
         room = FakeRoom()
-        receiver = DataStreamAudioReceiver(room, sender_identity=BOUND)
+        receiver = _BoundedDataStreamAudioReceiver(room, sender_identity=BOUND)
         await receiver.start()
         try:
             handle_stream = room.byte_stream_handlers[AUDIO_STREAM_TOPIC]
             handle_stream(stream_reader(16000, 0.1, attributes={}), BOUND)
-            with pytest.raises(ValueError, match="sample_rate or num_channels"):
-                async for _item in receiver:
-                    pass
+            handle_stream(
+                stream_reader(
+                    16000,
+                    0.1,
+                    attributes={
+                        AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE: "999999999",
+                        AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE: "1",
+                    },
+                ),
+                BOUND,
+            )
+            handle_stream(stream_reader(16000, 0.1), BOUND)
+
+            received = []
+            async for item in receiver:
+                received.append(item)
+                if isinstance(item, AudioSegmentEnd) and not item.interrupted:
+                    break
+            ends = [i for i in received if isinstance(i, AudioSegmentEnd)]
+            assert [e.interrupted for e in ends] == [True, True, False]
+            assert any(isinstance(i, rtc.AudioFrame) for i in received)
         finally:
             await receiver.aclose()
 
