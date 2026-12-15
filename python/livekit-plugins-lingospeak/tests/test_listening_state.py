@@ -408,12 +408,12 @@ def test_caps_without_state_stays_legacy(tmp_path) -> None:
 
 
 def test_real_helper_ready_bytes_enable_state() -> None:
-    """Against a real runtime >= 0.2.10 helper artifact, when provided.
+    """Against a real runtime >= 0.2.11 helper artifact, when provided.
 
     Set LINGOSPEAK_HELPER_BIN to the downloaded helper binary and
     LINGOSPEAK_AVATAR_PACKAGE to a real avatar package; skipped
-    otherwise (CI has neither). The 0.2.10 helper reports
-    {"v":"0.2.10","caps":["state"]} in its ready payload.
+    otherwise (CI has neither). The 0.2.11 helper reports
+    {"v":"0.2.11","caps":["state"]} in its ready payload.
     """
     import os
 
@@ -423,7 +423,7 @@ def test_real_helper_ready_bytes_enable_state() -> None:
         pytest.skip("LINGOSPEAK_HELPER_BIN / LINGOSPEAK_AVATAR_PACKAGE not set")
     engine = SubprocessEngine(binary, package, startup_timeout=60)
     try:
-        assert engine.helper_version == "0.2.10"
+        assert engine.helper_version == "0.2.11"
         assert engine._state_supported
         engine.set_state(STATE_LISTENING)
     finally:

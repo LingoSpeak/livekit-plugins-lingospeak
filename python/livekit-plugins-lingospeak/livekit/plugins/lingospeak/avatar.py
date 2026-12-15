@@ -78,7 +78,7 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   protocol command 6 (`state`, one u8 byte: 0 idle, 1 listening, 2
   thinking) to the engine; helper shutdown moved from 6 to 11 to free it.
   The helper reports its capability in the ready payload (UTF-8 JSON
-  `{"v": "0.2.10", "caps": ["state"]}`; state is enabled by a `state`
+  `{"v": "0.2.11", "caps": ["state"]}`; state is enabled by a `state`
   cap, falling back to version 0.2.8 or later). With no such report the
   engine runs in legacy mode: state is never sent to the helper (an
   older helper treats command 6 as shutdown), `set_state` logs one
