@@ -694,12 +694,26 @@ class LingospeakVideoGenerator(
         await self._push_float_samples(float_samples, sample_rate)
 
     async def flush_segment(self) -> None:
-        """Ends the current reply segment, matching `AudioSegmentEnd(interrupted=False)`."""
+        """Ends the current reply segment, matching `AudioSegmentEnd(interrupted=False)`.
+
+        With no segment open, or after the current segment was already
+        flushed, this is a no-op: it never emits a spurious segment end
+        for a segment that does not exist.
+        """
         if not self._accepting_audio():
+            return
+        segment = self._producer_segment
+        if segment is None or segment.flushed or segment.end_pending:
             return
         await self._flush_segment()
 
     async def _flush_segment(self) -> None:
+        """Flushes the engine tail for the framework end-marker path.
+
+        Unlike the public `flush_segment`, an end marker for a stream
+        with no audio still owes its segment end here: the Agents runner
+        expects one notification per stream segment it opened.
+        """
         await self._flush_input_buffer()
         await self._run_engine_counted("flush", self._engine.flush_tail)
         if self.metering is not None:
