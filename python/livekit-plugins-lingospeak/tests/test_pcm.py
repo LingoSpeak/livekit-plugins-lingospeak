@@ -114,8 +114,9 @@ def test_stereo_int16_is_downmixed_by_averaging() -> None:
             # 16000 frames at 16 kHz stereo: L=16384, R=0, so mono is 0.25.
             interleaved = array("h", [16384, 0] * 16000)
             await gen.push_pcm(interleaved, 16000, num_channels=2)
-            assert fake.pending
-            assert all(abs(v - 0.25) < 1e-6 for v in fake.pending)
+            fed = fake.fed_samples()
+            assert fed
+            assert all(abs(v - 0.25) < 1e-6 for v in fed)
             await gen.flush_segment()
             videos, audios = await collect(gen, fake)
             assert len(videos) == 25
@@ -197,5 +198,93 @@ def test_session_and_worker_delegates_require_a_started_avatar() -> None:
             await worker.push_pcm(array("f", [0.1]), 16000)
         with pytest.raises(RuntimeError, match="not started"):
             await worker.flush_segment()
+
+    asyncio.run(scenario())
+
+
+async def collect_two_segment_ends(gen):
+    items = []
+    ends = 0
+    agen = gen.__aiter__()
+    while ends < 2:
+        item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+        items.append(item)
+        if isinstance(item, AudioSegmentEnd):
+            ends += 1
+    return items
+
+
+def test_pipelined_pcm_segments_each_get_their_end() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        finished: list = []
+        gen.on(
+            "playback_finished",
+            lambda ev: finished.append((ev.playback_position, ev.interrupted)),
+        )
+        try:
+            await gen.push_pcm(tone_floats(16000, 0.2), 16000)
+            await gen.flush_segment()
+            await gen.push_pcm(tone_floats(16000, 0.2), 16000)
+            await gen.flush_segment()
+            items = await collect_two_segment_ends(gen)
+            ends = [i for i in items if isinstance(i, AudioSegmentEnd)]
+            assert [e.interrupted for e in ends] == [False, False]
+            assert finished == [(0.2, False), (0.2, False)]
+            assert gen.stats["segments"] == 2
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_pipelined_push_audio_segments_each_get_their_end() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        finished: list = []
+        gen.on(
+            "playback_finished",
+            lambda ev: finished.append((ev.playback_position, ev.interrupted)),
+        )
+        try:
+            for _segment in range(2):
+                pcm = float_to_int16_bytes(tone_floats(16000, 0.2))
+                await gen.push_audio(rtc.AudioFrame(pcm, 16000, 1, 3200))
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await collect_two_segment_ends(gen)
+            ends = [i for i in items if isinstance(i, AudioSegmentEnd)]
+            assert [e.interrupted for e in ends] == [False, False]
+            assert finished == [(0.2, False), (0.2, False)]
+            assert gen.stats["segments"] == 2
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_clear_before_drain_does_not_leak_into_next_segment() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        finished: list = []
+        gen.on(
+            "playback_finished",
+            lambda ev: finished.append((ev.playback_position, ev.interrupted)),
+        )
+        try:
+            await gen.push_pcm(tone_floats(16000, 0.4), 16000)
+            await gen.flush_segment()
+            assert gen.clear() == 0
+            await gen.push_pcm(tone_floats(16000, 0.2), 16000)
+            await gen.flush_segment()
+            items = await collect_two_segment_ends(gen)
+            ends = [i for i in items if isinstance(i, AudioSegmentEnd)]
+            assert [e.interrupted for e in ends] == [True, False]
+            assert finished == [(0.2, False)]
+            assert gen.stats["last_heard_ms"] == 200
+        finally:
+            await gen.aclose()
 
     asyncio.run(scenario())
