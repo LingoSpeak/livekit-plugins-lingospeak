@@ -1165,6 +1165,10 @@ class _CodecAvatarRunner(AvatarRunner):
     def __init__(self, *args, codec: str = "h264", **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._codec_name = codec.lower()
+        # livekit-agents 1.9.2's AvatarRunner sets `_read_audio_task` in
+        # __init__ but start()/aclose() use `_read_audio_atask`, so aclose()
+        # before start() raises AttributeError and masks cancellation.
+        self._read_audio_atask = None
 
     async def _publish_track(self) -> None:
         async with self._lock:

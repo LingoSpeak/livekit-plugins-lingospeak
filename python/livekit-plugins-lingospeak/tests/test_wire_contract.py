@@ -330,6 +330,21 @@ def test_session_start_rejects_a_preset_sender_that_is_not_the_caller(monkeypatc
     asyncio.run(scenario())
 
 
+def test_runner_aclose_without_start_completes_cleanly() -> None:
+    async def scenario() -> None:
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", sender_identity=BOUND
+        )
+        runner, receiver, gen = _make_runner(FakeRoom(), config, engine=FakeEngine())
+        try:
+            await runner.aclose()
+        finally:
+            await receiver.aclose()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_stereo_wire_stream_is_downmixed_to_true_duration() -> None:
     async def scenario() -> None:
         room = FakeRoom()
