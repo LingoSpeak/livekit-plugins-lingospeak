@@ -423,7 +423,7 @@ def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
     """Datastream sender auto-wiring reaches the standalone worker.
 
     The bound agent attaches a sender session to a fake AgentSession; the
-    standalone worker runs the real helper 0.2.11 against the Maria
+    standalone worker runs the real helper 0.2.12 against the Maria
     package (both from the environment, skipped when absent). Emitting
     user/agent state on the sender must land as generator state on the
     worker, and the helper READY payload must report the state cap.
@@ -472,7 +472,7 @@ def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
                 await runner.start()
 
                 engine = generator._engine
-                assert engine.helper_version == "0.2.11"
+                assert engine.helper_version == "0.2.12"
                 assert engine._state_supported
 
                 assert await wait_until(
