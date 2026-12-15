@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -965,3 +966,91 @@ def test_http_renew_stale_epoch_rejected(stub_server):
     assert attempts[0].response_body is not None
     assert attempts[0].response_body["error"]["code"] == "ERR_STALE_FENCE"
     assert stub_server.state.renew_holds(lease_id) == 0
+
+HOSTED_CONTRACT_FIXTURE_DIGEST = "cf8de3d7450c7bbc901f446ec66253959c1a21d497ba95c545cbf301f389e82b"
+
+
+def load_hosted_contract_fixture() -> dict:
+    path = Path(__file__).resolve().parent / "hosted-contract-fixture.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def canonical_json_bytes(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def test_frozen_h0_fixture_digest_and_negative_cases():
+    fixture = load_hosted_contract_fixture()
+    assert hashlib.sha256(canonical_json_bytes(fixture)).hexdigest() == HOSTED_CONTRACT_FIXTURE_DIGEST
+
+    mutated = copy.deepcopy(fixture)
+    mutated["worker_bind"]["canonical_request"]["job_id"] = "job_other"
+    assert hashlib.sha256(canonical_json_bytes(mutated)).hexdigest() != HOSTED_CONTRACT_FIXTURE_DIGEST
+
+    renewal = fixture["renewal"]
+    assert sorted(renewal["canonical_request"]) == sorted(renewal["wire_request_fields"])
+    assert set(renewal["wire_request_fields"]) == RENEW_FIELDS
+    bind = fixture["worker_bind"]["canonical_request"]
+    assert renewal["canonical_request"]["dispatch_job_id"] == bind["dispatch_id"]
+    assert renewal["canonical_request"]["dispatch_job_id"] != bind["job_id"]
+    assert renewal["canonical_request"]["expected_expires_at_ms"] == (
+        fixture["worker_bind"]["claim_response_example"]["lease"]["expires_at_unix_ms"]
+    )
+    assert fixture["interval_wire"]["fields"] == [
+        "lease_id",
+        "epoch",
+        "fence",
+        "seq",
+        "served_ms",
+        "speaking_ms",
+        "worker_id",
+        "room",
+        "dispatch_job_id",
+        "rate_revision",
+        "occurred_at_ms",
+        "monotonic_ms",
+        "final",
+    ]
+    assert set(fixture["interval_wire"]["fields"]) == INTERVAL_FIELDS
+
+
+def test_frozen_h0_renewal_bytes_match_reporter_wire(stub_server):
+    fixture = load_hosted_contract_fixture()
+    claim_lease = dict(fixture["worker_bind"]["claim_response_example"]["lease"])
+    stub_server.state.register_lease(claim_lease)
+    reporter = make_reporter(stub_server)
+    lease = HostedLease.from_dict(claim_lease)
+
+    async def scenario() -> None:
+        renewed = await reporter.renew(
+            lease,
+            expected_expires_at_ms=fixture["renewal"]["canonical_request"][
+                "expected_expires_at_ms"
+            ],
+            remaining_s=30.0,
+        )
+        assert renewed is not None
+        assert renewed.expires_at_unix_ms == (
+            claim_lease["expires_at_unix_ms"] + RENEW_EXTENSION_MS
+        )
+
+    asyncio.run(scenario())
+
+    attempts = stub_server.state.renew_attempts(claim_lease["lease_id"])
+    assert len(attempts) == 1
+    expected_body = canonical_json_bytes(fixture["renewal"]["canonical_request"])
+    assert attempts[0].raw_body == expected_body
+    assert hashlib.sha256(attempts[0].raw_body).hexdigest() == hashlib.sha256(
+        expected_body
+    ).hexdigest()
+    key = _header_value(attempts[0].headers, "Idempotency-Key")
+    assert key == fixture["renewal"]["key_template"].replace(
+        "<lease_id>", claim_lease["lease_id"]
+    ).replace("<epoch>", str(claim_lease["epoch"])).replace(
+        "<fence>", str(claim_lease["fence"])
+    ).replace(
+        "<expected_expires_at_ms>", str(claim_lease["expires_at_unix_ms"])
+    )
+    assert stub_server.state.renew_holds(claim_lease["lease_id"]) == 1

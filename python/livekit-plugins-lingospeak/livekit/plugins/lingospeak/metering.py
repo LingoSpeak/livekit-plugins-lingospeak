@@ -957,10 +957,35 @@ class HttpServiceReporter:
                             status,
                         )
                     else:
-                        self._renew_cache_key = cache_key
-                        self._renew_cached_lease = renewed_lease
-                        self._renew_cached_reason = None
-                        return renewed_lease
+                        bindings_match = all(
+                            not getattr(renewed_lease, field)
+                            or not getattr(lease, field)
+                            or getattr(renewed_lease, field) == getattr(lease, field)
+                            for field in (
+                                "worker_id",
+                                "room",
+                                "dispatch_job_id",
+                                "rate_revision",
+                            )
+                        )
+                        advances = (
+                            renewed_lease.lease_id == lease.lease_id
+                            and renewed_lease.epoch == lease.epoch
+                            and renewed_lease.fence >= lease.fence
+                            and _is_int(renewed_lease.expires_at_unix_ms)
+                            and int(renewed_lease.expires_at_unix_ms) > expected
+                            and bindings_match
+                        )
+                        if advances:
+                            self._renew_cache_key = cache_key
+                            self._renew_cached_lease = renewed_lease
+                            self._renew_cached_reason = None
+                            return renewed_lease
+                        log.warning(
+                            "hosted renew non-advancing ack lease_id=%s status=%s",
+                            lease.lease_id,
+                            status,
+                        )
                 elif status == 409:
                     reason = _stop_reason_from_body(response_body)
                     self._renew_cache_key = cache_key

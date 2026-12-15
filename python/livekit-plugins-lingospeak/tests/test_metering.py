@@ -946,23 +946,17 @@ def test_metering_session_duplicate_ack_keeps_guard_running():
     asyncio.run(scenario())
 
 
-def test_http_renew_merges_partial_body_and_sends_expected_request():
+def test_http_renew_partial_body_without_advancing_expiry_is_not_accepted():
     async def scenario() -> None:
         transport = FakeTransport()
         transport.script = [(200, json.dumps({"stop_after_ms": 12345, "fence": 7}).encode("utf-8"))]
-        reporter = HttpServiceReporter("https://api.test/", "token", transport=transport, sleep=FakeSleep())
+        sleep = FakeSleep()
+        reporter = HttpServiceReporter("https://api.test/", "token", transport=transport, sleep=sleep)
         lease = make_lease(expires_at_unix_ms=1700000060000)
-        renewed = await reporter.renew(lease)
-        assert renewed is not None
-        assert renewed.lease_id == "lease-1"
-        assert renewed.epoch == 1
-        assert renewed.fence == 7
-        assert renewed.stop_after_ms == 12345
-        assert renewed.expires_at_unix_ms == 1700000060000
-        assert renewed.room == "room-1"
-        assert renewed.session_id == "session-1"
-        assert renewed.worker_id == "worker-1"
-        assert len(transport.renew_calls()) == 1
+        assert await reporter.renew(lease, remaining_s=30.0, clock=FakeClock().monotonic) is None
+        assert len(transport.renew_calls()) == 3
+        assert len({call[3] for call in transport.renew_calls()}) == 1
+        assert sleep.delays == [0.25, 0.5]
         method, url, headers, body, status = transport.renew_calls()[0]
         assert method == "POST"
         assert url == "https://api.test/v1/service/hosted/renew"
@@ -1497,6 +1491,138 @@ def test_http_renew_missing_expected_expiry_fails_loud_without_io():
             await reporter.renew(make_lease())
         assert raised.value.reason is StopReason.STOPPED
         assert transport.calls == []
+
+    asyncio.run(scenario())
+
+
+def test_http_renew_stale_ack_is_not_cached_and_retries_identical_bytes():
+    async def scenario() -> None:
+        valid = json.dumps(
+            {"expires_at_unix_ms": 1700000075000, "stop_after_ms": 75000}
+        ).encode("utf-8")
+        for stale_body in (
+            json.dumps({"expires_at_unix_ms": 1700000060000, "stop_after_ms": 60000}).encode("utf-8"),
+            json.dumps(
+                {
+                    "lease_id": "lease-other",
+                    "expires_at_unix_ms": 1700000075000,
+                    "stop_after_ms": 75000,
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "epoch": 2,
+                    "expires_at_unix_ms": 1700000075000,
+                    "stop_after_ms": 75000,
+                }
+            ).encode("utf-8"),
+            json.dumps(
+                {
+                    "room": "room-other",
+                    "expires_at_unix_ms": 1700000075000,
+                    "stop_after_ms": 75000,
+                }
+            ).encode("utf-8"),
+        ):
+            transport = FakeTransport()
+            transport.script = [(200, stale_body), (200, valid)]
+            reporter = HttpServiceReporter(
+                "https://api.test", "token", transport=transport, sleep=FakeSleep()
+            )
+            lease = make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000)
+            renewed = await reporter.renew(lease, remaining_s=30.0, clock=FakeClock().monotonic)
+            assert renewed is not None
+            assert renewed.expires_at_unix_ms == 1700000075000
+            calls = transport.renew_calls()
+            assert len(calls) == 2
+            assert calls[0][3] == calls[1][3]
+            again = await reporter.renew(lease, remaining_s=30.0, clock=FakeClock().monotonic)
+            assert again is renewed
+            assert len(transport.renew_calls()) == 2
+
+    asyncio.run(scenario())
+
+
+def test_http_renew_zero_budget_sends_nothing():
+    async def scenario() -> None:
+        for remaining_s in (0.0, -5.0):
+            transport = FakeTransport()
+            reporter = HttpServiceReporter(
+                "https://api.test", "token", transport=transport, sleep=FakeSleep()
+            )
+            lease = make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000)
+            assert await reporter.renew(lease, remaining_s=remaining_s, clock=FakeClock().monotonic) is None
+            assert transport.calls == []
+
+    asyncio.run(scenario())
+
+
+def test_watchdog_is_only_renew_caller_and_passes_remaining_budget():
+    async def scenario() -> None:
+        clock = FakeClock(mono=1000.0, wall_s=1700000000.0)
+        renew_calls: list[dict] = []
+
+        class CountingReporter:
+            async def report(self, interval):
+                return ReportOutcome(status="ack")
+
+            async def renew(self, lease, *, expected_expires_at_ms=None, remaining_s=None, clock=None):
+                renew_calls.append(
+                    {
+                        "expected_expires_at_ms": expected_expires_at_ms,
+                        "remaining_s": remaining_s,
+                        "clock": clock,
+                    }
+                )
+                return HostedLease.from_dict(
+                    {
+                        "lease_id": lease.lease_id,
+                        "epoch": lease.epoch,
+                        "fence": lease.fence,
+                        "room": lease.room,
+                        "session_id": lease.session_id,
+                        "worker_id": lease.worker_id,
+                        "dispatch_job_id": lease.dispatch_job_id,
+                        "rate_revision": lease.rate_revision,
+                        "expires_at_unix_ms": int(expected_expires_at_ms) + 15000,
+                        "stop_after_ms": 15000,
+                    }
+                )
+
+        guard = LeaseGuard(
+            make_lease(expires_at_unix_ms=1700000060000, stop_after_ms=60000),
+            enabled=True,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+        )
+        session = MeteringSession(
+            guard,
+            CountingReporter(),
+            report_interval_s=0.2,
+            frame_s=0.04,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            poll_s=0.01,
+            renew_before_s=3.0,
+            drain_timeout_s=0.5,
+        )
+        await session.start()
+        try:
+            for _ in range(5):
+                assert session.record_frame(speech=True, idle=False) is True
+            await asyncio.sleep(0.15)
+            assert renew_calls == []
+            clock.advance(58.0)
+            await wait_until(lambda: len(renew_calls) == 1)
+            call = renew_calls[0]
+            assert call["expected_expires_at_ms"] == 1700000060000
+            assert call["remaining_s"] == pytest.approx(2.0)
+            assert call["clock"] == clock.monotonic
+            assert guard.expected_expires_at_ms == 1700000075000
+            await asyncio.sleep(0.1)
+            assert len(renew_calls) == 1
+        finally:
+            await session.aclose(final=False)
 
     asyncio.run(scenario())
 
