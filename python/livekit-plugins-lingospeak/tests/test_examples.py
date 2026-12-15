@@ -28,12 +28,18 @@ from examples.pcm_sources import (
     speak_wav,
     watch_playback,
 )
-from examples.wire_sender import interrupt_reply, stream_reply
+from examples.wire_sender import (
+    interrupt_reply,
+    register_playback_handlers,
+    stream_reply,
+)
 from livekit.plugins.lingospeak import (
     AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE,
     AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE,
     AUDIO_STREAM_TOPIC,
     RPC_CLEAR_BUFFER,
+    RPC_PLAYBACK_FINISHED,
+    RPC_PLAYBACK_STARTED,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
 )
@@ -231,6 +237,28 @@ class FakeSenderParticipant:
         return handler(
             SimpleNamespace(caller_identity=self.identity, payload=payload)
         )
+
+
+def test_register_playback_handlers_registers_both_rpc_methods() -> None:
+    room = FakeRoom()
+    calls: list[str] = []
+
+    def on_started(data) -> str:
+        calls.append("started")
+        return "ok"
+
+    def on_finished(data) -> str:
+        calls.append("finished")
+        return "ok"
+
+    register_playback_handlers(room, on_started, on_finished)
+    handlers = room.local_participant.rpc_handlers
+    assert set(handlers) == {RPC_PLAYBACK_STARTED, RPC_PLAYBACK_FINISHED}
+    assert handlers[RPC_PLAYBACK_STARTED] is on_started
+    assert handlers[RPC_PLAYBACK_FINISHED] is on_finished
+    assert handlers[RPC_PLAYBACK_STARTED](SimpleNamespace(payload="")) == "ok"
+    assert handlers[RPC_PLAYBACK_FINISHED](SimpleNamespace(payload="{}")) == "ok"
+    assert calls == ["started", "finished"]
 
 
 def test_stream_reply_and_interrupt_reply_on_the_wire_contract() -> None:

@@ -305,6 +305,29 @@ The contract names are exported from the package
 `AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE`, `RPC_CLEAR_BUFFER`,
 `RPC_PLAYBACK_STARTED`, `RPC_PLAYBACK_FINISHED`, `RPC_SET_STATE`).
 
+### Server-started avatar (REST)
+
+A server can start a session with one call and hand the joining
+material to the customer, with no Agents framework on the customer side:
+
+1. Create the session from your server with your API key
+   (`POST /v1/avatar-sessions`, with an `Idempotency-Key` header and a
+   body carrying `install_id`, `avatar_id`, the selected avatar kind, and
+   `sdk` (`name`, `version`, `platform`, `os_version`)). The response
+   carries the room name, the room URL, and a sender token for the
+   bound sender identity. The worker token and lease material never
+   reach the customer.
+2. Join the room with that sender token. The sender grant set is
+   `canPublishData` true, track publish false, and subscribe false, so
+   the sender publishes and subscribes to no tracks and rides the data
+   channel only.
+3. Register both playback handlers (`lk.playback_started` and
+   `lk.playback_finished`) before streaming, then stream each reply to
+   destination identity `lingospeak-avatar` following the wire
+   contract above.
+4. End the session with `POST /v1/sessions/{id}/end` (body carrying
+   `install_id`) when the conversation is over.
+
 ## Behavior
 
 - Incoming segments are fed to the renderer in 40 ms chunks at the segment's own

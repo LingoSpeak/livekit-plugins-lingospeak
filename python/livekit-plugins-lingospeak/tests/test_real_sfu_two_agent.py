@@ -29,11 +29,14 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
 from array import array
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 from livekit import rtc
@@ -46,8 +49,13 @@ from livekit.plugins.lingospeak import (
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
 )
-from livekit.plugins.lingospeak.avatar import _make_runner
+from livekit.plugins.lingospeak.avatar import FRAME_SECONDS, _make_runner
 from livekit.plugins.lingospeak._resample import float_to_int16_bytes
+from examples.wire_sender import (
+    interrupt_reply,
+    register_playback_handlers,
+    stream_reply,
+)
 from test_listening_state import FakeAgentSession
 from test_unit import FakeEngine
 
@@ -58,6 +66,9 @@ OTHER_RATE = 24000
 OTHER_SECONDS = 1.0
 BOUND_RATE = 16000
 BOUND_SECONDS = 0.4
+REST_BOUND = "snd_restbound"
+REST_OTHER = "snd_restother"
+REST_VIEWER = "viewer-rest"
 
 
 def server_binary() -> str | None:
@@ -410,6 +421,293 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
                 assert_no_secrets(
                     list(bound_room.remote_participants.values()),
                     [api_key, api_secret, bound_token, avatar_token],
+                )
+            finally:
+                await counter.close()
+                if runner is not None:
+                    await runner.aclose()
+                if generator is not None:
+                    await generator.aclose()
+                for room in rooms:
+                    if room.isconnected():
+                        await room.disconnect()
+                stop_server(process)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(server_binary() is None, reason="no livekit-server binary present")
+def test_rest_sender_token_drives_avatar_on_real_sfu():
+    """A publish-data-only sender token drives the avatar on a real SFU.
+
+    P4.3 S1 (issue 69): the least-privilege REST sender grant set
+    (`canSubscribe` false, `canPublish` false, `canPublishData` true)
+    must stream the frozen byte-stream contract with no Agents
+    framework and no track publish or subscribe. Playback RPCs ride
+    the data channel, so the bound sender still receives them and its
+    clear still lands, with subscribe off. A separate subscribing
+    viewer carries the track-level assertions.
+    An unbound sender with identical grants is ignored; the bound sender
+    gets playback notifications and can interrupt its own segment.
+    """
+
+    async def scenario() -> None:
+        binary = server_binary()
+        assert binary is not None
+        with tempfile.TemporaryDirectory(prefix="lingospeak-rest-sfu-") as tmp:
+            process, url, api_key, api_secret = await _start_server(binary, Path(tmp))
+            rooms: list[rtc.Room] = []
+            runner = None
+            generator = None
+            counter = TrackCounter()
+            try:
+                room_name = f"real-sfu-rest-{secrets.token_hex(4)}"
+                sender_grants = {
+                    "can_publish": False,
+                    "can_subscribe": False,
+                    "can_publish_data": True,
+                }
+
+                bound_room = rtc.Room()
+                bound_token = mint_token(
+                    api_key, api_secret, REST_BOUND, room_name, **sender_grants
+                )
+                await bound_room.connect(url, bound_token)
+                rooms.append(bound_room)
+
+                other_room = rtc.Room()
+                other_token = mint_token(
+                    api_key, api_secret, REST_OTHER, room_name, **sender_grants
+                )
+                await other_room.connect(url, other_token)
+                rooms.append(other_room)
+
+                viewer_room = rtc.Room()
+                viewer_room.on("track_subscribed", counter.on_track_subscribed)
+                viewer_token = mint_token(
+                    api_key, api_secret, REST_VIEWER, room_name,
+                    can_publish=False, can_subscribe=True, can_publish_data=True,
+                )
+                await viewer_room.connect(url, viewer_token)
+                rooms.append(viewer_room)
+
+                for token in (bound_token, other_token):
+                    grants = decode_grants(token)
+                    assert grants["roomJoin"] is True
+                    assert grants["canSubscribe"] is False
+                    assert grants["canPublish"] is False
+                    assert grants["canPublishData"] is True
+
+                events: dict[str, list[tuple[str, object]]] = {
+                    REST_BOUND: [],
+                    REST_OTHER: [],
+                }
+
+                def make_handlers(identity: str):
+                    def on_started(data):
+                        events[identity].append(("started", data.caller_identity))
+                        return "ok"
+
+                    def on_finished(data):
+                        payload = json.loads(data.payload) if data.payload else {}
+                        events[identity].append(("finished", payload))
+                        return "ok"
+
+                    return on_started, on_finished
+
+                bound_started, bound_finished = make_handlers(REST_BOUND)
+                register_playback_handlers(bound_room, bound_started, bound_finished)
+                other_started, other_finished = make_handlers(REST_OTHER)
+                register_playback_handlers(other_room, other_started, other_finished)
+
+                avatar_token = mint_token(
+                    api_key, api_secret, AVATAR, room_name,
+                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                )
+                engine = RecordingEngine()
+                config = LingospeakAvatarConfig(
+                    avatar_package="unused", identity=AVATAR, sender_identity=REST_BOUND
+                )
+                avatar_room = rtc.Room()
+                await avatar_room.connect(url, avatar_token)
+                rooms.append(avatar_room)
+                runner, _receiver, generator = _make_runner(avatar_room, config, engine=engine)
+                await runner.start()
+
+                assert await wait_until(
+                    lambda: AVATAR in viewer_room.remote_participants
+                    and len(viewer_room.remote_participants[AVATAR].track_publications) > 0,
+                    20,
+                    "avatar publications visible to the subscribing viewer",
+                )
+                assert bound_room.local_participant.track_publications == {}
+                assert other_room.local_participant.track_publications == {}
+
+                pcm = float_to_int16_bytes(tone(BOUND_RATE, BOUND_SECONDS))
+                chunks = [pcm[i:i + 3200] for i in range(0, len(pcm), 3200)]
+
+                async def byte_chunks():
+                    for chunk in chunks:
+                        yield chunk
+
+                await stream_reply(
+                    other_room,
+                    byte_chunks(),
+                    sample_rate=BOUND_RATE,
+                    destination_identity=AVATAR,
+                )
+                rejected = await interrupt_reply(
+                    other_room, destination_identity=AVATAR
+                )
+                assert rejected == "reject"
+                assert events[REST_OTHER] == []
+                assert engine.interrupts == 0
+
+                await stream_reply(
+                    bound_room,
+                    byte_chunks(),
+                    sample_rate=BOUND_RATE,
+                    destination_identity=AVATAR,
+                )
+                assert await wait_until(
+                    lambda: len(
+                        [e for e in events[REST_BOUND] if e[0] == "finished"]
+                    )
+                    == 1,
+                    20,
+                    "playback_finished for the bound sender segment",
+                )
+                assert events[REST_BOUND][0] == ("started", AVATAR)
+                finished_payload = events[REST_BOUND][1][1]
+                assert finished_payload["interrupted"] is False
+                assert events[REST_OTHER] == []
+                assert sum(count for count, _rate in engine.feeds) == int(
+                    BOUND_RATE * BOUND_SECONDS
+                )
+                assert {rate for _count, rate in engine.feeds} == {BOUND_RATE}
+                assert generator.stats["segments"] == 1
+                assert await wait_until(
+                    lambda: counter.video_frames > 0
+                    and counter.loud_audio_samples
+                    >= int(48000 * BOUND_SECONDS * 0.5),
+                    20,
+                    "avatar audio and video received by the subscribing viewer",
+                )
+                assert any("H264" in codec for codec in counter.codecs)
+                assert events[REST_OTHER] == []
+
+                queue: asyncio.Queue = asyncio.Queue()
+
+                async def queued_chunks():
+                    while True:
+                        chunk = await queue.get()
+                        if chunk is None:
+                            return
+                        yield chunk
+
+                stream_task = asyncio.create_task(
+                    stream_reply(
+                        bound_room,
+                        queued_chunks(),
+                        sample_rate=BOUND_RATE,
+                        destination_identity=AVATAR,
+                    )
+                )
+                feeds_before = sum(count for count, _rate in engine.feeds)
+                audio_before = generator.stats["audio_frames_yielded"]
+                for chunk in chunks:
+                    await queue.put(chunk)
+                # Wait until every sample of this segment has been fed,
+                # not just the first piece: chunks still in transit or in
+                # the receiver buffer at clear time would otherwise be
+                # pushed after the interrupt, open a fresh segment, and
+                # emit a stray playback_started after playback_finished.
+                assert await wait_until(
+                    lambda: sum(count for count, _rate in engine.feeds)
+                    == feeds_before + int(BOUND_RATE * BOUND_SECONDS),
+                    20,
+                    "second segment samples reached the engine",
+                )
+                # Also wait until the iterator has yielded this
+                # segment's audio frames: a speech frame already popped
+                # and pacing when the clear lands is yielded after it,
+                # and the runner then emits a stray playback_started
+                # after playback_finished. RecordingEngine holds the
+                # final frame back until the tail flush, so mid-segment
+                # at most expected - 1 frames are yielded; the held
+                # frame is dropped by the engine interrupt, never
+                # yielded. Reaching expected - 1 therefore means no
+                # speech frame is in flight at the clear.
+                assert await wait_until(
+                    lambda: generator.stats["audio_frames_yielded"]
+                    >= audio_before + round(BOUND_SECONDS / FRAME_SECONDS) - 1,
+                    20,
+                    "second segment audio frames yielded",
+                )
+                interrupts_before = engine.interrupts
+                unbound_rejected = await interrupt_reply(
+                    other_room, destination_identity=AVATAR
+                )
+                assert unbound_rejected == "reject"
+                assert engine.interrupts == interrupts_before
+                assert events[REST_OTHER] == []
+                assert [kind for kind, _payload in events[REST_BOUND]] == [
+                    "started",
+                    "finished",
+                    "started",
+                ]
+                accepted = await interrupt_reply(
+                    bound_room, destination_identity=AVATAR
+                )
+                assert accepted == "ok"
+                await queue.put(None)
+                await stream_task
+                assert await wait_until(
+                    lambda: len(
+                        [e for e in events[REST_BOUND] if e[0] == "finished"]
+                    )
+                    == 2,
+                    20,
+                    "interrupted playback_finished for the bound sender",
+                )
+                assert events[REST_BOUND][2] == ("started", AVATAR)
+                assert events[REST_BOUND][3][1]["interrupted"] is True
+                assert [kind for kind, _payload in events[REST_BOUND]] == [
+                    "started",
+                    "finished",
+                    "started",
+                    "finished",
+                ]
+                # The finished RPC is emitted by the generator iterator
+                # from the synchronous _interrupt_local state, while the
+                # segment-end engine interrupt runs on the engine executor
+                # after the receiver's interrupted end. The RPC therefore
+                # does not order the second interrupt, so wait for the
+                # exact count instead of reading it at RPC arrival.
+                assert await wait_until(
+                    lambda: engine.interrupts == interrupts_before + 2,
+                    20,
+                    "both bound-clear engine interrupts landed",
+                )
+                assert engine.interrupts == interrupts_before + 2
+                assert events[REST_OTHER] == []
+
+                assert_no_secrets(
+                    list(bound_room.remote_participants.values())
+                    + [
+                        bound_room.local_participant,
+                        other_room.local_participant,
+                        viewer_room.local_participant,
+                        avatar_room.local_participant,
+                    ],
+                    [
+                        api_key,
+                        api_secret,
+                        bound_token,
+                        other_token,
+                        viewer_token,
+                        avatar_token,
+                    ],
                 )
             finally:
                 await counter.close()
