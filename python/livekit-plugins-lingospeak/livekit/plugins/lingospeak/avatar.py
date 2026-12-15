@@ -1285,9 +1285,10 @@ def _make_runner(
 class LingospeakAvatarSession(_BaseAvatarSession):
     """An in-process avatar session: the worker joining the agent's room as its own participant.
 
-    Construct a `AgentSession` with `session.create_audio_output(room)` as its audio
-    output, connect the agent's room, then `await session.start(agent_session, room=room)`
-    and `await session.wait_for_join()`. Starting opens a second room connection for the
+    Set this session as the `AgentSession` audio output with
+    `create_audio_output(room)`, connect the agent's room, then
+    `await start(agent_session, room=room)` and `await wait_for_join()`.
+    Starting opens a second room connection for the
     avatar worker with the config's url/token (never minted here), receives the agent's
     TTS segments over the data stream on that connection, and publishes the avatar tracks
     from it. Call `aclose` (registered as a job shutdown callback when inside a job) to

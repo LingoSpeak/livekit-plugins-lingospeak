@@ -110,7 +110,10 @@ def mint_avatar_token(room_name: str) -> str:
 ```
 
 `livekit-api` provides `AccessToken` and `VideoGrants`
-(`pip install livekit-api`). The room URL and token come from
+(`pip install livekit-api`). The minted identity above is the default
+`lingospeak-avatar`; if you set a custom `LingospeakAvatarConfig.identity`,
+mint the token with that same identity, or senders will address a
+participant that never joins. The room URL and token come from
 `LingospeakAvatarConfig(url=..., token=...)` or the `LIVEKIT_URL` and
 `LIVEKIT_TOKEN` environment names. The avatar package path comes from
 `LingospeakAvatarConfig(avatar_package=...)` or `LINGOSPEAK_AVATAR_PACKAGE`;
@@ -254,8 +257,9 @@ than fed without bound.
 
 Runnable versions of every sample on the
 [Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)
-live in [`examples/`](examples/) in this package and run in
-`tests/test_examples.py` against the fake-room harness.
+live in [`examples/`](https://github.com/LingoSpeak/livekit-plugins-lingospeak/tree/main/python/livekit-plugins-lingospeak/examples)
+in this package and run in `tests/test_examples.py` against the fake-room
+harness.
 
 ## Standalone-worker audio wire contract
 
@@ -313,6 +317,11 @@ The contract names are exported from the package
 - `clear()` (on the generator, session, or worker) interrupts the same way
   and returns the heard milliseconds of the interrupted segment: speech
   frames already yielded, 40 ms each. It returns 0 with no segment active.
+  The four interruption names are distinct entry points to the same act:
+  the framework runner hook `clear_buffer()` (returns nothing), the
+  public `clear()` above (returns heard milliseconds), the wire RPC
+  `lk.clear_buffer` from the bound sender, and the `interrupt_now`
+  example wrapper around `clear()`.
 - Avatar state: `set_state("idle" | "listening" | "thinking")` tells the
   avatar whether the user is speaking, the agent is thinking, or neither.
   In Agents mode `AvatarSession.start()` wires it automatically from the
