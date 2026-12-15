@@ -1368,7 +1368,12 @@ class _CodecAvatarRunner(AvatarRunner):
         self._read_audio_atask = None
         self._held_video_frames: deque = deque()
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
-        self._debug_forward_counts: dict[str, int] = {}
+        self._debug_forward_counts: dict[str, int] = {
+            "video_received": 0,
+            "video_pushed": 0,
+            "video_flushed": 0,
+            "video_dropped_held": 0,
+        }
 
     async def _forward_video(self) -> None:
         """The framework forwarding loop, with video held behind its audio.
@@ -1450,7 +1455,7 @@ class _CodecAvatarRunner(AvatarRunner):
                 "video_flushed": 0,
                 "video_dropped_held": 0,
             }
-        counts[key] += delta
+        counts[key] = counts.get(key, 0) + delta
 
     def _on_clear_buffer(self) -> None:
         """Drops held video with the stale queue, then the framework step."""
