@@ -25,9 +25,18 @@ async def speak_pcm(
     *,
     num_channels: int = 1,
 ) -> None:
-    """Pushes each chunk as soon as it exists, then flushes the segment."""
-    async for chunk in chunks:
-        await avatar.push_pcm(chunk, sample_rate, num_channels=num_channels)
+    """Pushes each chunk as soon as it exists, then flushes the segment.
+
+    If the chunk iterable (or a push) raises mid-reply, the segment is
+    interrupted with `clear()` before the error propagates, so it never
+    dangles open into the next reply.
+    """
+    try:
+        async for chunk in chunks:
+            await avatar.push_pcm(chunk, sample_rate, num_channels=num_channels)
+    except BaseException:
+        avatar.clear()
+        raise
     await avatar.flush_segment()
 
 
@@ -37,15 +46,19 @@ async def speak_wav(avatar: Any, path: str | Path) -> None:
         if wav.getsampwidth() != 2:
             raise ValueError("WAV files must be 16-bit PCM (sample width 2)")
         frames_per_chunk = max(1, wav.getframerate() // 10)
-        while True:
-            data = wav.readframes(frames_per_chunk)
-            if not data:
-                break
-            await avatar.push_pcm(
-                data,
-                wav.getframerate(),
-                num_channels=wav.getnchannels(),
-            )
+        try:
+            while True:
+                data = wav.readframes(frames_per_chunk)
+                if not data:
+                    break
+                await avatar.push_pcm(
+                    data,
+                    wav.getframerate(),
+                    num_channels=wav.getnchannels(),
+                )
+        except BaseException:
+            avatar.clear()
+            raise
     await avatar.flush_segment()
 
 
@@ -59,9 +72,16 @@ async def speak_reply(
     Your microphone audio never goes to the avatar. Your pipeline hears the
     person, transcribes, decides the reply, synthesizes it, and only the
     synthesized reply PCM reaches this function.
+
+    If the iterable (or a push) raises mid-reply, the segment is
+    interrupted with `clear()` before the error propagates.
     """
-    async for chunk in tts_chunks:
-        await avatar.push_pcm(chunk, sample_rate)
+    try:
+        async for chunk in tts_chunks:
+            await avatar.push_pcm(chunk, sample_rate)
+    except BaseException:
+        avatar.clear()
+        raise
     await avatar.flush_segment()
 
 
