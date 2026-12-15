@@ -1085,7 +1085,14 @@ def test_frozen_h0_renewal_bytes_match_reporter_wire(stub_server):
     fixture = load_hosted_contract_fixture()
     claim_lease = dict(fixture["worker_bind"]["claim_response_example"]["lease"])
     stub_server.state.register_lease(claim_lease)
-    reporter = make_reporter(stub_server)
+    reporter = HttpServiceReporter(
+        stub_server.base_url,
+        TEST_TOKEN,
+        timeout_s=2.0,
+        max_attempts=3,
+        backoff_s=0.05,
+        report_key=fixture["worker_bind"]["claim_response_example"]["report_key"],
+    )
     lease = HostedLease.from_dict(claim_lease)
 
     async def scenario() -> None:
@@ -1111,6 +1118,9 @@ def test_frozen_h0_renewal_bytes_match_reporter_wire(stub_server):
         expected_body
     ).hexdigest()
     key = _header_value(attempts[0].headers, "Idempotency-Key")
+    assert _header_value(attempts[0].headers, "X-Lingospeak-Signature") == (
+        "v1=04c0bae0149f2825fe44ffc173aaff633f04f1e0c04b5c4ab55ae792e605b5de"
+    )
     assert key == fixture["renewal"]["key_template"].replace(
         "<lease_id>", claim_lease["lease_id"]
     ).replace("<epoch>", str(claim_lease["epoch"])).replace(

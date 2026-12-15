@@ -656,6 +656,47 @@ def test_http_report_ack_headers_body_and_idempotency():
     asyncio.run(scenario())
 
 
+def test_http_reporter_signs_interval_and_renew_when_report_key_present():
+    import base64 as _b64
+    import hashlib as _hashlib
+    import hmac as _hmac
+
+    key_b64 = _b64.b64encode(bytes(range(32))).decode("ascii")
+
+    async def scenario() -> None:
+        transport = FakeTransport()
+        reporter = HttpServiceReporter(
+            "https://api.test", "token", transport=transport, sleep=FakeSleep(), report_key=key_b64
+        )
+        outcome = await reporter.report(make_interval(seq=3))
+        assert outcome.status == "ack"
+        _m, _u, headers, body, _s = transport.calls[0]
+        expected = "v1=" + _hmac.new(bytes(range(32)), body, _hashlib.sha256).hexdigest()
+        assert headers["X-Lingospeak-Signature"] == expected
+        lease = make_lease(expires_at_unix_ms=1700000060000)
+        await reporter.renew(lease, remaining_s=30.0, clock=FakeClock().monotonic)
+        _m, _u, renew_headers, renew_body, _s = transport.calls[-1]
+        expected_renew = "v1=" + _hmac.new(bytes(range(32)), renew_body, _hashlib.sha256).hexdigest()
+        assert renew_headers["X-Lingospeak-Signature"] == expected_renew
+
+    asyncio.run(scenario())
+
+
+def test_http_reporter_omits_signature_without_key_and_rejects_bad_key():
+    async def scenario() -> None:
+        transport = FakeTransport()
+        reporter = HttpServiceReporter("https://api.test", "token", transport=transport, sleep=FakeSleep())
+        await reporter.report(make_interval())
+        assert "X-Lingospeak-Signature" not in transport.calls[0][2]
+
+    asyncio.run(scenario())
+    try:
+        HttpServiceReporter("https://api.test", "token", report_key="not base64!!")
+        raise AssertionError("invalid report_key must be refused")
+    except ValueError:
+        pass
+
+
 def test_http_reporter_sends_product_user_agent_on_report_and_renew():
     expected = f"livekit-plugins-lingospeak/{__version__} (+https://lingospeak.ai)"
 
