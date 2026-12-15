@@ -64,6 +64,7 @@ FORBIDDEN_PYTHON_TOP_LEVELS = {
     "deepspeech",
     "elevenlabs",
     "faster_whisper",
+    "google",
     "groq",
     "kokoro",
     "kokoro_onnx",
@@ -96,6 +97,9 @@ FORBIDDEN_PYPI_NAMES = {
     "deepspeech",
     "elevenlabs",
     "faster-whisper",
+    "google-cloud-speech",
+    "google-cloud-texttospeech",
+    "google-generativeai",
     "groq",
     "kokoro",
     "kokoro-onnx",
@@ -158,8 +162,8 @@ FORBIDDEN_NODE_PREFIXES = (
     "@cartesia/",
     "@deepgram/",
     "@elevenlabs/",
-    "@google-cloud/speech",
-    "@google-cloud/text-to-speech",
+    "@google-cloud/",
+    "@google/",
     "@livekit/agents-plugin-",
     "@mistralai/",
     "@speechmatics/",
@@ -565,3 +569,91 @@ def test_exempt_paths_are_explicit() -> None:
     for path in python_product_files() + node_product_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
         assert not any(rel == exempt or rel.startswith(exempt + "/") for exempt in EXEMPT_PATHS), rel
+
+
+def test_python_module_classifier_flags_providers() -> None:
+    flagged = [
+        "anthropic",
+        "anthropic.resources.messages",
+        "cohere",
+        "groq",
+        "mistralai.client",
+        "openai",
+        "assemblyai",
+        "deepgram",
+        "elevenlabs",
+        "cartesia",
+        "google.genai",
+        "google.cloud.aiplatform",
+        "google.cloud.speech_v2",
+        "onnxruntime",
+        "livekit.plugins.openai",
+        "livekit.plugins.google",
+        "livekit.plugins.anthropic",
+    ]
+    for module in flagged:
+        assert forbidden_python_module(module), module
+
+
+def test_python_module_classifier_allows_product_and_framework() -> None:
+    allowed = [
+        "livekit.plugins.lingospeak",
+        "livekit.plugins.lingospeak.avatar",
+        "livekit.plugins.lingospeak._engine",
+        "livekit.agents",
+        "livekit.agents.voice.avatar",
+        "livekit.rtc",
+        "asyncio",
+        "numpy",
+        "websockets",
+    ]
+    for module in allowed:
+        assert forbidden_python_module(module) is None, module
+
+
+def test_python_dependency_classifier_cases() -> None:
+    assert forbidden_python_dependency("anthropic>=0.40")
+    assert forbidden_python_dependency("livekit-plugins-openai")
+    assert forbidden_python_dependency("livekit-agents[google]")
+    assert forbidden_python_dependency("livekit-agents[anthropic,openai]")
+    assert forbidden_python_dependency("google-generativeai")
+    assert forbidden_python_dependency("google-cloud-speech>=2")
+    assert forbidden_python_dependency("onnxruntime-gpu")
+    assert forbidden_python_dependency("livekit-agents[silero]")
+
+    assert forbidden_python_dependency("livekit-plugins-lingospeak") is None
+    assert forbidden_python_dependency("livekit-agents==1.9.2") is None
+    assert forbidden_python_dependency("numpy>=2") is None
+
+
+def test_node_specifier_classifier_cases() -> None:
+    inside = NODE_PRODUCT_ROOT / "avatar-session.ts"
+    flagged = [
+        "@anthropic-ai/sdk",
+        "@google/genai",
+        "@google-cloud/aiplatform",
+        "@google-cloud/speech",
+        "@livekit/agents-plugin-openai",
+        "@mistralai/mistralai",
+        "groq-sdk",
+        "cohere-ai",
+        "openai",
+        "onnxruntime-node",
+        "kokoro-js",
+    ]
+    for specifier in flagged:
+        assert forbidden_node_specifier(specifier, inside), specifier
+
+    allowed = [
+        "@livekit/agents",
+        "@livekit/rtc-node",
+        "livekit-client",
+        "node:fs",
+        "node:events",
+    ]
+    for specifier in allowed:
+        assert forbidden_node_specifier(specifier, inside) is None, specifier
+
+    assert forbidden_node_specifier("./constants.js", inside) is None
+    assert forbidden_node_specifier("../../etc/passwd", inside)
+    assert forbidden_node_specifier("../outside.ts", PYTHON_PRODUCT_ROOT / "x.py")
