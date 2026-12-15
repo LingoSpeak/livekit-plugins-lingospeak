@@ -98,6 +98,24 @@ class FakeReader:
         return self._chunks.pop(0)
 
 
+class HangingReader:
+    """Yields its chunks, then hangs forever instead of closing the stream."""
+
+    def __init__(self, chunks: list[bytes], attributes: dict[str, str]) -> None:
+        self.info = SimpleNamespace(stream_id="stream-hanging", attributes=attributes)
+        self._chunks = list(chunks)
+        self._never = asyncio.Event()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._chunks:
+            return self._chunks.pop(0)
+        await self._never.wait()
+        raise StopAsyncIteration
+
+
 def pcm_chunks(rate: int, seconds: float, chunk_seconds: float = 0.1) -> list[bytes]:
     total = int(rate * seconds)
     per_chunk = int(rate * chunk_seconds)
@@ -446,5 +464,83 @@ def test_sender_rejects_unvalidated_playback_finished_payloads() -> None:
 
         assert finished(_json.dumps({"playback_position": 2.04, "interrupted": True})) == "ok"
         assert calls == [{"playback_position": 2.0, "interrupted": True}]
+
+    asyncio.run(scenario())
+
+
+def _stream_attributes(rate: int) -> dict[str, str]:
+    return {
+        AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE: str(rate),
+        AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE: "1",
+    }
+
+
+def test_idle_stream_without_close_ends_its_segment_in_bounded_time(monkeypatch) -> None:
+    import livekit.plugins.lingospeak.avatar as avatar_module
+
+    monkeypatch.setattr(avatar_module, "DATASTREAM_IDLE_TIMEOUT_SECONDS", 0.2)
+
+    async def scenario() -> None:
+        from livekit.plugins.lingospeak.avatar import _BoundedDataStreamAudioReceiver
+
+        room = FakeRoom()
+        receiver = _BoundedDataStreamAudioReceiver(room, sender_identity=BOUND)
+        await receiver.start()
+        try:
+            handle_stream = room.byte_stream_handlers[AUDIO_STREAM_TOPIC]
+            handle_stream(
+                HangingReader(pcm_chunks(16000, 0.1), _stream_attributes(16000)),
+                BOUND,
+            )
+            received = []
+
+            async def collect_end():
+                async for item in receiver:
+                    received.append(item)
+                    if isinstance(item, AudioSegmentEnd):
+                        return item
+                return None
+
+            end = await asyncio.wait_for(collect_end(), timeout=5)
+            assert end is not None
+            assert end.interrupted is False
+            assert any(isinstance(i, rtc.AudioFrame) for i in received)
+        finally:
+            await receiver.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_superseded_stream_ends_before_the_new_stream_audio() -> None:
+    async def scenario() -> None:
+        from livekit.plugins.lingospeak.avatar import _BoundedDataStreamAudioReceiver
+
+        room = FakeRoom()
+        receiver = _BoundedDataStreamAudioReceiver(room, sender_identity=BOUND)
+        await receiver.start()
+        try:
+            handle_stream = room.byte_stream_handlers[AUDIO_STREAM_TOPIC]
+            handle_stream(
+                HangingReader(pcm_chunks(16000, 0.1), _stream_attributes(16000)),
+                BOUND,
+            )
+            first = await asyncio.wait_for(receiver.__anext__(), timeout=5)
+            assert isinstance(first, rtc.AudioFrame)
+            handle_stream(stream_reader(16000, 0.1), BOUND)
+            received = [first]
+            ends = 0
+            while ends < 2:
+                item = await asyncio.wait_for(receiver.__anext__(), timeout=5)
+                received.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    ends += 1
+            end_indexes = [
+                i for i, item in enumerate(received) if isinstance(item, AudioSegmentEnd)
+            ]
+            assert [received[i].interrupted for i in end_indexes] == [False, False]
+            between = received[end_indexes[0] + 1 : end_indexes[1]]
+            assert any(isinstance(i, rtc.AudioFrame) for i in between)
+        finally:
+            await receiver.aclose()
 
     asyncio.run(scenario())

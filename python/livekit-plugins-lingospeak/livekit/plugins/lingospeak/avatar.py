@@ -127,7 +127,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, AsyncIterator, Literal
 
 from livekit import rtc
 from livekit.agents.voice.avatar import (
@@ -180,6 +180,8 @@ PRESENTATION_VIDEO_DELAY_FRAMES = 2
 ENGINE_ERROR_BUDGET = 3
 OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
+SEGMENT_END_IDLE_GRACE_FRAMES = 25
+DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 
 AUDIO_STREAM_TOPIC = "lk.audio_stream"
 AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate"
@@ -550,6 +552,8 @@ class _SegmentState:
     end_pending: bool = False
     end_interrupted: bool = False
     end_after_frame: bool = False
+    ends_reply_yielded: bool = False
+    idle_after_reply_end: int = 0
     started: bool = False
     heard_frames: int = 0
     finished_ms: int | None = None
@@ -861,6 +865,15 @@ class LingospeakVideoGenerator(
             empty = self._new_segment(count_stat=False)
             empty.flushed = True
             empty.end_pending = True
+        for pending in self._segments:
+            if (
+                pending.flushed
+                and pending.ends_reply_yielded
+                and not pending.end_pending
+            ):
+                pending.end_pending = True
+                pending.end_interrupted = False
+                pending.end_after_frame = True
 
     async def _push_float_samples(self, samples: array, sample_rate: int) -> None:
         producer = self._producer_segment
@@ -1082,18 +1095,22 @@ class LingospeakVideoGenerator(
                             PlaybackStartedEvent(created_at=time.time()),
                         )
                     segment.heard_frames += 1
+                    segment.idle_after_reply_end = 0
                 audio = self._to_audio_frame(frame)
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
                     self.stats["audio_samples_yielded"] += audio.samples_per_channel
                     yield audio
                 yield self._to_video_frame(frame)
-                if frame.ends_reply and segment.flushed:
-                    segment.end_pending = True
-                    segment.end_interrupted = False
-                    segment.end_after_frame = True
+                if frame.ends_reply:
+                    segment.ends_reply_yielded = True
+                    if segment.flushed:
+                        segment.end_pending = True
+                        segment.end_interrupted = False
+                        segment.end_after_frame = True
                 continue
             if self._producer_segment is not None:
+                producer = self._producer_segment
                 epoch = self._epoch
                 try:
                     frames = await self._run_engine(self._engine.pump_frames)
@@ -1110,10 +1127,65 @@ class LingospeakVideoGenerator(
                 if epoch != self._epoch:
                     continue
                 if frames:
+                    segment = self._yield_segment()
+                    if segment is not None:
+                        segment.idle_after_reply_end = 0
                     self._enqueue(frames)
                     continue
-                await asyncio.sleep(0.005)
-                continue
+                segment = self._yield_segment()
+                if segment is not None and not segment.end_pending:
+                    if segment.flushed and segment.ends_reply_yielded:
+                        segment.end_pending = True
+                        segment.end_interrupted = False
+                        segment.end_after_frame = True
+                        continue
+                    if (
+                        segment.flushed or segment.ends_reply_yielded
+                    ) and segment.idle_after_reply_end >= SEGMENT_END_IDLE_GRACE_FRAMES:
+                        segment.end_pending = True
+                        segment.end_interrupted = False
+                        segment.end_after_frame = True
+                        continue
+                try:
+                    idle = await self._run_engine(self._engine.idle_frame)
+                except EngineError as e:
+                    if self._note_engine_error(e, "idle"):
+                        self._queue.clear()
+                        for pending in self._segments:
+                            pending.end_pending = True
+                            pending.end_interrupted = True
+                            pending.end_after_frame = False
+                        self._producer_segment = None
+                    await asyncio.sleep(0.05)
+                    continue
+                self._note_engine_success()
+                if (
+                    epoch != self._epoch
+                    or self._producer_segment is not producer
+                    or (segment is not None and segment.end_pending)
+                ):
+                    continue
+                await self._pace()
+                if (
+                    epoch != self._epoch
+                    or self._producer_segment is not producer
+                    or (segment is not None and segment.end_pending)
+                ):
+                    continue
+                self.stats["idle_frames"] += 1
+                if self.metering is not None:
+                    ok = self.metering.record_frame(speech=False, idle=True)
+                    if not ok:
+                        lease_segment = await self._lease_stop_pending_end()
+                        if lease_segment is not None:
+                            self._emit_playback_finished(lease_segment, True)
+                            yield AudioSegmentEnd(interrupted=True)
+                        return
+                if segment is not None and (
+                    segment.flushed or segment.ends_reply_yielded
+                ):
+                    segment.idle_after_reply_end += 1
+                yield self._to_video_frame(idle)
             epoch = self._epoch
             try:
                 idle = await self._run_engine(self._engine.idle_frame)
@@ -1378,7 +1450,10 @@ class _BoundedDataStreamAudioReceiver(DataStreamAudioReceiver):
     stream with missing or out-of-range attributes is dropped with an
     interrupted segment end instead of raising, which would permanently
     kill the receiver. Only the bound sender's streams reach attribute
-    parsing (the handler filters by participant first upstream).
+    parsing (the handler filters by participant first upstream). A
+    stream that neither closes nor is superseded by a newer stream ends
+    after `DATASTREAM_IDLE_TIMEOUT_SECONDS` without a chunk, so a reply
+    that ends without a close still ends its segment in bounded time.
     """
 
     @utils.log_exceptions(logger=log)
@@ -1440,6 +1515,45 @@ class _BoundedDataStreamAudioReceiver(DataStreamAudioReceiver):
                     raise
 
             self._stream_reader_changed.clear()
+
+    async def _iter_reader(self, reader) -> AsyncIterator[bytes]:
+        superseded = asyncio.ensure_future(self._current_reader_superseded.wait())
+        try:
+            while True:
+                next_chunk = asyncio.ensure_future(reader.__anext__())
+                try:
+                    done, _ = await asyncio.wait(
+                        {next_chunk, superseded},
+                        timeout=DATASTREAM_IDLE_TIMEOUT_SECONDS,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except asyncio.CancelledError:
+                    next_chunk.cancel()
+                    raise
+
+                if next_chunk in done:
+                    try:
+                        yield next_chunk.result()
+                    except StopAsyncIteration:
+                        return
+                    continue
+
+                next_chunk.cancel()
+                if self._current_reader_cleared:
+                    return
+                reason = (
+                    "superseded by a newer stream"
+                    if superseded in done
+                    else f"idle for {DATASTREAM_IDLE_TIMEOUT_SECONDS:g}s"
+                )
+                log.warning(
+                    "lingospeak audio stream ended before its trailer arrived: %s (%s)",
+                    getattr(getattr(reader, "info", None), "stream_id", None),
+                    reason,
+                )
+                return
+        finally:
+            superseded.cancel()
 
 
 def _make_runner(

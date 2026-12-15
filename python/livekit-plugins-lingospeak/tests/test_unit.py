@@ -28,6 +28,7 @@ from livekit.plugins.lingospeak import (
     MeteringSession,
 )
 from livekit.plugins.lingospeak._engine import EngineError, EngineFrame, SubprocessEngine
+from livekit.plugins.lingospeak.avatar import SEGMENT_END_IDLE_GRACE_FRAMES
 from livekit.plugins.lingospeak._resample import Resampler, float_to_int16_bytes
 
 
@@ -1005,6 +1006,155 @@ def test_warmup_frames_after_interrupt_are_not_enqueued() -> None:
             await aclose_quietly(agen)
         finally:
             fake.release_pump.set()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class GatedPumpEngine(FakeEngine):
+    """Pump returns nothing until released, then the normal frames."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.released = False
+
+    def pump_frames(self) -> list[EngineFrame]:  # type: ignore[override]
+        if not self.released:
+            return []
+        return super().pump_frames()
+
+
+class EndsReplyEngine(FakeEngine):
+    """The first pumped chunk already ends the reply, before any flush."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sent_ends = False
+
+    def pump_frames(self) -> list[EngineFrame]:  # type: ignore[override]
+        if self._sent_ends or not self._replies or not self._replies[0][0]:
+            return []
+        piece = self._replies[0][0].popleft()
+        self._sent_ends = True
+        return [self._frame(piece, ends=True)]
+
+
+def _record_playback(gen: LingospeakVideoGenerator, events: list) -> None:
+    gen.on("playback_started", lambda ev: events.append(("started",)))
+    gen.on(
+        "playback_finished",
+        lambda ev: events.append(("finished", ev.interrupted, ev.playback_position)),
+    )
+
+
+def test_empty_pump_mid_segment_yields_paced_idle_frames_before_speech() -> None:
+    async def scenario() -> None:
+        fake = GatedPumpEngine()
+        gen = make_generator(fake)
+        events: list = []
+        _record_playback(gen, events)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.2):
+                await gen.push_audio(frame)
+            idle_items = []
+            for _ in range(3):
+                idle_items.append(await asyncio.wait_for(agen.__anext__(), timeout=5))
+            assert all(isinstance(i, rtc.VideoFrame) for i in idle_items)
+            assert all(bytes(i.data)[0] == 255 for i in idle_items)
+            assert events == []
+            assert gen.stats["idle_frames"] == 3
+            fake.released = True
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            rest = await collect_until_segment_end(agen)
+            videos = [i for i in rest if isinstance(i, rtc.VideoFrame)]
+            assert len(videos) == 5
+            assert all(bytes(v.data)[0] != 255 for v in videos)
+            assert events == [("started",), ("finished", False, 0.2)]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_flush_after_ends_reply_yield_ends_the_segment() -> None:
+    async def scenario() -> None:
+        fake = EndsReplyEngine()
+        gen = make_generator(fake)
+        events: list = []
+        _record_playback(gen, events)
+        agen = gen.__aiter__()
+        try:
+            await gen.push_audio(next(tone_frames(24000, 0.04)))
+            audio = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            video = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(audio, rtc.AudioFrame)
+            assert isinstance(video, rtc.VideoFrame)
+            idle = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(idle, rtc.VideoFrame)
+            assert bytes(idle.data)[0] == 255
+            assert events == [("started",)]
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            end = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is False
+            assert events == [("started",), ("finished", False, 0.04)]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_ends_reply_without_flush_ends_after_bounded_idle() -> None:
+    async def scenario() -> None:
+        fake = EndsReplyEngine()
+        gen = make_generator(fake)
+        events: list = []
+        _record_playback(gen, events)
+        agen = gen.__aiter__()
+        try:
+            await gen.push_audio(next(tone_frames(24000, 0.04)))
+            items = []
+            while True:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+                assert len(items) < 200
+            idle_videos = [
+                i
+                for i in items
+                if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
+            ]
+            assert len(idle_videos) == SEGMENT_END_IDLE_GRACE_FRAMES
+            assert items[-1].interrupted is False
+            assert events == [("started",), ("finished", False, 0.04)]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_no_idle_frames_while_speech_frames_are_available() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        events: list = []
+        _record_playback(gen, events)
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await collect_until_segment_end(gen.__aiter__())
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            assert len(videos) == 25
+            assert all(bytes(v.data)[0] != 255 for v in videos)
+            assert gen.stats["idle_frames"] == 0
+            assert events == [("started",), ("finished", False, 1.0)]
+        finally:
             await gen.aclose()
 
     asyncio.run(scenario())
