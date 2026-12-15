@@ -8,6 +8,7 @@ in per-frame calls, and `finish` flushes the exact tail for a reply's last frame
 
 from __future__ import annotations
 
+import math
 import sys
 from array import array
 
@@ -92,11 +93,20 @@ def int16_to_float(data: bytes) -> array:
 
 
 def float_to_int16_bytes(samples: array) -> bytes:
-    """Converts mono float samples in [-1, 1] to little-endian int16 PCM bytes."""
-    values = array(
-        "h",
-        (max(-32768, min(32767, round(float(sample) * 32767.0))) for sample in samples),
-    )
+    """Converts mono float samples in [-1, 1] to little-endian int16 PCM bytes.
+
+    Non-finite samples become silence instead of raising, so one bad
+    sample from the engine or a float pipeline cannot kill the
+    generator iterator.
+    """
+
+    def _convert(sample) -> int:
+        value = float(sample)
+        if not math.isfinite(value):
+            return 0
+        return max(-32768, min(32767, round(value * 32767.0)))
+
+    values = array("h", (_convert(sample) for sample in samples))
     if sys.byteorder == "big":
         values.byteswap()
     return values.tobytes()
