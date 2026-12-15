@@ -29,7 +29,10 @@ from livekit.plugins.lingospeak import (
     MeteringSession,
 )
 from livekit.plugins.lingospeak._engine import EngineError, EngineFrame, SubprocessEngine
-from livekit.plugins.lingospeak.avatar import SEGMENT_END_IDLE_GRACE_FRAMES
+from livekit.plugins.lingospeak.avatar import (
+    SEGMENT_END_IDLE_GRACE_FRAMES,
+    _CodecAvatarRunner,
+)
 from livekit.plugins.lingospeak._resample import Resampler, float_to_int16_bytes
 
 
@@ -1331,3 +1334,118 @@ def test_debug_frame_logging_only_when_debug_enabled(caplog) -> None:
         "lingospeak frame yield" in record.getMessage() for record in caplog.records
     )
     assert quiet_gen._debug_frames is False
+
+
+def test_debug_instrumentation_survives_all_counter_paths(caplog) -> None:
+    """Every debug counter path runs with DEBUG on.
+
+    Regression: `_debug_forward_counts` started as an empty dict, so the
+    first `_debug_count` raised KeyError and killed the forward loop.
+    """
+
+    class _Sync:
+        def __init__(self):
+            self.pushed = []
+
+        async def push(self, frame, timestamp=None):
+            self.pushed.append(frame)
+
+    class _Receiver:
+        def __init__(self):
+            self.finished = []
+
+        def notify_playback_started(self):
+            return None
+
+        def notify_playback_finished(self, playback_position=0.0, interrupted=False):
+            self.finished.append((playback_position, interrupted))
+            return None
+
+    def _video() -> rtc.VideoFrame:
+        return rtc.VideoFrame(2, 2, rtc.VideoBufferType.RGBA, bytes(16))
+
+    with caplog.at_level(logging.DEBUG, logger="livekit.plugins.lingospeak"):
+
+        async def unprotected_drops() -> LingospeakVideoGenerator:
+            fake = TailEngine()
+            gen = make_generator(fake, max_queued_frames=12)
+            agen = gen.__aiter__()
+            try:
+                for _ in range(2):
+                    for frame in tone_frames(24000, 0.2):
+                        await gen.push_audio(frame)
+                    await gen.push_audio(AudioSegmentEnd(interrupted=False))
+                await collect_until_segment_end(agen)
+                await collect_until_segment_end(agen)
+                for _ in range(2):
+                    await asyncio.wait_for(agen.__anext__(), timeout=5)
+            finally:
+                await aclose_quietly(agen)
+                await gen.aclose()
+            return gen
+
+        async def protected_drops() -> LingospeakVideoGenerator:
+            fake = TailEngine()
+            gen = make_generator(fake, max_queued_frames=12)
+            agen = gen.__aiter__()
+            try:
+                for _ in range(20):
+                    await gen.push_audio(rtc.AudioFrame(bytes(2 * 960), 24000, 1, 960))
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+                await collect_until_segment_end(agen)
+            finally:
+                await aclose_quietly(agen)
+                await gen.aclose()
+            return gen
+
+        gen1 = asyncio.run(unprotected_drops())
+        gen2 = asyncio.run(protected_drops())
+        assert gen1._debug_drop_reasons.get("unprotected", 0) > 0
+        assert gen2._debug_drop_reasons.get("protected_oldest", 0) > 0
+
+        async def forward() -> dict:
+            frames = [
+                _video(),
+                _video(),
+                _video(),
+                AudioSegmentEnd(interrupted=True),
+                _video(),
+                AudioSegmentEnd(interrupted=False),
+            ]
+
+            class _Gen:
+                def __aiter__(self_inner):
+                    return self_inner._iterate()
+
+                async def _iterate(self_inner):
+                    for frame in frames:
+                        yield frame
+
+            runner = object.__new__(_CodecAvatarRunner)
+            runner._video_gen = _Gen()
+            runner._av_sync = _Sync()
+            runner._audio_recv = _Receiver()
+            runner._video_publication = object()
+            runner._playback_position = 0.0
+            runner._audio_playing = True
+            runner._tasks = set()
+            runner._held_video_frames = deque()
+            runner._debug_frames = True
+            runner._debug_forward_counts = {}
+            await runner._forward_video()
+            return runner._debug_forward_counts
+
+        counts = asyncio.run(forward())
+
+    assert counts == {
+        "video_received": 4,
+        "video_pushed": 1,
+        "video_flushed": 1,
+        "video_dropped_held": 2,
+    }
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("kind=speech" in message for message in messages)
+    assert any("kind=idle" in message for message in messages)
+    assert any("reason=unprotected" in message for message in messages)
+    assert any("reason=protected_oldest" in message for message in messages)
+    assert any("forward segment end" in message for message in messages)
