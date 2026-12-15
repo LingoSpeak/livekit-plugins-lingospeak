@@ -5,6 +5,8 @@ export {
   RPC_CLEAR_BUFFER,
   RPC_PLAYBACK_FINISHED,
   RPC_PLAYBACK_STARTED,
+  RPC_SET_STATE,
+  type AvatarState,
 } from "./constants.js";
 export {
   DEFAULT_DESTINATION_IDENTITY,

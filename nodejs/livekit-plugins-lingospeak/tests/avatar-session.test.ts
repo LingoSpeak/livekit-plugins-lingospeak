@@ -7,7 +7,7 @@
  * which is what these tests assert — no removal call is faked.
  */
 import { DataStreamAudioOutput, initializeLogger } from "@livekit/agents";
-import type { AgentSession } from "@livekit/agents";
+import type { AgentSession, AgentState, UserState } from "@livekit/agents";
 import { AudioFrame, type Room } from "@livekit/rtc-node";
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -20,12 +20,38 @@ import { FakeRoom, concatChunks, nextTick } from "./mock-receiver.js";
 
 initializeLogger({ pretty: false, level: "silent" });
 
-// AgentSessionEventTypes.ConversationItemAdded in @livekit/agents 1.11.0.
+// AgentSessionEventTypes values in @livekit/agents 1.11.0.
 const CONVERSATION_ITEM_ADDED = "conversation_item_added";
+const USER_STATE_CHANGED = "user_state_changed";
+const AGENT_STATE_CHANGED = "agent_state_changed";
 
 class FakeAgentSession extends EventEmitter {
   _started = false;
   output: { audio: unknown } = { audio: null };
+  userState: UserState = "listening";
+  agentState: AgentState = "initializing";
+
+  emitUserState(newState: UserState): void {
+    const oldState = this.userState;
+    this.userState = newState;
+    this.emit(USER_STATE_CHANGED, {
+      type: USER_STATE_CHANGED,
+      oldState,
+      newState,
+      createdAt: Date.now(),
+    });
+  }
+
+  emitAgentState(newState: AgentState): void {
+    const oldState = this.agentState;
+    this.agentState = newState;
+    this.emit(AGENT_STATE_CHANGED, {
+      type: AGENT_STATE_CHANGED,
+      oldState,
+      newState,
+      createdAt: Date.now(),
+    });
+  }
 }
 
 function resetSdkRpcStatics(): void {
@@ -191,6 +217,24 @@ describe("LingospeakAvatarSession", () => {
     // Idempotent: a second aclose resolves and changes nothing.
     await expect(session.aclose()).resolves.toBeUndefined();
     expect(agent.output.audio).toBeNull();
+  });
+
+  it("aclose() removes the user/agent state listeners wired by start()", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+
+    await session.start(asAgentSession(agent), asRoom(room));
+    expect(agent.listenerCount(USER_STATE_CHANGED)).toBe(1);
+    expect(agent.listenerCount(AGENT_STATE_CHANGED)).toBe(1);
+
+    await session.aclose();
+
+    expect(agent.listenerCount(USER_STATE_CHANGED)).toBe(0);
+    expect(agent.listenerCount(AGENT_STATE_CHANGED)).toBe(0);
+    agent.emitUserState("speaking");
+    await nextTick();
+    expect(room.rpcCalls).toEqual([]);
   });
 
   it("aclose() leaves a replacement output installed by user code untouched", async () => {

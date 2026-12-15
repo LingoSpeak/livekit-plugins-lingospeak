@@ -13,7 +13,9 @@
  * `lk.playback_started` / `lk.playback_finished` RPCs whose finished
  * payload is snake_case JSON (`playback_position`, `interrupted`,
  * `synchronized_transcript`) per the Python `PlaybackFinishedEvent`
- * dataclass (`livekit/agents/voice/io.py` in 1.9.2).
+ * dataclass (`livekit/agents/voice/io.py` in 1.9.2). Avatar listening
+ * state travels the other way: the bound sender calls
+ * `lingospeak.set_state` with the plain state name as payload.
  */
 export const AUDIO_STREAM_TOPIC = "lk.audio_stream" as const;
 export const AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate" as const;
@@ -21,3 +23,7 @@ export const AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE = "num_channels" as const;
 export const RPC_CLEAR_BUFFER = "lk.clear_buffer" as const;
 export const RPC_PLAYBACK_STARTED = "lk.playback_started" as const;
 export const RPC_PLAYBACK_FINISHED = "lk.playback_finished" as const;
+export const RPC_SET_STATE = "lingospeak.set_state" as const;
+
+/** Avatar listening state sent by `lingospeak.set_state`. */
+export type AvatarState = "idle" | "listening" | "thinking";
