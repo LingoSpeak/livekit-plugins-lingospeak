@@ -443,12 +443,12 @@ class LingospeakVideoGenerator(VideoGenerator):
             return
         self._closed = True
         self._queue.clear()
-        if self.metering is not None:
-            try:
-                await self.metering.aclose()
-            except Exception as exc:
-                log.warning("hosted metering close failed: %s", exc)
         try:
+            if self.metering is not None:
+                try:
+                    await self.metering.aclose()
+                except Exception as exc:
+                    log.warning("hosted metering close failed: %s", exc)
             await self._run_engine(self._engine.close)
         finally:
             self._executor.shutdown(wait=True)
@@ -745,12 +745,27 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._receiver = None
         worker_room, self._worker_room = self._worker_room, None
         self._started = False
+        failure: Exception | None = None
         if runner is not None:
-            await runner.aclose()
+            try:
+                await runner.aclose()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
         if generator is not None:
-            await generator.aclose()
+            try:
+                await generator.aclose()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
         if worker_room is not None and worker_room.isconnected():
-            await worker_room.disconnect()
+            try:
+                await worker_room.disconnect()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
 
 
 class AvatarWorker:
@@ -815,18 +830,39 @@ class AvatarWorker:
         await self._disconnected.wait()
 
     async def aclose(self) -> None:
-        """Releases the runner, generator, engine helper and room connection."""
+        """Releases the runner, generator, engine helper and room connection.
+
+        Every release step is attempted even when an earlier one fails,
+        so the generator executor thread is joined and the room
+        disconnects before the process exits; the first failure is
+        re-raised after the last step.
+        """
         runner, self._runner = self._runner, None
         generator, self._generator = self._generator, None
         self._receiver = None
         room, self._room = self._room, None
         self._started = False
+        failure: Exception | None = None
         if runner is not None:
-            await runner.aclose()
+            try:
+                await runner.aclose()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
         if generator is not None:
-            await generator.aclose()
+            try:
+                await generator.aclose()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
         if room is not None and room.isconnected():
-            await room.disconnect()
+            try:
+                await room.disconnect()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
 
 
 async def run_avatar_worker(
