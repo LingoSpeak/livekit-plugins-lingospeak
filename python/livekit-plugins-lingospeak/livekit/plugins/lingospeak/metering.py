@@ -8,9 +8,11 @@ interpreter without LiveKit imports.
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import dataclasses
 import hashlib
+import hmac
 import inspect
 import ipaddress
 import json
@@ -757,8 +759,12 @@ class HttpServiceReporter:
     """HTTP reporter for hosted intervals and lease renewals.
 
     The bearer token authenticates this reporter process to the billing
-    service. It is not scoped to a lease: the service must verify that
-    interval and renewal envelopes match the lease it issued. The base
+    service. It is not scoped to a lease. When a per-lease report key
+    (base64, delivered only inside the claim at worker bind) is supplied,
+    each interval and renewal body is additionally signed with
+    HMAC-SHA256 over its canonical bytes and sent as
+    `X-Lingospeak-Signature: v1=<hex>`, which scopes the report to the
+    lease the key was issued for. The base
     URL must use https, except http on a loopback host for local tests
     and development. Pending intervals are retained and retried in
     order; when the pending bound is reached, reporting fails closed
@@ -776,9 +782,19 @@ class HttpServiceReporter:
         transport=None,
         pending_max: int = 240,
         sleep=None,
+        report_key: str | None = None,
     ) -> None:
         self.base_url = _validate_service_base_url(base_url)
         self._token = token
+        self._report_key: bytes | None = None
+        if report_key:
+            try:
+                decoded = base64.b64decode(report_key, validate=True)
+            except ValueError:
+                raise ValueError("report_key must be valid base64") from None
+            if not decoded:
+                raise ValueError("report_key must be valid base64")
+            self._report_key = decoded
         self.timeout_s = float(timeout_s)
         self.max_attempts = int(max_attempts)
         self.backoff_s = float(backoff_s)
@@ -798,6 +814,11 @@ class HttpServiceReporter:
     @property
     def pending_count(self) -> int:
         return len(self._pending)
+
+    def _signature_header(self, body: bytes) -> str | None:
+        if self._report_key is None:
+            return None
+        return "v1=" + hmac.new(self._report_key, body, hashlib.sha256).hexdigest()
 
     @staticmethod
     def _urllib_transport(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, bytes]:
@@ -896,6 +917,9 @@ class HttpServiceReporter:
                     "Content-Type": "application/json",
                     "Idempotency-Key": f"hosted:{interval.lease_id}:{interval.epoch}:{interval.seq}",
                 }
+                signature = self._signature_header(body)
+                if signature is not None:
+                    headers["X-Lingospeak-Signature"] = signature
                 outcome = await self._send_interval_once(interval, url, headers, body)
             except asyncio.CancelledError:
                 raise
@@ -985,6 +1009,9 @@ class HttpServiceReporter:
             "Content-Type": "application/json",
             "Idempotency-Key": idempotency_key,
         }
+        signature = self._signature_header(body)
+        if signature is not None:
+            headers["X-Lingospeak-Signature"] = signature
         url = f"{self.base_url}/v1/service/hosted/renew"
         cache_key = (idempotency_key, payload_hash)
         async with self._renew_lock:

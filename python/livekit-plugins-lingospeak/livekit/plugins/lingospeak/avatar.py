@@ -239,6 +239,7 @@ class LingospeakAvatarConfig:
     hosted_billing: bool = False
     hosted_lease: HostedLease | None = None
     interval_reporter: IntervalReporter | None = None
+    report_key: str = ""
     meter_report_interval_s: float = 5.0
     meter_run_id: str = ""
     meter_run_digest: str = ""
@@ -335,7 +336,9 @@ class LingospeakAvatarConfig:
             service_url = os.environ.get("LINGOSPEAK_BILLING_SERVICE_URL")
             service_token = os.environ.get("LINGOSPEAK_SERVICE_TOKEN")
             if service_url and service_token:
-                reporter = HttpServiceReporter(service_url, service_token)
+                reporter = HttpServiceReporter(
+                    service_url, service_token, report_key=self.report_key or None
+                )
             else:
                 raise RuntimeError(_REPORTER_NOT_CONFIGURED)
         if lease is not None and not getattr(lease, "worker_id", None):
