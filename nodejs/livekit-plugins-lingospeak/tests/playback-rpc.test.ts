@@ -8,6 +8,8 @@
 import type { PlaybackFinishedEvent } from "@livekit/agents";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_PLAYBACK_POSITION_SECONDS,
+  MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH,
   createPlaybackFinishedHandler,
   createPlaybackStartedHandler,
   parsePlaybackFinishedPayload,
@@ -72,7 +74,7 @@ describe("parsePlaybackFinishedPayload", () => {
     });
   });
 
-  it("defaults invalid JSON and wrong-typed fields like the SDK parser", () => {
+  it("defaults missing fields like the SDK parser", () => {
     const defaults = {
       playbackPosition: 0,
       interrupted: false,
@@ -80,58 +82,97 @@ describe("parsePlaybackFinishedPayload", () => {
       receivedAtMs: RECEIVED_MS,
       monotonicMs: MONOTONIC_MS,
     };
-    expect(parsePlaybackFinishedPayload("not json", ...fixedClocks)).toEqual(defaults);
-    expect(parsePlaybackFinishedPayload("", ...fixedClocks)).toEqual(defaults);
-    expect(parsePlaybackFinishedPayload("null", ...fixedClocks)).toEqual(defaults);
+    expect(parsePlaybackFinishedPayload("{}", ...fixedClocks)).toEqual(defaults);
     expect(
       parsePlaybackFinishedPayload(
         JSON.stringify({
-          playback_position: "1.2",
-          interrupted: "yes",
-          synchronized_transcript: 42,
+          playback_position: 1.5,
+          interrupted: true,
+          synchronized_transcript: null,
         }),
         ...fixedClocks,
       ),
-    ).toEqual(defaults);
+    ).toEqual({ ...defaults, playbackPosition: 1.5, interrupted: true });
   });
 
-  it("prefers worker-stamped wire timestamps over local receipt clocks", () => {
-    expect(
-      parsePlaybackFinishedPayload(
-        JSON.stringify({
-          playback_position: 1,
-          interrupted: false,
-          received_at_ms: 999000,
-          monotonic_ms: 888000,
-        }),
-        ...fixedClocks,
-      ),
-    ).toMatchObject({ receivedAtMs: 999000, monotonicMs: 888000 });
-    expect(
-      parsePlaybackFinishedPayload(
-        JSON.stringify({
-          playback_position: 1,
-          interrupted: false,
-          receivedAtMs: 777000,
-          monotonicMs: 666000,
-        }),
-        ...fixedClocks,
-      ),
-    ).toMatchObject({ receivedAtMs: 777000, monotonicMs: 666000 });
+  it("returns null for invalid JSON and non-object payloads", () => {
+    for (const payload of ["not json", "", "null", "[]", "[1,2]", '"text"', "42", "true"]) {
+      expect(parsePlaybackFinishedPayload(payload, ...fixedClocks)).toBeNull();
+    }
   });
 
-  it("falls back to local clocks for wrong-typed wire timestamps", () => {
+  it("returns null for wrong-typed or non-finite present fields", () => {
+    for (const body of [
+      { playback_position: "1.2", interrupted: false },
+      { playback_position: true, interrupted: false },
+      { playback_position: null, interrupted: false },
+      { playback_position: 1, interrupted: "yes" },
+      { playback_position: 1, interrupted: 0 },
+      { playback_position: 1, interrupted: false, synchronized_transcript: 42 },
+      { playbackPosition: "1.2", interrupted: false },
+    ]) {
+      expect(
+        parsePlaybackFinishedPayload(JSON.stringify(body), ...fixedClocks),
+      ).toBeNull();
+    }
     expect(
       parsePlaybackFinishedPayload(
-        JSON.stringify({
-          playback_position: 1,
-          interrupted: false,
-          received_at_ms: "soon",
-          monotonic_ms: null,
-        }),
+        '{"playback_position":1e400,"interrupted":false}',
         ...fixedClocks,
       ),
-    ).toMatchObject({ receivedAtMs: RECEIVED_MS, monotonicMs: MONOTONIC_MS });
+    ).toBeNull();
+  });
+
+  it("clamps playback position to [0, MAX_PLAYBACK_POSITION_SECONDS]", () => {
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({ playback_position: -3, interrupted: false }),
+        ...fixedClocks,
+      ),
+    ).toMatchObject({ playbackPosition: 0 });
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({ playback_position: 1e9, interrupted: false }),
+        ...fixedClocks,
+      ),
+    ).toMatchObject({ playbackPosition: MAX_PLAYBACK_POSITION_SECONDS });
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({ playback_position: 2.5, interrupted: false }),
+        ...fixedClocks,
+      ),
+    ).toMatchObject({ playbackPosition: 2.5 });
+  });
+
+  it("truncates synchronized transcript to the cap", () => {
+    const long = "x".repeat(MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH + 5);
+    const parsed = parsePlaybackFinishedPayload(
+      JSON.stringify({
+        playback_position: 1,
+        interrupted: false,
+        synchronized_transcript: long,
+      }),
+      ...fixedClocks,
+    );
+    expect(parsed?.synchronizedTranscript).toHaveLength(
+      MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH,
+    );
+  });
+
+  it("ignores worker-stamped wire timestamps, always using local clocks", () => {
+    for (const stamps of [
+      { received_at_ms: 999000, monotonic_ms: 888000 },
+      { receivedAtMs: 777000, monotonicMs: 666000 },
+      { received_at_ms: "soon", monotonic_ms: null },
+      { received_at_ms: -1, monotonic_ms: 1e12 },
+    ]) {
+      expect(
+        parsePlaybackFinishedPayload(
+          JSON.stringify({ playback_position: 1, interrupted: false, ...stamps }),
+          ...fixedClocks,
+        ),
+      ).toMatchObject({ receivedAtMs: RECEIVED_MS, monotonicMs: MONOTONIC_MS });
+    }
   });
 });
 
@@ -172,6 +213,99 @@ describe("playback RPC handlers", () => {
 
     expect(result).toBe("reject");
     expect(target.finished).toEqual([]);
+  });
+
+  it("finished handler rejects invalid payloads without emitting finished", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackFinishedHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+    );
+
+    for (const payload of [
+      "not json",
+      "",
+      "null",
+      "[]",
+      '"text"',
+      JSON.stringify({ playback_position: "1.2", interrupted: false }),
+      '{"playback_position":1e400,"interrupted":false}',
+      JSON.stringify({ playback_position: 1, interrupted: "yes" }),
+    ]) {
+      await expect(
+        handler({ callerIdentity: "lingospeak-avatar", payload }),
+      ).resolves.toBe("reject");
+    }
+    expect(target.finished).toEqual([]);
+  });
+
+  it("finished handler clamps out-of-range positions and caps transcripts", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackFinishedHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+    );
+
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: JSON.stringify({
+          playback_position: -2,
+          interrupted: false,
+          synchronized_transcript: "x".repeat(
+            MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH + 1,
+          ),
+        }),
+      }),
+    ).resolves.toBe("ok");
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: JSON.stringify({ playback_position: 1e9, interrupted: true }),
+      }),
+    ).resolves.toBe("ok");
+
+    expect(target.finished[0]!.playbackPosition).toBe(0);
+    expect(target.finished[0]!.synchronizedTranscript).toHaveLength(
+      MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH,
+    );
+    expect(target.finished[1]!.playbackPosition).toBe(
+      MAX_PLAYBACK_POSITION_SECONDS,
+    );
+  });
+
+  it("finished handler ignores wire timestamps and keeps monotonic stamps non-decreasing", async () => {
+    const target = new RecordingTarget();
+    let monotonic = 5000;
+    const handler = createPlaybackFinishedHandler(
+      target,
+      "lingospeak-avatar",
+      () => RECEIVED_MS,
+      () => monotonic,
+    );
+
+    await handler({
+      callerIdentity: "lingospeak-avatar",
+      payload: JSON.stringify({
+        playback_position: 1,
+        interrupted: false,
+        received_at_ms: 999000,
+        monotonic_ms: 888000,
+      }),
+    });
+    monotonic = 4000;
+    await handler({
+      callerIdentity: "lingospeak-avatar",
+      payload: JSON.stringify({ playback_position: 1, interrupted: false }),
+    });
+
+    expect(target.finished.map((f) => f.receivedAtMs)).toEqual([
+      RECEIVED_MS,
+      RECEIVED_MS,
+    ]);
+    expect(target.finished.map((f) => f.monotonicMs)).toEqual([5000, 5000]);
   });
 
   it("started handler forwards the injected timestamp and returns ok", async () => {
