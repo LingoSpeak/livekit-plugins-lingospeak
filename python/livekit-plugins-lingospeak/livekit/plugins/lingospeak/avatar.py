@@ -5,7 +5,10 @@ Data flow, in the shape the Agents framework expects (see
 
 - TTS audio arrives at the `VideoGenerator` through `push_audio`, as `rtc.AudioFrame`
   segments from an `AudioReceiver` (in production a `DataStreamAudioReceiver` on the
-  worker's room). Samples are converted to float, buffered into 40 ms chunks, and fed to
+  worker's room). Raw PCM arrives through `push_pcm` (int16 or float buffers at any
+  rate, no `AgentSession` or `rtc.AudioFrame` involved) and ends with `flush_segment`,
+  matching `AudioSegmentEnd(interrupted=False)`. Either way samples are converted to
+  float, buffered into 40 ms chunks, and fed to
   the engine at the segment's own rate. The engine keeps its first rate for the reply and
   aligns each output frame with exactly that frame's 40 ms of audio.
 - The generator's async iterator pumps the engine (on one serialized executor thread, the
@@ -337,6 +340,49 @@ class LingospeakAvatarConfig:
         )
 
 
+def _pcm_to_mono_float(samples, num_channels: int) -> array:
+    """Converts a PCM buffer to mono float samples in [-1, 1].
+
+    Accepts little-endian int16 bytes-like data, `array` buffers of type
+    `h`, `f` or `d`, and numpy-like buffers with an int16, float32 or
+    float64 dtype. Multi-channel buffers are downmixed by averaging each
+    frame's channels. Anything else is a `TypeError`.
+    """
+    if num_channels < 1:
+        raise ValueError("num_channels must be at least 1")
+    if isinstance(samples, (bytes, bytearray, memoryview)):
+        values = int16_to_float(bytes(samples))
+    else:
+        dtype = str(getattr(samples, "dtype", ""))
+        if dtype == "int16":
+            values = int16_to_float(samples.tobytes())
+        elif dtype == "float32":
+            raw = array("f")
+            raw.frombytes(samples.tobytes())
+            values = raw
+        elif dtype == "float64":
+            raw = array("d")
+            raw.frombytes(samples.tobytes())
+            values = array("f", raw)
+        elif isinstance(samples, array) and samples.typecode == "h":
+            values = int16_to_float(samples.tobytes())
+        elif isinstance(samples, array) and samples.typecode in ("f", "d"):
+            values = array("f", samples)
+        else:
+            raise TypeError(
+                "push_pcm samples must be int16 or float PCM: bytes, bytearray, "
+                "memoryview, array('h'), array('f'), array('d'), or a numpy-like "
+                f"int16/float32/float64 buffer, got {type(samples).__name__}"
+            )
+    if num_channels == 1:
+        return values
+    mono = array("f")
+    for start in range(0, len(values) - num_channels + 1, num_channels):
+        frame = values[start : start + num_channels]
+        mono.append(sum(frame) / num_channels)
+    return mono
+
+
 def _bgra_to_rgba(bgra: bytes) -> bytes:
     """Swaps the blue and red channels of one BGRA picture into RGBA order."""
     rgba = bytearray(bgra)
@@ -399,45 +445,82 @@ class LingospeakVideoGenerator(VideoGenerator):
         loop = asyncio.get_running_loop()
         return loop.run_in_executor(self._executor, fn, *args)
 
-    async def push_audio(self, frame: rtc.AudioFrame | AudioSegmentEnd) -> None:
-        """Feeds one audio frame, or flushes/interrupts the segment on its end marker."""
+    def _accepting_audio(self) -> bool:
+        """False when closed or dropped by a dead hosted lease."""
         if self._closed:
-            return
+            return False
         if (
             self.metering is not None
             and self.metering.enabled
             and not self.metering.guard.check()
         ):
             self.stats["lease_dropped_audio"] += 1
+            return False
+        return True
+
+    async def push_audio(self, frame: rtc.AudioFrame | AudioSegmentEnd) -> None:
+        """Feeds one audio frame, or flushes/interrupts the segment on its end marker."""
+        if not self._accepting_audio():
             return
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
                 self._interrupt_local()
                 await self._run_engine(self._engine.interrupt)
             else:
-                await self._flush_input_buffer()
-                await self._run_engine(self._engine.flush_tail)
-                if self.metering is not None:
-                    self.metering.flush(final=False)
-                self._segment_flushed = True
-                if not self._segment_open:
-                    self._segment_end_pending = True
-                    self._segment_end_interrupted = False
+                await self._flush_segment()
             return
         samples = int16_to_float(frame.data.tobytes() if hasattr(frame.data, "tobytes") else bytes(frame.data))
-        if self._inbuf_rate is not None and frame.sample_rate != self._inbuf_rate:
+        await self._push_float_samples(samples, frame.sample_rate)
+
+    async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
+        """Feeds raw PCM audio with no LiveKit frame or `AgentSession` involved.
+
+        `samples` is an int16 or float buffer (see `_pcm_to_mono_float` for
+        the accepted types) at `sample_rate`, in any chunking. Samples are
+        buffered into 40 ms engine chunks at that rate and the published
+        voice is resampled to the configured output rate, exactly as on
+        the `push_audio` path. Call `flush_segment()` at the end of a
+        reply, and do not mix both paths inside one segment.
+        """
+        if sample_rate <= 0:
+            raise ValueError("sample_rate must be positive")
+        float_samples = _pcm_to_mono_float(samples, num_channels)
+        if not float_samples:
+            return
+        if not self._accepting_audio():
+            return
+        await self._push_float_samples(float_samples, sample_rate)
+
+    async def flush_segment(self) -> None:
+        """Ends the current reply segment, matching `AudioSegmentEnd(interrupted=False)`."""
+        if not self._accepting_audio():
+            return
+        await self._flush_segment()
+
+    async def _flush_segment(self) -> None:
+        await self._flush_input_buffer()
+        await self._run_engine(self._engine.flush_tail)
+        if self.metering is not None:
+            self.metering.flush(final=False)
+        self._segment_flushed = True
+        if not self._segment_open:
+            self._segment_end_pending = True
+            self._segment_end_interrupted = False
+
+    async def _push_float_samples(self, samples: array, sample_rate: int) -> None:
+        if self._inbuf_rate is not None and sample_rate != self._inbuf_rate:
             await self._flush_input_buffer()
-        self._inbuf_rate = frame.sample_rate
+        self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
         if not self._segment_open:
             self._segment_open = True
             self._segment_flushed = False
             self.stats["segments"] += 1
-        chunk = max(1, int(frame.sample_rate * FRAME_SECONDS))
+        chunk = max(1, int(sample_rate * FRAME_SECONDS))
         while len(self._inbuf) >= chunk:
             piece = self._inbuf[:chunk]
             del self._inbuf[:chunk]
-            await self._run_engine(self._engine.feed, piece, frame.sample_rate)
+            await self._run_engine(self._engine.feed, piece, sample_rate)
 
     async def _flush_input_buffer(self) -> None:
         if self._inbuf and self._inbuf_rate is not None:
@@ -780,6 +863,22 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             wait_playback_start=True,
         )
 
+    async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
+        """Feeds raw PCM to the started avatar. See `LingospeakVideoGenerator.push_pcm`."""
+        if self._generator is None:
+            raise RuntimeError(
+                "LingospeakAvatarSession is not started: call start() before push_pcm"
+            )
+        await self._generator.push_pcm(samples, sample_rate, num_channels=num_channels)
+
+    async def flush_segment(self) -> None:
+        """Ends the current PCM reply segment. See `LingospeakVideoGenerator.flush_segment`."""
+        if self._generator is None:
+            raise RuntimeError(
+                "LingospeakAvatarSession is not started: call start() before flush_segment"
+            )
+        await self._generator.flush_segment()
+
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
         if self._started:
             raise RuntimeError("LingospeakAvatarSession.start() may only be called once")
@@ -902,6 +1001,20 @@ class AvatarWorker:
         except BaseException:
             await self.aclose()
             raise
+
+    async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
+        """Feeds raw PCM to the started worker. See `LingospeakVideoGenerator.push_pcm`."""
+        if self._generator is None:
+            raise RuntimeError("AvatarWorker is not started: call start() before push_pcm")
+        await self._generator.push_pcm(samples, sample_rate, num_channels=num_channels)
+
+    async def flush_segment(self) -> None:
+        """Ends the current PCM reply segment. See `LingospeakVideoGenerator.flush_segment`."""
+        if self._generator is None:
+            raise RuntimeError(
+                "AvatarWorker is not started: call start() before flush_segment"
+            )
+        await self._generator.flush_segment()
 
     async def wait_closed(self) -> None:
         """Waits until the worker's room connection drops."""
