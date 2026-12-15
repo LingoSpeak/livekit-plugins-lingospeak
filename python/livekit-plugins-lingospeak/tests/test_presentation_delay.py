@@ -139,3 +139,25 @@ def test_clear_buffer_drops_held_video() -> None:
 
 def test_delay_is_two_frames() -> None:
     assert PRESENTATION_VIDEO_DELAY_FRAMES == 2
+
+
+def test_forward_debug_counts_only_when_debug_enabled() -> None:
+    videos = [_video_frame() for _ in range(3)]
+    runner, _sync, _receiver = _make_runner(
+        [*videos, AudioSegmentEnd(interrupted=False)]
+    )
+
+    asyncio.run(runner._forward_video())
+    assert getattr(runner, "_debug_forward_counts", None) is None
+
+    runner2, _sync2, _receiver2 = _make_runner(
+        [*videos, AudioSegmentEnd(interrupted=False)]
+    )
+    runner2._debug_frames = True
+    asyncio.run(runner2._forward_video())
+    assert runner2._debug_forward_counts == {
+        "video_received": 3,
+        "video_pushed": 1,
+        "video_flushed": 2,
+        "video_dropped_held": 0,
+    }
