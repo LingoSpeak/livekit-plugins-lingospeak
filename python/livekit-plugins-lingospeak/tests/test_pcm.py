@@ -1,0 +1,201 @@
+"""PCM-first API: raw buffers drive the generator with no AgentSession and
+no input `rtc.AudioFrame`, through int16 and float paths alike."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from array import array
+
+import pytest
+from livekit import rtc
+from livekit.agents.voice.avatar import AudioSegmentEnd
+
+from livekit.plugins.lingospeak import (
+    AvatarWorker,
+    LingospeakAvatarConfig,
+    LingospeakAvatarSession,
+)
+from livekit.plugins.lingospeak._resample import float_to_int16_bytes
+from test_unit import FakeEngine, collect_until_segment_end, make_generator
+
+
+def tone_floats(rate: int, seconds: float) -> array:
+    total = int(rate * seconds)
+    return array(
+        "f",
+        (0.3 * math.sin(2 * math.pi * 300 * i / rate) for i in range(total)),
+    )
+
+
+async def collect(gen, fake: FakeEngine):
+    items = await collect_until_segment_end(gen.__aiter__())
+    videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+    audios = [i for i in items if isinstance(i, rtc.AudioFrame)]
+    assert isinstance(items[-1], AudioSegmentEnd)
+    assert items[-1].interrupted is False
+    assert fake.flush_count >= 1
+    return videos, audios
+
+
+def test_int16_bytes_at_odd_chunking_drive_a_segment() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            pcm = float_to_int16_bytes(tone_floats(16000, 0.4))
+            view = memoryview(pcm)
+            sent = 0
+            while sent < len(view):
+                n = min(777 * 2, len(view) - sent)
+                await gen.push_pcm(view[sent : sent + n], 16000)
+                sent += n
+            await gen.flush_segment()
+            videos, audios = await collect(gen, fake)
+            assert len(videos) == 10
+            assert sum(a.samples_per_channel for a in audios) == 19200
+            assert all(a.sample_rate == 48000 for a in audios)
+            assert gen.stats["segments"] == 1
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_float_array_at_44100_resamples_to_the_published_rate() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            samples = tone_floats(44100, 0.4)
+            await gen.push_pcm(samples[:10000], 44100)
+            await gen.push_pcm(samples[10000:], 44100)
+            await gen.flush_segment()
+            videos, audios = await collect(gen, fake)
+            assert len(videos) == 10
+            assert sum(a.samples_per_channel for a in audios) == 19200
+            assert fake.rate == 44100
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_int16_and_float64_arrays_and_a_second_segment() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            ints = array("h", (int(v * 32767) for v in tone_floats(24000, 0.2)))
+            await gen.push_pcm(ints, 24000)
+            await gen.flush_segment()
+            videos, audios = await collect(gen, fake)
+            assert len(videos) == 5
+            assert sum(a.samples_per_channel for a in audios) == 9600
+
+            doubles = array("d", tone_floats(24000, 0.2))
+            await gen.push_pcm(doubles, 24000)
+            await gen.flush_segment()
+            videos, audios = await collect(gen, fake)
+            assert len(videos) == 5
+            assert sum(a.samples_per_channel for a in audios) == 9600
+            assert gen.stats["segments"] == 2
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_stereo_int16_is_downmixed_by_averaging() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            # 16000 frames at 16 kHz stereo: L=16384, R=0, so mono is 0.25.
+            interleaved = array("h", [16384, 0] * 16000)
+            await gen.push_pcm(interleaved, 16000, num_channels=2)
+            assert fake.pending
+            assert all(abs(v - 0.25) < 1e-6 for v in fake.pending)
+            await gen.flush_segment()
+            videos, audios = await collect(gen, fake)
+            assert len(videos) == 25
+            assert sum(a.samples_per_channel for a in audios) == 48000
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_push_pcm_rejects_bad_inputs_without_opening_a_segment() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            with pytest.raises(ValueError, match="sample_rate"):
+                await gen.push_pcm(array("f", [0.1]), 0)
+            with pytest.raises(TypeError, match="push_pcm samples"):
+                await gen.push_pcm("not a buffer", 16000)
+            with pytest.raises(ValueError, match="num_channels"):
+                await gen.push_pcm(array("f", [0.1]), 16000, num_channels=0)
+            await gen.push_pcm(b"", 16000)
+            assert gen.stats["segments"] == 0
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_numpy_like_float32_buffer_is_accepted() -> None:
+    class FakeBuffer:
+        dtype = "float32"
+
+        def __init__(self, samples: array) -> None:
+            self._samples = samples
+
+        def tobytes(self) -> bytes:
+            return self._samples.tobytes()
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            await gen.push_pcm(FakeBuffer(tone_floats(16000, 0.2)), 16000)
+            await gen.flush_segment()
+            videos, audios = await collect(gen, fake)
+            assert len(videos) == 5
+            assert sum(a.samples_per_channel for a in audios) == 9600
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_session_and_worker_delegates_require_a_started_avatar() -> None:
+    async def scenario() -> None:
+        config = LingospeakAvatarConfig(avatar_package="unused")
+        session = LingospeakAvatarSession(config)
+        with pytest.raises(RuntimeError, match="not started"):
+            await session.push_pcm(array("f", [0.1]), 16000)
+        with pytest.raises(RuntimeError, match="not started"):
+            await session.flush_segment()
+
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        session._generator = gen
+        try:
+            await session.push_pcm(float_to_int16_bytes(tone_floats(16000, 0.2)), 16000)
+            await session.flush_segment()
+            videos, audios = await collect(gen, fake)
+            assert len(videos) == 5
+            assert sum(a.samples_per_channel for a in audios) == 9600
+        finally:
+            await gen.aclose()
+            session._generator = None
+
+        worker = AvatarWorker(config)
+        with pytest.raises(RuntimeError, match="not started"):
+            await worker.push_pcm(array("f", [0.1]), 16000)
+        with pytest.raises(RuntimeError, match="not started"):
+            await worker.flush_segment()
+
+    asyncio.run(scenario())

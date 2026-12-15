@@ -119,6 +119,26 @@ asyncio.run(main())
 The agent side streams TTS audio with the framework's
 `DataStreamAudioOutput(room=agent_room, destination_identity="lingospeak-avatar")`.
 
+## Raw PCM (no AgentSession)
+
+On a `LingospeakVideoGenerator`, `LingospeakAvatarSession`, or started
+`AvatarWorker`, push raw PCM directly and flush at the end of each reply:
+
+```python
+await avatar.push_pcm(pcm_bytes_or_floats, sample_rate)  # any rate, any chunking
+await avatar.flush_segment()
+```
+
+`samples` may be little-endian int16 bytes (or `bytearray` /
+`memoryview`), an `array` of `h`, `f`, or `d`, or a numpy-like
+int16/float32/float64 buffer, mono by default (`num_channels=` downmixes
+by averaging). Samples are buffered into 40 ms engine chunks at the
+segment rate and the published voice is resampled to the configured
+output rate. `flush_segment()` matches a clean `AudioSegmentEnd`: it
+flushes the buffered tail and ends the segment after the last frame.
+Do not mix `push_pcm` and the Agents data-stream path inside one
+segment.
+
 ## Standalone-worker audio wire contract
 
 A sender that is not using the Agents path streams one reply segment at a
