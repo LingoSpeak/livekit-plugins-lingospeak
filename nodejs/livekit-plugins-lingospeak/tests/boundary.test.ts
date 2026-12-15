@@ -4,9 +4,13 @@
  * The Node sender package is avatar-only: speech audio in, lip-synced
  * audio and video out through the customer's own pipeline. This test
  * fails if product code under `src/` imports a provider package
- * (STT/TTS/LLM/VAD) or if `package.json` declares a provider dependency.
- * Imports are read statically from `import`, `export ... from`,
- * `require()` and dynamic `import()` specifiers.
+ * (STT/TTS/LLM/VAD) or if a discovered `package.json` declares a
+ * provider dependency. Imports are read statically from `import`,
+ * `export ... from`, `require()` and dynamic `import()` specifiers.
+ * Relative imports must stay inside `src/`, dynamic imports with a
+ * non-literal specifier fail closed, and manifests are discovered by
+ * walking the repo (excluding generated and dependency trees) rather
+ * than hard-coded.
  *
  * Exempt by path (explicit list, never scanned as product code):
  * - `tests/` in this package (test code, not shipped)
@@ -20,7 +24,6 @@ import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const SRC_ROOT = join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/src");
-const MANIFEST = join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/package.json");
 
 const EXEMPT_PATHS = [
   "python/livekit-plugins-lingospeak/tests",
@@ -28,12 +31,24 @@ const EXEMPT_PATHS = [
   "nodejs/livekit-plugins-lingospeak/dist",
 ];
 
+const EXPECTED_PACKAGE_JSONS = ["nodejs/livekit-plugins-lingospeak/package.json"];
+
+const SKIP_DIR_NAMES: Record<string, true> = {
+  ".git": true,
+  ".venv": true,
+  "__pycache__": true,
+  "dist": true,
+  "node_modules": true,
+};
+
 const FORBIDDEN_PACKAGES: Record<string, true> = {
   "assemblyai": true,
   "aws-sdk": true,
   "cartesia": true,
+  "cohere-ai": true,
   "deepgram": true,
   "elevenlabs": true,
+  "groq-sdk": true,
   "kokoro-js": true,
   "onnxruntime-node": true,
   "onnxruntime-web": true,
@@ -42,6 +57,7 @@ const FORBIDDEN_PACKAGES: Record<string, true> = {
 };
 
 const FORBIDDEN_PREFIXES = [
+  "@anthropic-ai/",
   "@aws-sdk/client-bedrock",
   "@aws-sdk/client-bedrock-runtime",
   "@aws-sdk/client-polly",
@@ -53,12 +69,16 @@ const FORBIDDEN_PREFIXES = [
   "@google-cloud/speech",
   "@google-cloud/text-to-speech",
   "@livekit/agents-plugin-",
+  "@mistralai/",
+  "@speechmatics/",
 ];
 
 const FILE_SUFFIXES = [".ts", ".js", ".mts", ".cts", ".mjs", ".cjs"];
 
 const IMPORT_PATTERN =
   /(?:import|export)\s+(?:[^'"()]*?\s+from\s+)?['"]([^'"]+)['"]|(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+
+const DYNAMIC_NONLITERAL_PATTERN = /import\s*\(\s*(?!['"])/g;
 
 function packageName(specifier: string): string {
   const parts = specifier.split("/");
@@ -68,13 +88,28 @@ function packageName(specifier: string): string {
   return parts[0];
 }
 
-function forbiddenReason(specifier: string): string | null {
-  if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("node:")) {
+function isInside(child: string, root: string): boolean {
+  const rel = relative(root, child);
+  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !rel.startsWith("/"));
+}
+
+function forbiddenReason(specifier: string, importingFile: string): string | null {
+  if (specifier.startsWith("node:") || specifier.startsWith("/")) {
+    return null;
+  }
+  if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+    const resolved = resolve(dirname(importingFile), specifier);
+    if (!isInside(resolved, SRC_ROOT)) {
+      return "relative import escapes product src tree";
+    }
     return null;
   }
   const package_ = packageName(specifier);
   if (package_.startsWith("@livekit/agents-plugin-")) {
     return "LiveKit Node provider plugin";
+  }
+  if (package_.startsWith("onnxruntime")) {
+    return "ONNX inference runtime package (onnxruntime family)";
   }
   if (FORBIDDEN_PACKAGES[package_] === true || package_.startsWith("kokoro")) {
     return "STT/TTS/LLM/VAD provider package";
@@ -90,6 +125,9 @@ function forbiddenDependencyReason(name: string): string | null {
   if (lowered.startsWith("@livekit/agents-plugin-")) {
     return "LiveKit Node provider plugin";
   }
+  if (lowered.startsWith("onnxruntime")) {
+    return "ONNX inference runtime package (onnxruntime family)";
+  }
   if (FORBIDDEN_PACKAGES[lowered] === true || lowered.startsWith("kokoro")) {
     return "STT/TTS/LLM/VAD provider package";
   }
@@ -99,65 +137,116 @@ function forbiddenDependencyReason(name: string): string | null {
   return null;
 }
 
-function productFiles(dir: string): string[] {
+function walkFiles(dir: string, shouldInclude: (path: string) => boolean): string[] {
   const found: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory() && SKIP_DIR_NAMES[entry.name] === true) {
+      continue;
+    }
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      found.push(...productFiles(full));
-    } else if (entry.isFile() && FILE_SUFFIXES.some((suffix) => entry.name.endsWith(suffix))) {
+      found.push(...walkFiles(full, shouldInclude));
+    } else if (entry.isFile() && shouldInclude(full)) {
       found.push(full);
     }
   }
   return found.sort();
 }
 
-function specifiersIn(path: string): { line: number; specifier: string }[] {
+function productFiles(): string[] {
+  return walkFiles(SRC_ROOT, (path) =>
+    FILE_SUFFIXES.some((suffix) => path.endsWith(suffix)),
+  );
+}
+
+function discoveredPackageJsons(): string[] {
+  return walkFiles(REPO_ROOT, (path) => path.endsWith("package.json")).map((path) =>
+    relative(REPO_ROOT, path).split(sep).join("/"),
+  );
+}
+
+function importViolations(path: string): { count: number; violations: string[] } {
   const text = readFileSync(path, "utf8");
-  const found: { line: number; specifier: string }[] = [];
+  const rel = relative(REPO_ROOT, path).split(sep).join("/");
+  const violations: string[] = [];
+  let count = 0;
   for (const match of text.matchAll(IMPORT_PATTERN)) {
     const specifier = match[1] ?? match[2] ?? "";
+    count += 1;
     const line = text.slice(0, match.index).split("\n").length;
-    found.push({ line, specifier });
+    const reason = forbiddenReason(specifier, path);
+    if (reason) {
+      violations.push(`${rel}:${line}: import ${specifier} (${reason})`);
+    }
   }
-  return found;
+  for (const match of text.matchAll(DYNAMIC_NONLITERAL_PATTERN)) {
+    count += 1;
+    const line = text.slice(0, match.index).split("\n").length;
+    violations.push(`${rel}:${line}: dynamic import with non-literal specifier (fail closed)`);
+  }
+  return { count, violations };
 }
 
 describe("avatar-only boundary (Node)", () => {
   it("product src has no provider imports", () => {
     expect(existsSync(SRC_ROOT)).toBe(true);
-    const files = productFiles(SRC_ROOT);
+    const files = productFiles();
     expect(files.length).toBeGreaterThan(0);
     const violations: string[] = [];
     let importCount = 0;
     for (const file of files) {
-      for (const { line, specifier } of specifiersIn(file)) {
-        importCount += 1;
-        const reason = forbiddenReason(specifier);
-        if (reason) {
-          violations.push(`${relative(REPO_ROOT, file)}:${line}: import ${specifier} (${reason})`);
-        }
-      }
+      const result = importViolations(file);
+      importCount += result.count;
+      violations.push(...result.violations);
     }
     expect(importCount).toBeGreaterThan(0);
     expect(violations).toEqual([]);
   });
 
-  it("package.json declares no provider dependencies", () => {
-    const manifest = JSON.parse(readFileSync(MANIFEST, "utf8")) as Record<string, unknown>;
-    const names: string[] = [];
-    for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
-      const group = manifest[field];
-      if (group && typeof group === "object") {
-        names.push(...Object.keys(group as Record<string, string>));
+  it("discovered package.json files declare no provider dependencies", () => {
+    const manifests = discoveredPackageJsons();
+    expect(manifests).toEqual(EXPECTED_PACKAGE_JSONS);
+    const violations: string[] = [];
+    let nameCount = 0;
+    for (const rel of manifests) {
+      const manifest = JSON.parse(readFileSync(join(REPO_ROOT, rel), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      const names: string[] = [];
+      for (const field of [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+      ]) {
+        const group = manifest[field];
+        if (group && typeof group === "object") {
+          names.push(...Object.keys(group as Record<string, string>));
+        }
+      }
+      nameCount += names.length;
+      for (const name of names) {
+        const reason = forbiddenDependencyReason(name);
+        if (reason) {
+          violations.push(`${rel}: ${name} (${reason})`);
+        }
       }
     }
-    expect(names.length).toBeGreaterThan(0);
-    const violations = names
-      .map((name) => ({ name, reason: forbiddenDependencyReason(name) }))
-      .filter((entry) => entry.reason !== null)
-      .map((entry) => `package.json: ${entry.name} (${entry.reason})`);
+    expect(nameCount).toBeGreaterThan(0);
     expect(violations).toEqual([]);
+  });
+
+  it("provider lists are pinned", () => {
+    for (const name of Object.keys(FORBIDDEN_PACKAGES)) {
+      expect(forbiddenDependencyReason(name), name).not.toBeNull();
+    }
+    expect(forbiddenDependencyReason("@anthropic-ai/sdk")).not.toBeNull();
+    expect(forbiddenDependencyReason("@mistralai/mistralai")).not.toBeNull();
+    expect(forbiddenDependencyReason("@speechmatics/client")).not.toBeNull();
+    expect(forbiddenDependencyReason("onnxruntime-silicon")).not.toBeNull();
+    expect(forbiddenDependencyReason("onnxruntime-gpu")).not.toBeNull();
+    expect(forbiddenDependencyReason("onnxruntime-directml")).not.toBeNull();
   });
 
   it("exempt paths are explicit and outside product src", () => {
