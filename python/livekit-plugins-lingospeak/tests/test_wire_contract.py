@@ -321,7 +321,7 @@ def test_session_start_rejects_a_preset_sender_that_is_not_the_caller(monkeypatc
         try:
             with pytest.raises(ValueError, match="start\\(\\)-calling agent"):
                 await session.start(FakeAgentSession(), FakeAgentRoom())
-            assert connected == [("wss://127.0.0.1:7880", "worker-token")]
+            assert connected == []
             assert session._runner is None
             assert session._generator is None
         finally:
