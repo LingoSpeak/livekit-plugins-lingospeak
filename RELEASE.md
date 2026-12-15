@@ -165,8 +165,8 @@ cd <RUNTIME>                      # lingospeak-runtime checkout
 git fetch origin && git checkout main && git pull --ff-only
 git rev-parse HEAD                # must equal recorded RUNTIME_COMMIT
 rustup target add aarch64-apple-darwin x86_64-apple-darwin   # [INFERENCE: target installs not recorded for v0.1.0]
-CARGO_TARGET_DIR="$(mktemp -d)" cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --target aarch64-apple-darwin
-CARGO_TARGET_DIR=... cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --target x86_64-apple-darwin
+CARGO_TARGET_DIR="$(mktemp -d)" cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --features onnx --target aarch64-apple-darwin
+CARGO_TARGET_DIR=... cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --features onnx --target x86_64-apple-darwin
 ```
 
 `[INFERENCE: the per-target `--target` flags and a dedicated
@@ -188,9 +188,13 @@ tar -czf lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz -C "$STAGE" l
 tar -tzf lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz   # exactly one entry: lingospeak-avatar-helper
 ```
 
-macOS only: speech rendering requires the Core ML loader, so the helper
-renders speech on Apple platforms (Python README platform note). No Linux
-helper is shipped until a portable loader lands.
+macOS only: the helper renders speech on Apple platforms, through the
+Core ML loader for Core ML pairs and, with `--features onnx` on both target
+builds, the portable ONNX loader for ONNX pairs. Without the feature a
+macOS build falls through to the Core ML loader and cannot render an ONNX
+pair at all (the 0.1.7 tarball had exactly this defect; the runtime
+`onnx_helper_pair` test guards the packed-pair path). No Linux helper is
+shipped until a portable loader lands.
 
 ## Step 5: hash recording
 

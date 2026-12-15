@@ -52,7 +52,7 @@ runtime repository:
 ```sh
 git clone https://github.com/LingoSpeak/lingospeak-runtime
 cd lingospeak-runtime
-cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper
+cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --features onnx
 # binary: target/release/lingospeak-avatar-helper
 ```
 
