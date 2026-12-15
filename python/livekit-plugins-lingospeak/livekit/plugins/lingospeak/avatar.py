@@ -1369,13 +1369,13 @@ class LingospeakAvatarSession(_BaseAvatarSession):
                 "server-side and are never created by this plugin"
             )
         self._config.validate_hosted_start()
+        self._config = _bind_agents_sender(
+            self._config, room.local_participant.identity
+        )
         worker_room = rtc.Room()
         self._worker_room = worker_room
         try:
             await worker_room.connect(url, token)
-            self._config = _bind_agents_sender(
-                self._config, room.local_participant.identity
-            )
             self._runner, self._receiver, self._generator = _make_runner(
                 worker_room, self._config, on_engine_fatal=self._handle_generator_fatal
             )
