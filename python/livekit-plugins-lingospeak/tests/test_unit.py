@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
+import sys
 import threading
 import time
 from array import array
@@ -30,7 +32,15 @@ from livekit.plugins.lingospeak import (
     LingospeakVideoGenerator,
     MeteringSession,
 )
-from livekit.plugins.lingospeak._engine import EngineError, EngineFrame, SubprocessEngine
+import livekit.plugins.lingospeak._engine as _engine_module
+from livekit.plugins.lingospeak._engine import (
+    CMD_IDLE,
+    CMD_POKE,
+    EngineError,
+    EngineFrame,
+    SubprocessEngine,
+    _HEADER,
+)
 from livekit.plugins.lingospeak.avatar import (
     SEGMENT_END_IDLE_GRACE_FRAMES,
     _CodecAvatarRunner,
@@ -53,6 +63,7 @@ class FakeEngine:
         self.closes = 0
         self.closing_frames: list = []
         self._closing_pending: list = []
+        self.broken = False
         self.states: list[int] = []
         self._replies: deque = deque()
         self._current: list | None = None
@@ -497,6 +508,380 @@ def test_subprocess_engine_refuses_a_binary_that_exits_before_ready():
 
     with pytest.raises(EngineError, match="cannot start"):
         SubprocessEngine("/nonexistent/lingospeak-avatar-helper", "unused.lsavatar")
+
+
+_FAKE_HELPER = '''
+import os, signal, struct, sys, time
+HEADER = struct.Struct("<BI")
+FRAME_HDR = struct.Struct("<IIIIB")
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+def send(kind, payload=b""):
+    out.write(HEADER.pack(kind, len(payload)) + payload); out.flush()
+def read_exact(n):
+    buf = b""
+    while len(buf) < n:
+        chunk = inp.read(n - len(buf))
+        if not chunk: return None
+        buf += chunk
+    return buf
+def idle_payload():
+    w = h = 4; count = 640
+    return FRAME_HDR.pack(w, h, 16000, count, 4) + bytes(w*h*4) + b"\\x00" * (count*4)
+send(10)
+while True:
+    hdr = read_exact(HEADER.size)
+    if hdr is None: break
+    kind, length = HEADER.unpack(hdr)
+    if length: read_exact(length)
+    if kind == 6: break
+    if kind == 4:
+        mode = os.environ.get("LINGOSPEAK_FAKE_HELPER_MODE")
+        if mode == "wedge_ignore_term":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            while True: time.sleep(3600)
+        if mode == "wedge":
+            while True: time.sleep(3600)
+        send(8)
+    elif kind == 5:
+        send(7, idle_payload()); send(8)
+'''
+
+
+def _write_fake_helper(tmp_path) -> str:
+    helper = tmp_path / "fake_helper.py"
+    helper.write_text(f"#!{sys.executable}\n" + _FAKE_HELPER)
+    helper.chmod(0o755)
+    return str(helper)
+
+
+def _reap_helper(engine) -> None:
+    proc = engine._proc
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_subprocess_engine_pump_times_out_when_helper_never_answers(tmp_path, monkeypatch):
+    monkeypatch.setenv("LINGOSPEAK_FAKE_HELPER_MODE", "wedge")
+    engine = SubprocessEngine(_write_fake_helper(tmp_path), "unused.lsavatar", io_timeout=0.5)
+    try:
+        start = time.monotonic()
+        with pytest.raises(EngineError, match="timed out"):
+            engine.pump_frames()
+        elapsed = time.monotonic() - start
+        assert 0.4 <= elapsed < 2.0
+        start = time.monotonic()
+        with pytest.raises(EngineError):
+            engine.feed(array("f", [0.0] * 640), 16000)
+        assert time.monotonic() - start < 1.0
+        start = time.monotonic()
+        engine.close()
+        assert time.monotonic() - start < 8.0
+        assert engine._proc.poll() is not None
+    finally:
+        engine.close()
+        _reap_helper(engine)
+
+
+def test_subprocess_engine_close_kills_helper_that_ignores_sigterm(tmp_path, monkeypatch):
+    monkeypatch.setenv("LINGOSPEAK_FAKE_HELPER_MODE", "wedge_ignore_term")
+    engine = SubprocessEngine(_write_fake_helper(tmp_path), "unused.lsavatar", io_timeout=0.5)
+    try:
+        start = time.monotonic()
+        with pytest.raises(EngineError, match="timed out"):
+            engine.pump_frames()
+        assert time.monotonic() - start < 2.0
+        start = time.monotonic()
+        engine.close()
+        assert time.monotonic() - start < 8.0
+        assert engine._proc.poll() is not None
+    finally:
+        engine.close()
+        _reap_helper(engine)
+
+
+def test_subprocess_engine_roundtrip_with_answering_helper(tmp_path, monkeypatch):
+    monkeypatch.setenv("LINGOSPEAK_FAKE_HELPER_MODE", "ok")
+    engine = SubprocessEngine(_write_fake_helper(tmp_path), "unused.lsavatar", io_timeout=5.0)
+    try:
+        engine.feed(array("f", [0.0] * 640), 16000)
+        assert engine.pump_frames() == []
+        frame = engine.idle_frame()
+        assert frame.idle and frame.width == 4
+    finally:
+        engine.close()
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def _pipe_engine(monkeypatch, select_fn, *, io_timeout: float = 10.0):
+    """A SubprocessEngine over real pipe fds, driven by a fake clock and select.
+
+    ``select_fn(clock, rlist, wlist, timeout)`` is scripted by each test and
+    returns the ``(readable, writable, exceptional)`` triple; the recorded
+    select timeouts are the simulated waits, so no test sleeps in real time.
+    Returns ``(engine, clock, timeouts, fds)``; the caller closes the fds.
+    """
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    clock = _FakeClock()
+    timeouts: list = []
+
+    def recording_select(rlist, wlist, _xlist, timeout=None):
+        timeouts.append(timeout)
+        return select_fn(clock, rlist, wlist, timeout)
+
+    monkeypatch.setattr(
+        _engine_module, "time", SimpleNamespace(monotonic=clock.monotonic)
+    )
+    monkeypatch.setattr(
+        _engine_module, "select", SimpleNamespace(select=recording_select)
+    )
+    engine = object.__new__(SubprocessEngine)
+    engine._lock = threading.Lock()
+    engine._closed = False
+    engine._broken = False
+    engine._io_timeout = io_timeout
+    engine._stderr_lines = deque(maxlen=50)
+    engine.helper_version = None
+    engine._state_supported = False
+    engine._warned_legacy_state = False
+    engine._proc = SimpleNamespace(
+        stdin=SimpleNamespace(fileno=lambda: stdin_write),
+        stdout=SimpleNamespace(fileno=lambda: stdout_read),
+        poll=lambda: None,
+    )
+    return engine, clock, timeouts, (stdin_read, stdin_write, stdout_read, stdout_write)
+
+
+def _close_pipe_fds(fds) -> None:
+    for fd in fds:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("op,cmd", [("pump_frames", CMD_POKE), ("idle_frame", CMD_IDLE)])
+def test_poke_and_idle_deadline_covers_write_plus_read(monkeypatch, op, cmd):
+    """One deadline per op: a slow write eats the budget, the read gets the rest.
+
+    The write select advances the fake clock 6 s (of the 10 s io_timeout) and
+    reports writable; the read select then reports nothing, as a select that
+    waited out its timeout would. The engine must ask select for the remaining
+    4 s of the same deadline, not a fresh 10 s — a stalled read after the slow
+    write still fails within the 10 s bound.
+    """
+
+    def select_fn(clock, rlist, wlist, timeout):
+        if wlist:
+            clock.now += 6.0
+            return [], list(wlist), []
+        return [], [], []
+
+    engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn)
+    try:
+        with pytest.raises(
+            EngineError,
+            match="timed out after 10s waiting for a response from the helper",
+        ):
+            getattr(engine, op)()
+        assert engine.broken
+        assert timeouts == [10.0, 4.0]
+        os.set_blocking(fds[0], False)
+        assert os.read(fds[0], 64) == _HEADER.pack(cmd, 0)
+    finally:
+        _close_pipe_fds(fds)
+
+
+def test_blocking_write_times_out_naming_write_phase(monkeypatch):
+    def select_fn(clock, rlist, wlist, timeout):
+        clock.now += timeout or 0.0  # the simulated wait expires in full
+        return [], [], []
+
+    engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn, io_timeout=3.0)
+    try:
+        with pytest.raises(
+            EngineError, match="timed out after 3s waiting to write to the helper"
+        ):
+            engine.feed(array("f", [0.0] * 640), 16000)
+        assert engine.broken
+        assert timeouts == [3.0]
+        assert clock.now == 3.0
+    finally:
+        _close_pipe_fds(fds)
+
+
+def test_startup_read_timeout_names_startup_bound(monkeypatch):
+    readable_calls = 0
+
+    def select_fn(clock, rlist, wlist, timeout):
+        nonlocal readable_calls
+        if rlist:
+            readable_calls += 1
+            # The ready bytes start arriving, then the message stalls.
+            return (list(rlist), [], []) if readable_calls == 1 else ([], [], [])
+        return [], list(wlist), []
+
+    engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn)
+    try:
+        with pytest.raises(
+            EngineError,
+            match="timed out after 60s waiting for the startup ready message",
+        ):
+            engine._await_ready(60.0)
+        assert timeouts == [0.5, 60.0]
+    finally:
+        _close_pipe_fds(fds)
+
+
+def test_generator_survives_engine_feed_failure():
+    class RaisingEngine(FakeEngine):
+        def feed(self, samples, sample_rate):
+            raise EngineError("helper wedged")
+
+    async def scenario() -> None:
+        gen = make_generator(RaisingEngine())
+        frame = next(tone_frames(16000, 0.04))
+        await gen.push_audio(frame)  # must not raise out of the receiver loop
+        items = await asyncio.wait_for(
+            collect_until_segment_end(gen.__aiter__()), timeout=5
+        )
+        assert isinstance(items[-1], AudioSegmentEnd)
+        assert items[-1].interrupted is True
+        await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_generator_survives_engine_flush_failure():
+    class RaisingFlushEngine(FakeEngine):
+        def flush_tail(self):
+            raise EngineError("helper wedged on flush")
+
+    async def scenario() -> None:
+        gen = make_generator(RaisingFlushEngine())
+        await gen.push_audio(next(tone_frames(16000, 0.04)))
+        await gen.flush_segment()  # must not raise out of the flush path
+        items = await asyncio.wait_for(
+            collect_until_segment_end(gen.__aiter__()), timeout=5
+        )
+        assert isinstance(items[-1], AudioSegmentEnd)
+        assert items[-1].interrupted is True
+        await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_generator_survives_buffered_feed_failure_on_flush():
+    class RaisingFeedEngine(FakeEngine):
+        def feed(self, samples, sample_rate):
+            raise EngineError("helper wedged")
+
+    async def scenario() -> None:
+        gen = make_generator(RaisingFeedEngine())
+        # 20 ms stays buffered (under one 40 ms chunk), so the first feed
+        # attempt happens inside the flush, not the push.
+        await gen.push_audio(next(tone_frames(16000, 0.02)))
+        await gen.flush_segment()  # must not raise out of the flush path
+        items = await asyncio.wait_for(
+            collect_until_segment_end(gen.__aiter__()), timeout=5
+        )
+        assert isinstance(items[-1], AudioSegmentEnd)
+        assert items[-1].interrupted is True
+        await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_generator_ends_after_broken_idle_failure_without_spinning(caplog):
+    class BrokenIdleEngine(FakeEngine):
+        def idle_frame(self, presented=None) -> EngineFrame:
+            raise EngineError("the helper is broken after a timed-out or failed io operation")
+
+    engine = BrokenIdleEngine()
+    engine.broken = True
+    gen = make_generator(engine)
+
+    async def scenario() -> None:
+        agen = gen.__aiter__()
+        try:
+            start = time.monotonic()
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(agen.__anext__(), timeout=3)
+            assert time.monotonic() - start < 3
+        finally:
+            await gen.aclose()
+
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.lingospeak"):
+        asyncio.run(scenario())
+    records = [r for r in caplog.records if r.name == "livekit.plugins.lingospeak"]
+    assert len(records) == 1
+    assert "broken" in records[0].getMessage()
+    assert gen.stats["engine_errors"] == 1
+
+
+def test_generator_ends_after_anchored_broken_idle_failure(caplog):
+    """An anchored helper (0.2.18+) whose idle draw fails ends the
+    generator instead of spinning: no idle frames are presented after
+    the failure and exactly one engine error is counted."""
+
+    class AnchoredBrokenIdleEngine(FakeEngine):
+        def idle_frame(self, presented=None) -> EngineFrame:
+            raise EngineError("the helper is broken after a timed-out or failed io operation")
+
+    engine = AnchoredBrokenIdleEngine()
+    engine.broken = True
+    engine.helper_version = "0.2.18"
+    gen = make_generator(engine)
+
+    async def scenario() -> None:
+        agen = gen.__aiter__()
+        try:
+            start = time.monotonic()
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(agen.__anext__(), timeout=3)
+            assert time.monotonic() - start < 3
+        finally:
+            await gen.aclose()
+
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.lingospeak"):
+        asyncio.run(scenario())
+    records = [r for r in caplog.records if r.name == "livekit.plugins.lingospeak"]
+    assert len(records) == 1
+    assert "broken" in records[0].getMessage()
+    assert gen.stats["engine_errors"] == 1
+    assert gen.stats["idle_frames"] == 0
+
+
+def test_generator_recovers_from_transient_idle_failure():
+    class FlakyIdleEngine(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.idle_calls = 0
+
+        def idle_frame(self, presented=None) -> EngineFrame:
+            self.idle_calls += 1
+            if self.idle_calls < 3:
+                raise EngineError("transient idle failure")
+            return super().idle_frame()
+
+    async def scenario() -> None:
+        gen = make_generator(FlakyIdleEngine())
+        agen = gen.__aiter__()
+        try:
+            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(item, rtc.VideoFrame)
+            assert bytes(item.data)[0] == 255
+            assert gen.stats["engine_errors"] == 2
+            assert gen.stats["idle_frames"] == 1
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
 
 
 import inspect
