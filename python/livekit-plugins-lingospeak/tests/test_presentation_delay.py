@@ -22,8 +22,8 @@ from livekit.plugins.lingospeak.avatar import (
 )
 
 
-def _video_frame() -> rtc.VideoFrame:
-    return rtc.VideoFrame(2, 2, rtc.VideoBufferType.RGBA, bytes(16))
+def _video_frame(fill: int = 0) -> rtc.VideoFrame:
+    return rtc.VideoFrame(2, 2, rtc.VideoBufferType.RGBA, bytes([fill]) * 16)
 
 
 def _audio_frame() -> rtc.AudioFrame:
@@ -49,9 +49,17 @@ class _FakeGenerator:
 class _FakeSynchronizer:
     def __init__(self):
         self.pushed = []
+        self.pending = []
+        self.events = []
 
     async def push(self, frame, timestamp=None):
         self.pushed.append(frame)
+        self.pending.append(frame)
+        self.events.append(("push", frame))
+
+    async def clear_queue(self):
+        self.events.append(("clear", None))
+        self.pending.clear()
 
 
 class _FakeAudioReceiver:
@@ -133,6 +141,51 @@ def test_clear_buffer_drops_held_video() -> None:
         assert runner._held_video_frames == deque()
         for task in list(runner._tasks):
             await task
+
+    asyncio.run(main())
+
+
+def test_interrupted_segment_end_clears_synchronizer_so_rest_frame_presents_next() -> None:
+    speech_videos = [_video_frame(1), _video_frame(2), _video_frame(3)]
+    audios = [_audio_frame() for _ in range(3)]
+    # The generator yields idle rest frames after an interrupted end;
+    # three of them push the first rest frame past the presentation hold.
+    rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
+    frames = [
+        speech_videos[0], audios[0],
+        speech_videos[1], audios[1],
+        AudioSegmentEnd(interrupted=True),
+        *rests,
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, sync, _receiver = _make_runner(frames)
+
+    asyncio.run(runner._forward_video())
+
+    clear_at = [i for i, (kind, _frame) in enumerate(sync.events) if kind == "clear"]
+    assert len(clear_at) == 1
+    first_rest_push = next(
+        i for i, (kind, frame) in enumerate(sync.events)
+        if kind == "push" and frame is rests[0]
+    )
+    assert clear_at[0] < first_rest_push
+    # Stale speech pushed before the interrupt never presents: only the
+    # rest frames pushed after the clear remain pending in the sync queue.
+    assert sync.pending == rests
+
+
+def test_clear_buffer_clears_synchronizer_queues() -> None:
+    async def main() -> None:
+        runner, sync, _receiver = _make_runner([])
+        await sync.push(_video_frame(1))
+        await sync.push(_audio_frame())
+        runner._held_video_frames.append(_video_frame(2))
+        runner._on_clear_buffer()
+        assert runner._held_video_frames == deque()
+        for task in list(runner._tasks):
+            await task
+        assert sync.pending == []
+        assert ("clear", None) in sync.events
 
     asyncio.run(main())
 
