@@ -1552,12 +1552,19 @@ class LingospeakVideoGenerator(
         self._next_due = max(self._next_due, time.monotonic()) + interval
 
     def _to_video_frame(self, frame) -> rtc.VideoFrame:
-        return rtc.VideoFrame(
+        video = rtc.VideoFrame(
             frame.width,
             frame.height,
             rtc.VideoBufferType.RGBA,
             _bgra_to_rgba(frame.bgra),
         )
+        if not frame.idle and not frame.is_speech:
+            # A rest-drawn reply frame: a cross-fade tail frame past the
+            # last audible chunk, or a closing frame. Tagging it lets the
+            # runner tell these apart from stale speech when a clear
+            # lands after this generator already yielded them.
+            video._lingospeak_fade_tail = True
+        return video
 
     def _to_audio_frame(self, frame) -> rtc.AudioFrame | None:
         if frame.idle:
@@ -1605,6 +1612,8 @@ class _CodecAvatarRunner(AvatarRunner):
         # before start() raises AttributeError and masks cancellation.
         self._read_audio_atask = None
         self._held_video_frames: deque = deque()
+        self._cleared_tail_frames: deque = deque()
+        self._sync_clear_task = None
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
         self._debug_forward_counts: dict[str, int] = {
             "video_received": 0,
@@ -1630,9 +1639,11 @@ class _CodecAvatarRunner(AvatarRunner):
         async for frame in self._video_gen:
             if isinstance(frame, AudioSegmentEnd):
                 if frame.interrupted:
+                    self._stash_cleared_tail_frames()
                     await self._clear_synchronizer_queues()
                     self._debug_count("video_dropped_held", len(self._held_video_frames))
                     self._held_video_frames.clear()
+                    await self._flush_cleared_tail_frames()
                 else:
                     await self._flush_held_video()
                 if self._debug_frames:
@@ -1655,6 +1666,12 @@ class _CodecAvatarRunner(AvatarRunner):
                         self._tasks.add(task)
                         task.add_done_callback(self._tasks.discard)
                 continue
+
+            if self._cleared_tail_frames_stash():
+                # A clear landed after the segment end was already
+                # processed: present the preserved fade tail before this
+                # frame, so rest does not cut in ahead of it.
+                await self._flush_cleared_tail_frames()
 
             if not self._video_publication:
                 await self._publish_track()
@@ -1684,6 +1701,59 @@ class _CodecAvatarRunner(AvatarRunner):
             await self._av_sync.push(self._held_video_frames.popleft())
             self._debug_count("video_flushed")
 
+    def _cleared_tail_frames_stash(self) -> deque:
+        stash = getattr(self, "_cleared_tail_frames", None)
+        if stash is None:
+            stash = deque()
+            self._cleared_tail_frames = stash
+        return stash
+
+    def _stash_cleared_tail_frames(self) -> None:
+        """Keeps yielded fade-tail frames that a clear is about to drop.
+
+        A flushed reply's rest-drawn tail frames are not stale speech:
+        they are the cross-fade to the rest picture, already yielded by
+        the generator into this runner's hold queue or the
+        synchronizer's queue, so the generator-side preservation in
+        `_interrupt_local` cannot see them. Stale speech frames are
+        still dropped; only frames the generator tagged as fade tail
+        are kept, in presentation order (synchronizer queue first,
+        then the hold queue), to be pushed back after the clear.
+        """
+        stash = self._cleared_tail_frames_stash()
+        seen = {id(frame) for frame in stash}
+        queue = getattr(self._av_sync, "_video_queue", None)
+        pending = getattr(queue, "_queue", None)
+        if pending is not None:
+            for item in list(pending):
+                frame = item[0] if isinstance(item, tuple) else item
+                if getattr(frame, "_lingospeak_fade_tail", False) and id(frame) not in seen:
+                    stash.append(frame)
+                    seen.add(id(frame))
+        for frame in list(self._held_video_frames):
+            if getattr(frame, "_lingospeak_fade_tail", False) and id(frame) not in seen:
+                stash.append(frame)
+                seen.add(id(frame))
+
+    async def _flush_cleared_tail_frames(self) -> None:
+        """Pushes the preserved fade tail to the synchronizer, in order.
+
+        Waits for a pending synchronizer clear first: that clear drains
+        the synchronizer queue, so pushing ahead of it would drop the
+        tail it is meant to present.
+        """
+        stash = self._cleared_tail_frames_stash()
+        if not stash:
+            return
+        clear_task = getattr(self, "_sync_clear_task", None)
+        if clear_task is not None and not clear_task.done():
+            await clear_task
+        frames = list(stash)
+        stash.clear()
+        for frame in frames:
+            await self._av_sync.push(frame)
+            self._debug_count("video_pushed")
+
     def _debug_count(self, key: str, delta: int = 1) -> None:
         """Counts forwarded frames for debug diagnostics; no-op when off."""
         if not self._debug_frames:
@@ -1712,9 +1782,11 @@ class _CodecAvatarRunner(AvatarRunner):
 
     def _on_clear_buffer(self) -> None:
         """Drops held video, clears synchronizer queues, then the framework step."""
+        self._stash_cleared_tail_frames()
         self._debug_count("video_dropped_held", len(self._held_video_frames))
         self._held_video_frames.clear()
         clear_task = asyncio.create_task(self._clear_synchronizer_queues())
+        self._sync_clear_task = clear_task
         self._tasks.add(clear_task)
         clear_task.add_done_callback(self._tasks.discard)
         super()._on_clear_buffer()
