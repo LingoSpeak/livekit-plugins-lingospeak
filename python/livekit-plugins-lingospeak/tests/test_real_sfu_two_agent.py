@@ -30,6 +30,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from array import array
@@ -42,6 +43,7 @@ from livekit.api import AccessToken, VideoGrants
 
 from livekit.plugins.lingospeak import (
     RPC_CLEAR_BUFFER,
+    RPC_PLAYBACK_SCHEDULED,
     RPC_PLAYBACK_STARTED,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
@@ -53,6 +55,7 @@ from test_unit import FakeEngine
 
 BOUND = "agent-bound"
 OTHER = "agent-other"
+OBSERVER = "observer-1"
 AVATAR = "lingospeak-avatar"
 OTHER_RATE = 24000
 OTHER_SECONDS = 1.0
@@ -173,20 +176,42 @@ class TrackCounter:
         self.audio_frames = 0
         self.loud_audio_samples = 0
         self.codecs: list[str] = []
+        self.kinds: list[str] = []
+        self.first_video_at_ms: int | None = None
         self._tasks: list[asyncio.Task] = []
 
     def on_track_subscribed(self, track, publication, participant) -> None:
         if participant.identity != AVATAR:
             return
         self.codecs.append(getattr(publication, "mime_type", "") or "")
+        kind_names = {
+            rtc.TrackKind.KIND_AUDIO: "audio",
+            rtc.TrackKind.KIND_VIDEO: "video",
+        }
+        self.kinds.append(
+            kind_names.get(track.kind, str(track.kind).lower())
+        )
         if track.kind == rtc.TrackKind.KIND_VIDEO:
             self._tasks.append(asyncio.create_task(self._count_video(rtc.VideoStream(track))))
         elif track.kind == rtc.TrackKind.KIND_AUDIO:
             self._tasks.append(asyncio.create_task(self._count_audio(rtc.AudioStream(track))))
 
     async def _count_video(self, stream) -> None:
-        async for _frame in stream:
+        async for frame in stream:
             self.video_frames += 1
+            if self.first_video_at_ms is None:
+                # Idle frames flow before any speech, so stamp only the
+                # first speech frame: FakeEngine speech frames are solid
+                # gray by frame index, idle frames are solid 255.
+                # VideoStream yields events wrapping the decoded frame.
+                data = getattr(getattr(frame, "frame", frame), "data", None)
+                if data:
+                    try:
+                        first_byte = data[0]
+                    except Exception:
+                        first_byte = 255
+                    if first_byte < 128:
+                        self.first_video_at_ms = int(time.time() * 1000)
 
     async def _count_audio(self, stream) -> None:
         async for event in stream:
@@ -516,6 +541,313 @@ def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
                         sender.detach_from_agent_session()
                     except Exception:
                         pass
+                if runner is not None:
+                    await runner.aclose()
+                if generator is not None:
+                    await generator.aclose()
+                for room in rooms:
+                    if room.isconnected():
+                        await room.disconnect()
+                stop_server(process)
+
+    asyncio.run(scenario())
+
+
+async def _capture_tone(output, rate: int, seconds: float, *, pace: float = 0.0) -> None:
+    """Streams tone as 100 ms frames through a sender output, then flushes."""
+    segment = tone(rate, seconds)
+    per_chunk = rate // 10
+    for offset in range(0, len(segment), per_chunk):
+        piece = segment[offset:offset + per_chunk]
+        await output.capture_frame(
+            rtc.AudioFrame(float_to_int16_bytes(piece), rate, 1, len(piece))
+        )
+        if pace:
+            await asyncio.sleep(pace)
+    output.flush()
+
+
+@pytest.mark.skipif(server_binary() is None, reason="no livekit-server binary present")
+def test_real_sfu_customer_playback_publishes_no_audio():
+    async def scenario() -> None:
+        binary = server_binary()
+        assert binary is not None
+        with tempfile.TemporaryDirectory(prefix="lingospeak-real-sfu-customer-") as tmp:
+            process, url, api_key, api_secret = await _start_server(binary, Path(tmp))
+            rooms: list[rtc.Room] = []
+            runner = None
+            generator = None
+            counter = TrackCounter()
+            try:
+                room_name = f"real-sfu-customer-{secrets.token_hex(4)}"
+
+                observer_room = rtc.Room()
+                observer_room.on("track_subscribed", counter.on_track_subscribed)
+                await observer_room.connect(
+                    url,
+                    mint_token(
+                        api_key, api_secret, OBSERVER, room_name,
+                        can_publish=False, can_subscribe=True, can_publish_data=False,
+                    ),
+                )
+                rooms.append(observer_room)
+
+                bound_token = mint_token(
+                    api_key, api_secret, BOUND, room_name,
+                    can_publish=False, can_subscribe=False, can_publish_data=True,
+                )
+                bound_grants = decode_grants(bound_token)
+                assert bound_grants["canPublish"] is False
+                assert bound_grants["canSubscribe"] is False
+                assert bound_grants["canPublishData"] is True
+                bound_room = rtc.Room()
+                await bound_room.connect(url, bound_token)
+                rooms.append(bound_room)
+
+                other_schedules: list[str] = []
+
+                def record_other_schedule(data):
+                    other_schedules.append(data.caller_identity)
+                    return "ok"
+
+                other_room = rtc.Room()
+                other_token = mint_token(
+                    api_key, api_secret, OTHER, room_name,
+                    can_publish=False, can_subscribe=False, can_publish_data=True,
+                )
+                await other_room.connect(url, other_token)
+                rooms.append(other_room)
+                other_room.local_participant.register_rpc_method(
+                    RPC_PLAYBACK_SCHEDULED, record_other_schedule
+                )
+
+                avatar_token = mint_token(
+                    api_key, api_secret, AVATAR, room_name,
+                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                )
+                avatar_grants = decode_grants(avatar_token)
+                assert avatar_grants["canPublish"] is True
+                assert avatar_grants["canSubscribe"] is False
+                assert avatar_grants["canPublishData"] is True
+
+                engine = RecordingEngine()
+                config = LingospeakAvatarConfig(
+                    avatar_package="unused",
+                    identity=AVATAR,
+                    sender_identity=BOUND,
+                    publish_audio=False,
+                    fps=25.0,
+                )
+                avatar_room = rtc.Room()
+                await avatar_room.connect(url, avatar_token)
+                rooms.append(avatar_room)
+                runner, _receiver, generator = _make_runner(
+                    avatar_room, config, engine=engine
+                )
+                await runner.start()
+
+                assert await wait_until(
+                    lambda: AVATAR in observer_room.remote_participants
+                    and len(
+                        observer_room.remote_participants[AVATAR].track_publications
+                    )
+                    > 0,
+                    20,
+                    "avatar publications visible to the observer",
+                )
+                assert_no_secrets(
+                    list(observer_room.remote_participants.values())
+                    + [
+                        observer_room.local_participant,
+                        bound_room.local_participant,
+                        other_room.local_participant,
+                        avatar_room.local_participant,
+                    ],
+                    [api_key, api_secret, bound_token, other_token, avatar_token],
+                )
+
+                sender = LingospeakAvatarSession(LingospeakAvatarConfig(identity=AVATAR))
+                scheduled: list = []
+                sender.on("playback_scheduled", scheduled.append)
+                output = sender.create_audio_output(bound_room, sample_rate=BOUND_RATE)
+                assert output.on_play_at is not None
+                started: list = []
+                finished: list = []
+                output.on("playback_started", started.append)
+                output.on("playback_finished", finished.append)
+
+                other_output = DataStreamAudioOutput(
+                    other_room, destination_identity=AVATAR, sample_rate=OTHER_RATE
+                )
+                await _capture_tone(other_output, OTHER_RATE, OTHER_SECONDS)
+                assert engine.feeds == []
+                assert generator.stats["segments"] == 0
+                assert scheduled == []
+                assert other_schedules == []
+
+                await _capture_tone(output, BOUND_RATE, BOUND_SECONDS)
+                assert await wait_until(
+                    lambda: len(scheduled) >= 10
+                    and len(finished) == 1
+                    and counter.video_frames >= 10,
+                    20,
+                    "customer playback schedules, finish and video on a real SFU",
+                )
+
+                assert len(scheduled) == 10
+                assert [event.frame_index for event in scheduled] == list(range(10))
+                assert len({event.segment_seq for event in scheduled}) == 1
+                deltas = [
+                    later.play_at_ms - earlier.play_at_ms
+                    for earlier, later in zip(scheduled, scheduled[1:])
+                ]
+                assert all(20 <= delta <= 80 for delta in deltas)
+                assert all(event.sample_rate == BOUND_RATE for event in scheduled)
+                assert all(event.samples_per_frame == 640 for event in scheduled)
+
+                assert counter.kinds == ["video"]
+                assert counter.audio_frames == 0
+                assert counter.loud_audio_samples == 0
+                assert counter.video_frames >= 10
+                assert other_schedules == []
+                # Post hoc totals distinguish the senders by rate: an
+                # unbound segment arriving late would feed at OTHER_RATE.
+                assert sum(count for count, _rate in engine.feeds) == int(
+                    BOUND_RATE * BOUND_SECONDS
+                )
+                assert {rate for _count, rate in engine.feeds} == {BOUND_RATE}
+                assert generator.stats["segments"] == 1
+
+                assert counter.first_video_at_ms is not None
+                lead_observed = counter.first_video_at_ms - scheduled[0].play_at_ms
+                # Measured loopback budget: lead_observed was 300-304 ms over
+                # 5 runs (the 200 ms lead plus about 100 ms of encode, publish
+                # and decode transit). 1000 ms keeps about 3x headroom over
+                # that while a lead enlarged toward 1500 ms fails.
+                assert 180 <= lead_observed <= 1000
+
+                assert len(started) == 1
+                assert len(finished) == 1
+                assert finished[0].interrupted is False
+                assert finished[0].playback_position == pytest.approx(0.4, abs=0.04)
+
+                assert_no_secrets(
+                    list(observer_room.remote_participants.values()),
+                    [api_key, api_secret, bound_token, other_token, avatar_token],
+                )
+            finally:
+                await counter.close()
+                if runner is not None:
+                    await runner.aclose()
+                if generator is not None:
+                    await generator.aclose()
+                for room in rooms:
+                    if room.isconnected():
+                        await room.disconnect()
+                stop_server(process)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(server_binary() is None, reason="no livekit-server binary present")
+def test_real_sfu_customer_playback_interrupt_stops_schedule():
+    async def scenario() -> None:
+        binary = server_binary()
+        assert binary is not None
+        with tempfile.TemporaryDirectory(prefix="lingospeak-real-sfu-interrupt-") as tmp:
+            process, url, api_key, api_secret = await _start_server(binary, Path(tmp))
+            rooms: list[rtc.Room] = []
+            runner = None
+            generator = None
+            try:
+                room_name = f"real-sfu-interrupt-{secrets.token_hex(4)}"
+                bound_token = mint_token(
+                    api_key, api_secret, BOUND, room_name,
+                    can_publish=False, can_subscribe=False, can_publish_data=True,
+                )
+                bound_grants = decode_grants(bound_token)
+                assert bound_grants["canPublish"] is False
+                assert bound_grants["canSubscribe"] is False
+                assert bound_grants["canPublishData"] is True
+                bound_room = rtc.Room()
+                await bound_room.connect(url, bound_token)
+                rooms.append(bound_room)
+
+                avatar_token = mint_token(
+                    api_key, api_secret, AVATAR, room_name,
+                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                )
+                engine = RecordingEngine()
+                config = LingospeakAvatarConfig(
+                    avatar_package="unused",
+                    identity=AVATAR,
+                    sender_identity=BOUND,
+                    publish_audio=False,
+                    fps=25.0,
+                )
+                avatar_room = rtc.Room()
+                await avatar_room.connect(url, avatar_token)
+                rooms.append(avatar_room)
+                runner, _receiver, generator = _make_runner(
+                    avatar_room, config, engine=engine
+                )
+                await runner.start()
+
+                assert await wait_until(
+                    lambda: AVATAR in bound_room.remote_participants
+                    and len(
+                        bound_room.remote_participants[AVATAR].track_publications
+                    )
+                    > 0,
+                    20,
+                    "avatar publications visible to the bound agent",
+                )
+
+                sender = LingospeakAvatarSession(LingospeakAvatarConfig(identity=AVATAR))
+                scheduled: list = []
+                sender.on("playback_scheduled", scheduled.append)
+                output = sender.create_audio_output(bound_room, sample_rate=BOUND_RATE)
+                finished: list = []
+                output.on("playback_finished", finished.append)
+
+                segment = tone(BOUND_RATE, 1.0)
+                per_chunk = BOUND_RATE // 10
+                for offset in range(0, len(segment), per_chunk):
+                    piece = segment[offset:offset + per_chunk]
+                    await output.capture_frame(
+                        rtc.AudioFrame(
+                            float_to_int16_bytes(piece), BOUND_RATE, 1, len(piece)
+                        )
+                    )
+                    await asyncio.sleep(0.02)
+
+                assert await wait_until(
+                    lambda: len(scheduled) >= 3,
+                    20,
+                    "at least three schedules before the interrupt",
+                )
+                accepted = await bound_room.local_participant.perform_rpc(
+                    destination_identity=AVATAR,
+                    method=RPC_CLEAR_BUFFER,
+                    payload="",
+                    response_timeout=10.0,
+                )
+                assert accepted == "ok"
+                assert await wait_until(
+                    lambda: len(finished) == 1 and finished[0].interrupted is True,
+                    20,
+                    "interrupted playback_finished from the avatar",
+                )
+                scheduled_count = len(scheduled)
+                await asyncio.sleep(0.6)
+                assert len(scheduled) == scheduled_count
+                # The generator may yield one frame across the interrupt;
+                # the sender seals the interrupted segment (S2) and rejects
+                # its schedule, so emitted can pass received by that frame.
+                assert generator.stats["scheduled_frames"] >= scheduled_count
+                assert 0 < finished[0].playback_position <= 1.0
+                assert generator.stats["interrupts"] >= 1
+            finally:
                 if runner is not None:
                     await runner.aclose()
                 if generator is not None:
