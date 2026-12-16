@@ -107,6 +107,13 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   customers.
 - Play-once: the avatar publishes the synced voice itself (`avatar_audio`),
   so the sender's agent must not also publish or play the same speech.
+- Customer playback: with `publish_audio=False` the avatar publishes video
+  only and never publishes or captures `avatar_audio`. The generator emits
+  `playback_scheduled` per yielded speech frame, carrying absolute epoch
+  millisecond `play_at_ms` scheduled `play_at_lead_ms` (default 200) before
+  the frame, plus the segment sequence, frame index, sample rate and
+  samples per frame the customer slices its own audio by. Hosted billing
+  refuses this combination.
 
 Credentials are never minted or logged here. A worker/token pair is session config
 (`LingospeakAvatarConfig.url` / `.token`, falling back to the `LIVEKIT_URL` /
@@ -202,6 +209,7 @@ RPC_CLEAR_BUFFER = "lk.clear_buffer"
 RPC_PLAYBACK_STARTED = "lk.playback_started"
 RPC_PLAYBACK_FINISHED = "lk.playback_finished"
 RPC_SET_STATE = "lingospeak.set_state"
+RPC_PLAYBACK_SCHEDULED = "lingospeak.playback_scheduled"
 
 AvatarState = Literal["idle", "listening", "thinking"]
 
@@ -223,6 +231,22 @@ def _avatar_state_code(state: str) -> int:
         ) from None
 
 
+@dataclass(frozen=True)
+class PlaybackScheduledEvent:
+    """One yielded speech frame's customer-playback schedule.
+
+    `play_at_ms` is absolute wall-clock epoch milliseconds, scheduled
+    `play_at_lead_ms` before the frame was yielded. A `play_at_ms` already
+    in the past means play that chunk immediately.
+    """
+
+    play_at_ms: int
+    segment_seq: int
+    frame_index: int
+    sample_rate: int
+    samples_per_frame: int
+
+
 def _log_state_future_error(future) -> None:
     error = future.exception()
     if error is not None:
@@ -242,6 +266,11 @@ class LingospeakAvatarConfig:
     participant identity whose audio the avatar accepts: required on a
     standalone worker (claim-bound in hosted mode), and in Agents mode bound
     to the `start()`-calling agent, where a preset value must match it.
+    `publish_audio=False` selects customer playback: the avatar publishes
+    video only, and the generator emits `playback_scheduled` events whose
+    `play_at_ms` (absolute epoch milliseconds) is scheduled
+    `play_at_lead_ms` (default 200) before each yielded speech frame.
+    Hosted billing refuses that combination.
 
     Hosted billing is off unless `hosted_billing` is set, a hosted lease is
     supplied, or `LINGOSPEAK_HOSTED_BILLING` forces it on. The lease and the
@@ -273,6 +302,8 @@ class LingospeakAvatarConfig:
     meter_scenario_digest: str = ""
     meter_helper_digest: str = ""
     meter_avatar_digest: str = ""
+    publish_audio: bool = True
+    play_at_lead_ms: int = 200
 
     def resolved_url(self) -> str | None:
         """The worker room URL from config, or the `LIVEKIT_URL` environment name."""
@@ -327,6 +358,7 @@ class LingospeakAvatarConfig:
 
     def validate_hosted_start(self) -> None:
         """Fails before any media when hosted billing is on without a live lease."""
+        _validate_publish_audio(self)
         if not self.hosted_billing_enabled():
             return
         lease = self.resolved_hosted_lease()
@@ -514,6 +546,44 @@ def _validate_sample_rate(
     return sample_rate
 
 
+def _validate_lead_ms(play_at_lead_ms) -> int:
+    """Requires a real integer lead in milliseconds between 0 and 5000."""
+    if type(play_at_lead_ms) is not int or not (0 <= play_at_lead_ms <= 5000):
+        raise ValueError(
+            f"play_at_lead_ms must be an integer between 0 and 5000, "
+            f"got {play_at_lead_ms!r}"
+        )
+    return play_at_lead_ms
+
+
+def _scheduled_play_at_ms(
+    anchor_epoch_ms: int, anchor_mono_s: float, now_mono_s: float, lead_ms: int
+) -> int:
+    """Epoch milliseconds for one frame, lead before its monotonic yield time."""
+    return anchor_epoch_ms + round((now_mono_s - anchor_mono_s) * 1000) - lead_ms
+
+
+def _validate_publish_audio(config, metering=None) -> None:
+    """Refuses customer playback combined with hosted billing.
+
+    Hosted `speaking_ms` is priced from worker-reported played speech. In
+    customer mode the worker cannot observe customer playout, so hosted
+    accounting would bill scheduled speech instead of played speech.
+    """
+    publish_audio = getattr(config, "publish_audio", True)
+    if type(publish_audio) is not bool:
+        raise ValueError(f"publish_audio must be a bool, got {publish_audio!r}")
+    if publish_audio:
+        return
+    metering_enabled = metering is not None and getattr(metering, "enabled", False)
+    if metering_enabled or config.hosted_billing_enabled():
+        raise RuntimeError(
+            "customer playback (publish_audio=False) cannot be combined with "
+            "hosted billing: hosted speaking time is billed from played speech, "
+            "which the worker cannot observe in customer playback mode"
+        )
+
+
 def _downmix_to_mono(values: array, num_channels: int) -> array:
     """Averages interleaved multi-channel samples down to mono."""
     if num_channels == 1:
@@ -571,10 +641,16 @@ class _SegmentState:
     finished_ms: int | None = None
     implicit: bool = False
     input_samples: int = 0
+    schedule_anchor_epoch_ms: int | None = None
+    schedule_anchor_mono_s: float | None = None
+    last_play_at_ms: int | None = None
 
 
 class LingospeakVideoGenerator(
-    VideoGenerator, rtc.EventEmitter[Literal["playback_started", "playback_finished"]]
+    VideoGenerator,
+    rtc.EventEmitter[
+        Literal["playback_started", "playback_finished", "playback_scheduled"]
+    ],
 ):
     """FeatherTalk frames for one avatar, driven by the Agents audio contract.
 
@@ -596,6 +672,8 @@ class LingospeakVideoGenerator(
     ) -> None:
         super().__init__()
         self._config = config
+        _validate_lead_ms(config.play_at_lead_ms)
+        _validate_publish_audio(config, metering)
         if metering is not None:
             self.metering = metering
         else:
@@ -624,6 +702,7 @@ class LingospeakVideoGenerator(
             "engine_fatal": 0,
             "audio_frames_yielded": 0,
             "audio_samples_yielded": 0,
+            "scheduled_frames": 0,
             "lease_stops": 0,
             "lease_dropped_audio": 0,
             "last_heard_ms": 0,
@@ -1063,6 +1142,39 @@ class LingospeakVideoGenerator(
         self.clear_buffer()
         return heard_ms
 
+    def _emit_playback_scheduled(self, segment: _SegmentState, frame) -> None:
+        """Emits `playback_scheduled` for one yielded speech frame.
+
+        Anchors the segment at its first yielded speech frame. Must be
+        called before `heard_frames` is incremented for this frame, so
+        `heard_frames` is the 0-based frame index within the segment.
+        Play times are clamped non-decreasing within the segment.
+        """
+        now_mono_s = time.monotonic()
+        if segment.schedule_anchor_epoch_ms is None:
+            segment.schedule_anchor_epoch_ms = int(time.time() * 1000)
+            segment.schedule_anchor_mono_s = now_mono_s
+        play_at_ms = _scheduled_play_at_ms(
+            segment.schedule_anchor_epoch_ms,
+            segment.schedule_anchor_mono_s,
+            now_mono_s,
+            self._config.play_at_lead_ms,
+        )
+        if segment.last_play_at_ms is not None and play_at_ms < segment.last_play_at_ms:
+            play_at_ms = segment.last_play_at_ms
+        segment.last_play_at_ms = play_at_ms
+        self.stats["scheduled_frames"] += 1
+        self.emit(
+            "playback_scheduled",
+            PlaybackScheduledEvent(
+                play_at_ms=play_at_ms,
+                segment_seq=segment.seq,
+                frame_index=segment.heard_frames,
+                sample_rate=frame.audio_rate,
+                samples_per_frame=len(frame.audio),
+            ),
+        )
+
     def _emit_playback_finished(
         self, segment: _SegmentState | None, interrupted: bool
     ) -> None:
@@ -1235,6 +1347,8 @@ class LingospeakVideoGenerator(
                             "playback_started",
                             PlaybackStartedEvent(created_at=time.time()),
                         )
+                    if not self._config.publish_audio:
+                        self._emit_playback_scheduled(segment, frame)
                     segment.heard_frames += 1
                     segment.idle_after_reply_end = 0
                 if self._debug_frames:
@@ -1595,18 +1709,28 @@ class _CodecAvatarRunner(AvatarRunner):
 
     `AvatarRunner._publish_track` in livekit-agents 1.9.2 sets no `video_codec`, so this
     subclass repeats its publish step with the codec and encoding the hosted-render
-    measurement chose (H264, 2.5 Mbit/s cap). `_forward_video` is overridden for the
-    same reason: it holds video frames back `PRESENTATION_VIDEO_DELAY_FRAMES` behind
-    their paired audio, because the presented mouth otherwise leads the presented
-    voice (see the constant). The exact version pin in `pyproject.toml` is what
-    makes overriding these private steps safe.
+    measurement chose (H264, 2.5 Mbit/s cap). `_forward_video` is overridden
+    for the same reason: it holds video frames back
+    `PRESENTATION_VIDEO_DELAY_FRAMES` behind their paired audio, because the
+    presented mouth otherwise leads the presented voice (see the constant),
+    and in customer playback (`publish_audio=False`) audio frames are
+    counted for playback position and dropped instead of pushed, and the
+    segment-end notify forwards the frame's interrupted flag. The exact
+    version pin in `pyproject.toml` is what makes overriding these private
+    steps safe. A pin bump re-audits both overrides in the same commit.
     """
 
     _debug_frames = False
+    # Class default so runners built without __init__ forward in
+    # publishing mode; __init__ overrides it from the config value.
+    _publish_audio = True
 
-    def __init__(self, *args, codec: str = "h264", **kwargs) -> None:
+    def __init__(
+        self, *args, codec: str = "h264", publish_audio: bool = True, **kwargs
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._codec_name = codec.lower()
+        self._publish_audio = publish_audio
         # livekit-agents 1.9.2's AvatarRunner sets `_read_audio_task` in
         # __init__ but start()/aclose() use `_read_audio_atask`, so aclose()
         # before start() raises AttributeError and masks cancellation.
@@ -1634,7 +1758,16 @@ class _CodecAvatarRunner(AvatarRunner):
         notification; an interrupted segment drops them and clears the
         synchronizer queues, so no stale speech frame presents after the
         interrupt and the next presented frame is the generator's next
-        idle rest frame.
+        idle rest frame. In customer playback (`publish_audio=False`)
+        audio frames are counted for playback position but never pushed
+        to the synchronizer, and the segment-end notify forwards
+        `frame.interrupted` instead of the hard-coded `False`; held
+        video still flushes or drops as above. A counted audio frame
+        also marks playback as playing, because the read loop may have
+        consumed the whole pipelined segment and had its playing state
+        reset by the previous segment end before this segment ends, so
+        the finished notify (segment end and clear paths) cannot rely
+        on receive-time state alone in customer mode.
         """
         async for frame in self._video_gen:
             if isinstance(frame, AudioSegmentEnd):
@@ -1657,7 +1790,9 @@ class _CodecAvatarRunner(AvatarRunner):
                 if self._audio_playing:
                     notify_task = self._audio_recv.notify_playback_finished(
                         playback_position=self._playback_position,
-                        interrupted=False,
+                        interrupted=frame.interrupted
+                        if not self._publish_audio
+                        else False,
                     )
                     self._audio_playing = False
                     self._playback_position = 0.0
@@ -1684,7 +1819,8 @@ class _CodecAvatarRunner(AvatarRunner):
                     self._debug_count("video_pushed")
                 continue
 
-            await self._av_sync.push(frame)
+            if self._publish_audio or not isinstance(frame, rtc.AudioFrame):
+                await self._av_sync.push(frame)
             if isinstance(frame, rtc.AudioFrame):
                 if self._playback_position == 0.0 and frame.duration > 0.0:
                     notify_task = self._audio_recv.notify_playback_started()
@@ -1694,6 +1830,8 @@ class _CodecAvatarRunner(AvatarRunner):
                         task.add_done_callback(self._tasks.discard)
 
                 self._playback_position += frame.duration
+                if not self._publish_audio:
+                    self._audio_playing = True
 
     async def _flush_held_video(self) -> None:
         """Pushes every held video frame to the synchronizer, in order."""
@@ -1794,12 +1932,13 @@ class _CodecAvatarRunner(AvatarRunner):
     async def _publish_track(self) -> None:
         async with self._lock:
             await self._room_connected_fut
-            audio_track = rtc.LocalAudioTrack.create_audio_track("avatar_audio", self._audio_source)
-            audio_options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
-            self._audio_publication = await self._room.local_participant.publish_track(
-                audio_track, audio_options
-            )
-            await self._audio_publication.wait_for_subscription()
+            if self._publish_audio:
+                audio_track = rtc.LocalAudioTrack.create_audio_track("avatar_audio", self._audio_source)
+                audio_options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+                self._audio_publication = await self._room.local_participant.publish_track(
+                    audio_track, audio_options
+                )
+                await self._audio_publication.wait_for_subscription()
 
             video_track = rtc.LocalVideoTrack.create_video_track("avatar_video", self._video_source)
             codec = rtc.VideoCodec.H264 if self._codec_name == "h264" else rtc.VideoCodec.VP8
@@ -1849,6 +1988,7 @@ def _forward_playback_events(generator: LingospeakVideoGenerator, target) -> Non
     """Re-emits generator playback events on a session or worker emitter."""
     generator.on("playback_started", lambda ev: target.emit("playback_started", ev))
     generator.on("playback_finished", lambda ev: target.emit("playback_finished", ev))
+    generator.on("playback_scheduled", lambda ev: target.emit("playback_scheduled", ev))
 
 
 def _register_set_state_rpc(
@@ -2012,6 +2152,8 @@ def _make_runner(
     engine: Engine | None = None,
     on_engine_fatal=None,
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
+    _validate_lead_ms(config.play_at_lead_ms)
+    _validate_publish_audio(config)
     _require_bound_sender(config)
     receiver = _BoundedDataStreamAudioReceiver(
         room, sender_identity=config.sender_identity
@@ -2026,6 +2168,7 @@ def _make_runner(
         video_gen=generator,
         options=config.avatar_options(),
         codec=config.codec,
+        publish_audio=config.publish_audio,
     )
     return runner, receiver, generator
 
@@ -2352,6 +2495,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
                 "server-side and are never created by this plugin"
             )
         self._config.validate_hosted_start()
+        _validate_lead_ms(self._config.play_at_lead_ms)
         self._config = _bind_agents_sender(
             self._config, room.local_participant.identity
         )
@@ -2430,7 +2574,11 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             raise failure
 
 
-class AvatarWorker(rtc.EventEmitter[Literal["playback_started", "playback_finished"]]):
+class AvatarWorker(
+    rtc.EventEmitter[
+        Literal["playback_started", "playback_finished", "playback_scheduled"]
+    ]
+):
     """A standalone avatar worker participant for one room, no AgentSession required.
 
     For deployments that run the avatar apart from the agent (its own process or job):
@@ -2471,6 +2619,7 @@ class AvatarWorker(rtc.EventEmitter[Literal["playback_started", "playback_finish
                 "tokens are minted server-side and are never created by this plugin"
             )
         self._config.validate_hosted_start()
+        _validate_lead_ms(self._config.play_at_lead_ms)
         _require_bound_sender(self._config)
         room = rtc.Room()
         self._room = room
