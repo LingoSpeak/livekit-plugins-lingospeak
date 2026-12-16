@@ -4,6 +4,8 @@ and playback started/finished event order around an interruption."""
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from array import array
 
 import pytest
@@ -145,7 +147,7 @@ def test_clear_returns_heard_ms_and_event_order_around_interrupt() -> None:
     asyncio.run(scenario())
 
 
-def test_interrupt_yields_engine_closing_frames_before_segment_end() -> None:
+def test_interrupt_yields_engine_closing_frames_after_segment_end() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
         fake.closing_frames = [
@@ -171,17 +173,20 @@ def test_interrupt_yields_engine_closing_frames_before_segment_end() -> None:
             assert gen.clear() == 120
             await wait_for_engine_interrupt(fake)
 
-            items = []
-            while True:
+            end = await next_item(agen)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+
+            videos = []
+            audios = []
+            for _ in range(5):
                 item = await next_item(agen)
-                items.append(item)
-                if isinstance(item, AudioSegmentEnd):
-                    break
-            videos = [item for item in items if isinstance(item, rtc.VideoFrame)]
-            audios = [item for item in items if isinstance(item, rtc.AudioFrame)]
+                if isinstance(item, rtc.AudioFrame):
+                    audios.append(item)
+                else:
+                    videos.append(item)
             assert [bytes(video.data)[0] for video in videos] == [201, 202, 203, 204, 205]
             assert audios == []
-            assert items[-1].interrupted is True
             # Closing frames are video-only: heard audio accounting is unchanged.
             assert gen.stats["audio_frames_yielded"] == 3
 
@@ -189,6 +194,256 @@ def test_interrupt_yields_engine_closing_frames_before_segment_end() -> None:
             assert isinstance(idle, rtc.VideoFrame)
             assert bytes(idle.data)[0] == 255
         finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_closing_drain_is_capped_at_five_frames() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.closing_frames = [
+            EngineFrame(
+                bgra=bytes([200 + step]) * (512 * 512 * 4),
+                width=512,
+                height=512,
+                audio_rate=16000,
+                audio=array("f", [0.0] * 640),
+                is_speech=False,
+                ends_reply=step == 20,
+            )
+            for step in range(1, 21)
+        ]
+        gen = make_generator(fake)
+        events: list = []
+        gen.on("playback_started", lambda ev: events.append(("started", ev)))
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            for _ in range(6):
+                await next_item(agen)
+            assert gen.clear() == 120
+            assert gen.stats["audio_frames_yielded"] == 3
+            starts_before = len(events)
+            await wait_for_engine_interrupt(fake)
+
+            started_at = time.monotonic()
+            end = await next_item(agen)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+            videos = []
+            for _ in range(5):
+                item = await next_item(agen)
+                assert isinstance(item, rtc.VideoFrame)
+                videos.append(bytes(item.data)[0])
+            # The drain yields at most the helper's five-frame fade, however
+            # many frames a misbehaving helper sends, and does not delay.
+            assert videos == [201, 202, 203, 204, 205]
+            assert time.monotonic() - started_at < 0.5
+            # Excess closing frames are queued back, not lost, but marked
+            # idle for the closed segment: they present video-only, with
+            # no audio, no new playback start, and no heard inflation.
+            deferred = []
+            for _ in range(15):
+                item = await next_item(agen)
+                assert isinstance(item, rtc.VideoFrame)
+                deferred.append(bytes(item.data)[0])
+            assert deferred == list(range(206, 221))
+            assert gen.stats["audio_frames_yielded"] == 3
+            assert len(events) == starts_before
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_queued_frames_yield_while_a_topup_poke_is_blocked() -> None:
+    class BlockingEngine(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = threading.Event()
+            self.armed = False
+
+        def pump_frames(self):  # type: ignore[override]
+            if self.armed:
+                self.release.wait(timeout=10)
+            return super().pump_frames()
+
+    async def scenario() -> None:
+        fake = BlockingEngine()
+        gen = make_generator(fake, fps=25.0)
+        agen = gen.__aiter__()
+        items: list = []
+
+        async def collect() -> None:
+            async for item in agen:
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    return
+
+        task = asyncio.create_task(collect())
+        try:
+            for frame in tone_frames(16000, 0.2):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+            async def videos() -> list:
+                return [
+                    item
+                    for item in items
+                    if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+                ]
+
+            deadline = time.monotonic() + 5
+            while len(await videos()) < 2:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            fake.armed = True
+            deadline = time.monotonic() + 5
+            while len(await videos()) < 5:
+                assert time.monotonic() < deadline, "queued frames starved behind a blocked poke"
+                await asyncio.sleep(0.001)
+            fake.release.set()
+            fake.armed = False
+            await asyncio.wait_for(task, timeout=5)
+        finally:
+            fake.release.set()
+            fake.armed = False
+            task.cancel()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_background_poke_failures_surface_as_fatal_engine_errors() -> None:
+    """Unexpected background-poke exceptions are counted like inline ones.
+
+    They must reach the fatal budget and end the generator with an
+    error, never vanish into a log line behind a draining queue.
+    """
+
+    class FailingEngine(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.armed = False
+
+        def pump_frames(self):  # type: ignore[override]
+            if self.armed:
+                raise RuntimeError("poke exploded")
+            return super().pump_frames()
+
+    async def scenario() -> None:
+        fake = FailingEngine()
+        # Slow pacing: after top-ups begin (last 25 queued frames) the
+        # queue still holds about a second of yields, ample time for
+        # three instant background strikes to spend the budget.
+        gen = make_generator(fake, fps=25.0)
+        agen = gen.__aiter__()
+        items: list = []
+
+        async def collect() -> None:
+            async for item in agen:
+                items.append(item)
+
+        task = asyncio.create_task(collect())
+        try:
+            for frame in tone_frames(24000, 4.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+            async def speech_videos() -> int:
+                return len(
+                    [
+                        item
+                        for item in items
+                        if isinstance(item, rtc.VideoFrame)
+                        and bytes(item.data)[0] != 255
+                    ]
+                )
+
+            deadline = time.monotonic() + 5
+            while await speech_videos() < 3:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            fake.armed = True
+            # Synchronize on the error counter, not on timing: three
+            # background strikes spend the fatal budget while the large
+            # queued supply is still draining, so the queue-empty inline
+            # poke can never raise first.
+            deadline = time.monotonic() + 5
+            while gen.stats["engine_errors"] < 3:
+                assert time.monotonic() < deadline
+                assert not task.done() or task.exception() is None
+                await asyncio.sleep(0.001)
+            # The generator then ends by itself once the queue drains:
+            # the collect task completes instead of raising or hanging.
+            await asyncio.wait_for(task, timeout=10)
+            assert gen.stats["engine_fatal"] == 1
+            assert gen.stats["engine_errors"] >= 3
+        finally:
+            fake.armed = False
+            task.cancel()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_abandoned_agen_close_does_not_cancel_an_inflight_topup_poke() -> None:
+    """Closing one iterator must not cancel the shared top-up poke.
+
+    Iterators over one generator are abandoned between segments (the
+    test helpers and the runner's async-for both start fresh ones), and
+    the abandoned iterator's asyncgen finalizer runs the same finally
+    as a live stop. Cancelling the in-flight poke there discards the
+    batch it is carrying, losing a presented frame.
+    """
+
+    class HoldBatchEngine(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+            self.hold_from_call = None
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def pump_frames(self):  # type: ignore[override]
+            self.calls += 1
+            frames = super().pump_frames()
+            if (
+                self.hold_from_call is not None
+                and self.calls >= self.hold_from_call
+                and frames
+            ):
+                self.entered.set()
+                self.release.wait(timeout=10)
+            return frames
+
+    async def scenario() -> None:
+        fake = HoldBatchEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            first = await next_item(agen)
+            assert isinstance(first, rtc.VideoFrame)
+            fake.feed(array("f", [0.3] * 1280), 16000)
+            fake.feed(array("f", [0.3] * 1280), 16000)
+            fake.hold_from_call = 2
+            gen._start_topup_poke()
+            task = gen._topup_task
+            assert task is not None
+            deadline = time.monotonic() + 5
+            while not fake.entered.is_set():
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            await agen.aclose()
+            assert not task.done()
+            fake.release.set()
+            await asyncio.wait_for(task, timeout=5)
+            assert [bytes(frame.bgra)[0] for frame in gen._queue] == [0, 1, 2, 3]
+        finally:
+            fake.release.set()
             await gen.aclose()
 
     asyncio.run(scenario())
