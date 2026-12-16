@@ -8,6 +8,7 @@ wire-contract suite for the Agents attach and raw byte-stream sender.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import wave
 from array import array
@@ -19,8 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pytest
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd, DataStreamAudioReceiver
+from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 
 from examples.agents_integration import attach_avatar
+from examples.customer_playback import (
+    CustomerPlaybackAudioOutput,
+    speak_pcm_scheduled,
+)
 from examples.pcm_sources import (
     interrupt_now,
     speak_pcm,
@@ -36,6 +42,8 @@ from livekit.plugins.lingospeak import (
     RPC_CLEAR_BUFFER,
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
+    LingospeakVideoGenerator,
+    PlaybackScheduledEvent,
 )
 from livekit.plugins.lingospeak._resample import float_to_int16_bytes
 from test_pcm import tone_floats
@@ -319,3 +327,901 @@ def test_speak_pcm_interrupts_segment_when_chunks_raise() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+class FakeInnerOutput:
+    """Records the frames and calls a composite output delegates to it."""
+
+    def __init__(self) -> None:
+        self.frames: list = []
+        self.flushes = 0
+        self.clears = 0
+
+    async def capture_frame(self, frame) -> None:
+        self.frames.append(frame)
+
+    def flush(self) -> None:
+        self.flushes += 1
+
+    def clear_buffer(self) -> None:
+        self.clears += 1
+
+
+def int16_frame(samples, sample_rate: int = 24000):
+    data = array("h", samples).tobytes()
+    return rtc.AudioFrame(data, sample_rate, 1, len(samples)), data
+
+
+def test_speak_pcm_scheduled_plays_slices_in_schedule_order() -> None:
+    async def scenario() -> None:
+        gen = LingospeakVideoGenerator(
+            LingospeakAvatarConfig(
+                avatar_package="unused", fps=25.0, publish_audio=False
+            ),
+            engine=FakeEngine(),
+        )
+        sink: list = []
+        stops: list = []
+
+        def play(samples, sample_rate, play_at_ms) -> None:
+            sink.append((list(samples), sample_rate, play_at_ms))
+
+        try:
+            speak_task = asyncio.create_task(
+                speak_pcm_scheduled(
+                    gen,
+                    [array("f", [0.5] * 9600)],
+                    24000,
+                    play,
+                    stop=lambda: stops.append("stop"),
+                )
+            )
+            await wait_until(
+                lambda: gen._producer_segment is not None
+                and gen._producer_segment.flushed
+            )
+            items = await asyncio.wait_for(
+                collect_until_segment_end(gen.__aiter__()), timeout=10
+            )
+            await asyncio.wait_for(speak_task, timeout=10)
+            assert isinstance(items[-1], AudioSegmentEnd)
+            assert items[-1].interrupted is False
+            assert stops == []
+            assert len(sink) == 10
+            assert all(len(samples) == 960 for samples, _rate, _at in sink)
+            assert all(samples == [0.5] * 960 for samples, _rate, _at in sink)
+            assert sum(len(samples) for samples, _rate, _at in sink) == 9600
+            assert all(rate == 24000 for _samples, rate, _at in sink)
+            times = [at for _samples, _rate, at in sink]
+            assert all(b > a for a, b in zip(times, times[1:]))
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_speak_pcm_scheduled_interrupt_stops_sink() -> None:
+    async def scenario() -> None:
+        gen = LingospeakVideoGenerator(
+            LingospeakAvatarConfig(
+                avatar_package="unused", fps=25.0, publish_audio=False
+            ),
+            engine=FakeEngine(),
+        )
+        sink: list = []
+        stops: list = []
+
+        def play(samples, sample_rate, play_at_ms) -> None:
+            sink.append((list(samples), sample_rate, play_at_ms))
+
+        try:
+            speak_task = asyncio.create_task(
+                speak_pcm_scheduled(
+                    gen,
+                    [array("f", [0.5] * 24000)],
+                    24000,
+                    play,
+                    stop=lambda: stops.append("stop"),
+                )
+            )
+            consume_task = asyncio.create_task(
+                collect_until_segment_end(gen.__aiter__())
+            )
+            for _ in range(500):
+                if len(sink) >= 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(sink) >= 3
+            gen.clear()
+            items = await asyncio.wait_for(consume_task, timeout=10)
+            await asyncio.wait_for(speak_task, timeout=10)
+            assert items[-1].interrupted is True
+            assert stops == ["stop"]
+            frozen = len(sink)
+            await asyncio.sleep(0.05)
+            assert len(sink) == frozen
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_forwards_and_schedules() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append((list(samples), rate, at)),
+            sample_rate=24000,
+        )
+        frame1, data1 = int16_frame(range(2400))
+        frame2, data2 = int16_frame(range(2400, 4800))
+        await out.capture_frame(frame1)
+        await out.capture_frame(frame2)
+        assert [bytes(f.data) for f in inner.frames] == [data1, data2]
+
+        base = 1790000000000
+        for index in range(5):
+            out.on_playback_scheduled(
+                PlaybackScheduledEvent(
+                    play_at_ms=base + index * 40,
+                    segment_seq=0,
+                    frame_index=index,
+                    sample_rate=24000,
+                    samples_per_frame=960,
+                )
+            )
+        assert [len(samples) for samples, _rate, _at in sink] == [960] * 5
+        joined = [s for samples, _rate, _at in sink for s in samples]
+        assert joined == list(range(4800))
+        assert [(rate, at) for _samples, rate, at in sink] == [
+            (24000, base + index * 40) for index in range(5)
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_clear_drops_buffer() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        stops: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append((list(samples), rate, at)),
+            sample_rate=24000,
+            stop=lambda: stops.append("stop"),
+        )
+        frame, _data = int16_frame(range(2400))
+        await out.capture_frame(frame)
+        for index in range(2):
+            out.on_playback_scheduled(
+                PlaybackScheduledEvent(
+                    play_at_ms=1790000000000 + index * 40,
+                    segment_seq=0,
+                    frame_index=index,
+                    sample_rate=24000,
+                    samples_per_frame=960,
+                )
+            )
+        assert len(sink) == 2
+        out.clear_buffer()
+        assert stops == ["stop"]
+        assert inner.clears == 1
+        out.on_playback_scheduled(
+            PlaybackScheduledEvent(
+                play_at_ms=1790000000080,
+                segment_seq=0,
+                frame_index=2,
+                sample_rate=24000,
+                samples_per_frame=960,
+            )
+        )
+        assert len(sink) == 2
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_rejects_multichannel() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        out = CustomerPlaybackAudioOutput(
+            inner, lambda samples, rate, at: None, sample_rate=24000
+        )
+        stereo = rtc.AudioFrame(bytes(2400 * 2 * 2), 24000, 2, 2400)
+        with pytest.raises(ValueError, match="mono"):
+            await out.capture_frame(stereo)
+        assert inner.frames == []
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_flush_delegates() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        out = CustomerPlaybackAudioOutput(
+            inner, lambda samples, rate, at: None, sample_rate=24000
+        )
+        out.flush()
+        assert inner.flushes == 1
+
+    asyncio.run(scenario())
+
+
+class StubScheduledAvatar:
+    """Records pushes and captures the handlers the helper registers."""
+
+    def __init__(self) -> None:
+        self.handlers: dict = {}
+        self.removed: list = []
+        self.pushed: list = []
+        self.flushes = 0
+        self.clears = 0
+
+    def on(self, event, callback):
+        self.handlers[event] = callback
+        return callback
+
+    def off(self, event, callback) -> None:
+        self.removed.append((event, callback))
+        self.handlers.pop(event, None)
+
+    async def push_pcm(self, samples, sample_rate, *, num_channels=1) -> None:
+        self.pushed.append((list(samples), sample_rate))
+
+    async def flush_segment(self) -> None:
+        self.flushes += 1
+
+    def clear(self) -> int:
+        self.clears += 1
+        return 0
+
+
+def test_speak_pcm_scheduled_stops_on_rate_mismatch(caplog) -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        sink: list = []
+        task = asyncio.create_task(
+            speak_pcm_scheduled(
+                avatar,
+                [array("f", [0.5] * 1920)],
+                24000,
+                lambda samples, rate, at: sink.append((samples, rate, at)),
+            )
+        )
+        for _ in range(500):
+            if avatar.pushed:
+                break
+            await asyncio.sleep(0.01)
+        assert avatar.pushed == [([0.5] * 1920, 24000)]
+        assert avatar.flushes == 1
+
+        scheduled = avatar.handlers["playback_scheduled"]
+        scheduled(
+            PlaybackScheduledEvent(
+                play_at_ms=1790000000000,
+                segment_seq=0,
+                frame_index=0,
+                sample_rate=16000,
+                samples_per_frame=960,
+            )
+        )
+        scheduled(
+            PlaybackScheduledEvent(
+                play_at_ms=1790000000040,
+                segment_seq=0,
+                frame_index=1,
+                sample_rate=24000,
+                samples_per_frame=960,
+            )
+        )
+        assert sink == []
+
+        avatar.handlers["playback_finished"](
+            SimpleNamespace(playback_position=0.08, interrupted=False)
+        )
+        await asyncio.wait_for(task, timeout=5)
+        assert sink == []
+        assert avatar.handlers == {}
+        assert {name for name, _cb in avatar.removed} == {
+            "playback_scheduled",
+            "playback_finished",
+        }
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "24000" in warnings[0].getMessage()
+
+
+def test_customer_playback_output_skips_mismatched_rate_segment(caplog) -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(1920))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, sample_rate=16000, samples_per_frame=640))
+        out.on_playback_scheduled(sched(1, sample_rate=16000, samples_per_frame=640))
+        assert sink == []
+        bad, _ = int16_frame(range(960), sample_rate=16000)
+        with pytest.raises(ValueError, match="sample rate"):
+            await out.capture_frame(bad)
+        assert len(inner.frames) == 1
+        out.flush()
+        frame, _data = int16_frame(range(5000, 5960))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=1))
+        assert sink == [list(range(5000, 5960))]
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    warnings = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert len([w for w in warnings if "sample rate" in w]) == 1
+
+
+def test_customer_playback_output_resyncs_after_mid_stream_mismatch(caplog) -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(960))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=0))
+        assert sink == [list(range(960))]
+        out.flush()
+        frame, _data = int16_frame(range(1000, 1960))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(
+            sched(0, segment_seq=1, sample_rate=16000, samples_per_frame=640)
+        )
+        assert sink == [list(range(960))]
+        out.flush()
+        frame, _data = int16_frame(range(2000, 2960))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=2))
+        assert sink == [list(range(960)), list(range(2000, 2960))]
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    warnings = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert len([w for w in warnings if "sample rate" in w]) == 1
+
+
+def test_customer_playback_output_schedule_during_capture_warns_and_resyncs(
+    caplog,
+) -> None:
+    async def scenario() -> None:
+        release = asyncio.Event()
+
+        class BlockingInnerOutput(FakeInnerOutput):
+            async def capture_frame(self, frame) -> None:
+                await release.wait()
+                self.frames.append(frame)
+
+        inner = BlockingInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(2400))
+        capture_task = asyncio.create_task(out.capture_frame(frame))
+        await wait_until(lambda: out._capture_in_flight == 1)
+        out.on_playback_scheduled(sched(0))
+        assert sink == []
+        release.set()
+        await capture_task
+        out.on_playback_scheduled(sched(1))
+        assert sink == [list(range(960, 1920))]
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    assert any(
+        "arrived during capture_frame" in r.getMessage() for r in caplog.records
+    )
+
+
+def sched(frame_index, *, segment_seq=0, samples_per_frame=960, sample_rate=24000):
+    return PlaybackScheduledEvent(
+        play_at_ms=1790000000000 + frame_index * 40,
+        segment_seq=segment_seq,
+        frame_index=frame_index,
+        sample_rate=sample_rate,
+        samples_per_frame=samples_per_frame,
+    )
+
+
+async def wait_until(predicate, timeout: float = 5.0) -> None:
+    for _ in range(int(timeout / 0.01)):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never became true")
+
+
+class RealInnerOutput(AudioOutput):
+    """A real AudioOutput inner that finishes its segment on flush."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            label="RealInner",
+            capabilities=AudioOutputCapabilities(pause=False),
+            next_in_chain=None,
+            sample_rate=24000,
+        )
+        self.frames: list = []
+
+    async def capture_frame(self, frame) -> None:
+        await super().capture_frame(frame)
+        self.frames.append(frame)
+
+    def flush(self) -> None:
+        super().flush()
+        self.on_playback_finished(
+            playback_position=0.24,
+            interrupted=False,
+            synchronized_transcript="hello",
+        )
+
+    def clear_buffer(self) -> None:
+        pass
+
+
+def test_customer_playback_output_forwards_playback_events_and_wait_for_playout() -> None:
+    async def scenario() -> None:
+        inner = RealInnerOutput()
+        out = CustomerPlaybackAudioOutput(
+            inner, lambda samples, rate, at: None, sample_rate=24000
+        )
+        started: list = []
+        out.on("playback_started", started.append)
+        frame, _data = int16_frame(range(2400))
+        await out.capture_frame(frame)
+        inner.on_playback_started(created_at=123.5)
+        assert len(started) == 1
+        assert started[0].created_at == 123.5
+
+        playout_task = asyncio.create_task(out.wait_for_playout())
+        out.flush()
+        event = await asyncio.wait_for(playout_task, timeout=5)
+        assert event.playback_position == 0.24
+        assert event.interrupted is False
+        assert event.synchronized_transcript == "hello"
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_buffer_retention_is_bounded() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        for index in range(25):
+            frame, _data = int16_frame(range(index * 960, (index + 1) * 960))
+            await out.capture_frame(frame)
+            assert len(out._buffer) == 960
+            out.on_playback_scheduled(sched(index))
+            assert len(out._buffer) == 0
+        joined = [s for samples in sink for s in samples]
+        assert joined == list(range(24000))
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_resyncs_after_gap() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(4800))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0))
+        out.on_playback_scheduled(sched(1))
+        out.on_playback_scheduled(sched(4))
+        assert sink == [
+            list(range(0, 960)),
+            list(range(960, 1920)),
+            list(range(3840, 4800)),
+        ]
+        assert len(out._buffer) == 0
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_shortfall_advances_position() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(1920))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0))
+        out.on_playback_scheduled(sched(2))
+        assert sink == [list(range(0, 960))]
+        frame, _data = int16_frame(range(1920, 3840))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(3))
+        assert sink == [list(range(0, 960)), list(range(2880, 3840))]
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_plays_new_audio_after_clear() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(2400))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=0))
+        out.clear_buffer()
+        frame, _data = int16_frame(range(10000, 12400))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=1))
+        out.on_playback_scheduled(sched(1, segment_seq=1))
+        assert sink == [
+            list(range(0, 960)),
+            list(range(10000, 10960)),
+            list(range(10960, 11920)),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_clear_with_raising_stop_still_delegates() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+
+        def bad_stop() -> None:
+            raise RuntimeError("player gone")
+
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+            stop=bad_stop,
+        )
+        frame, _data = int16_frame(range(2400))
+        await out.capture_frame(frame)
+        out.clear_buffer()
+        assert inner.clears == 1
+        assert len(out._buffer) == 0
+        out.on_playback_scheduled(sched(0))
+        assert sink == []
+
+    asyncio.run(scenario())
+
+
+def test_speak_pcm_scheduled_resyncs_after_gap() -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        sink: list = []
+        chunks = [array("f", [float(i) for i in range(4800)])]
+        task = asyncio.create_task(
+            speak_pcm_scheduled(
+                avatar,
+                chunks,
+                24000,
+                lambda samples, rate, at: sink.append(list(samples)),
+            )
+        )
+        await wait_until(lambda: avatar.pushed)
+        handler = avatar.handlers["playback_scheduled"]
+        handler(sched(0))
+        handler(sched(1))
+        handler(sched(4))
+        assert sink == [
+            [float(i) for i in range(0, 960)],
+            [float(i) for i in range(960, 1920)],
+            [float(i) for i in range(3840, 4800)],
+        ]
+        avatar.handlers["playback_finished"](
+            SimpleNamespace(playback_position=0.2, interrupted=False)
+        )
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+
+
+def test_speak_pcm_scheduled_shortfall_advances_position() -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        sink: list = []
+        gate = asyncio.Event()
+
+        async def chunks():
+            yield array("f", [1.0] * 960)
+            await gate.wait()
+            yield array("f", [2.0] * 960)
+            yield array("f", [3.0] * 960)
+            yield array("f", [4.0] * 960)
+
+        task = asyncio.create_task(
+            speak_pcm_scheduled(
+                avatar,
+                chunks(),
+                24000,
+                lambda samples, rate, at: sink.append(list(samples)),
+            )
+        )
+        await wait_until(lambda: len(avatar.pushed) == 1)
+        handler = avatar.handlers["playback_scheduled"]
+        handler(sched(0))
+        handler(sched(2))
+        assert sink == [[1.0] * 960]
+        gate.set()
+        await wait_until(lambda: avatar.flushes == 1)
+        handler(sched(3))
+        assert sink == [[1.0] * 960, [4.0] * 960]
+        avatar.handlers["playback_finished"](
+            SimpleNamespace(playback_position=0.16, interrupted=False)
+        )
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+
+
+def test_speak_pcm_scheduled_accepts_async_iterable_chunks() -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        sink: list = []
+
+        async def chunks():
+            yield array("f", [0.5] * 960)
+            yield array("f", [0.25] * 960)
+
+        task = asyncio.create_task(
+            speak_pcm_scheduled(
+                avatar,
+                chunks(),
+                24000,
+                lambda samples, rate, at: sink.append(list(samples)),
+            )
+        )
+        await wait_until(lambda: avatar.flushes == 1)
+        assert avatar.pushed == [([0.5] * 960, 24000), ([0.25] * 960, 24000)]
+        handler = avatar.handlers["playback_scheduled"]
+        handler(sched(0))
+        handler(sched(1))
+        assert sink == [[0.5] * 960, [0.25] * 960]
+        avatar.handlers["playback_finished"](
+            SimpleNamespace(playback_position=0.08, interrupted=False)
+        )
+        await asyncio.wait_for(task, timeout=5)
+        assert avatar.handlers == {}
+
+    asyncio.run(scenario())
+
+
+def test_speak_pcm_scheduled_stops_sink_when_chunks_raise() -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        sink: list = []
+        stops: list = []
+
+        async def failing_chunks():
+            yield array("f", [0.5] * 960)
+            raise RuntimeError("synthesis failed")
+
+        with pytest.raises(RuntimeError, match="synthesis failed"):
+            await speak_pcm_scheduled(
+                avatar,
+                failing_chunks(),
+                24000,
+                lambda samples, rate, at: sink.append(list(samples)),
+                stop=lambda: stops.append("stop"),
+            )
+        assert stops == ["stop"]
+        assert avatar.clears == 1
+        assert avatar.pushed == [([0.5] * 960, 24000)]
+        assert avatar.handlers == {}
+
+    asyncio.run(scenario())
+
+
+def test_speak_pcm_scheduled_raising_stop_still_finishes(caplog) -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        calls: list = []
+
+        def bad_stop() -> None:
+            calls.append("stop")
+            raise RuntimeError("player gone")
+
+        task = asyncio.create_task(
+            speak_pcm_scheduled(
+                avatar,
+                [array("f", [0.5] * 960)],
+                24000,
+                lambda samples, rate, at: None,
+                stop=bad_stop,
+            )
+        )
+        await wait_until(lambda: avatar.pushed)
+        avatar.handlers["playback_finished"](
+            SimpleNamespace(playback_position=0.04, interrupted=True)
+        )
+        await asyncio.wait_for(task, timeout=5)
+        assert calls == ["stop"]
+        assert avatar.handlers == {}
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    assert any(
+        "stop() failed" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_customer_playback_output_drops_inflight_event_from_cleared_segment() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(2400))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=0))
+        assert sink == [list(range(0, 960))]
+        out.clear_buffer()
+        frame, _data = int16_frame(range(10000, 12400))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(1, segment_seq=0))
+        assert sink == [list(range(0, 960))]
+        out.on_playback_scheduled(sched(0, segment_seq=1))
+        out.on_playback_scheduled(sched(1, segment_seq=1))
+        assert sink == [
+            list(range(0, 960)),
+            list(range(10000, 10960)),
+            list(range(10960, 11920)),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_flush_boundary_starts_next_segment() -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        sink: list = []
+        out = CustomerPlaybackAudioOutput(
+            inner,
+            lambda samples, rate, at: sink.append(list(samples)),
+            sample_rate=24000,
+        )
+        frame, _data = int16_frame(range(2400))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=0))
+        out.flush()
+        frame, _data = int16_frame(range(10000, 12400))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0, segment_seq=1))
+        out.on_playback_scheduled(sched(1, segment_seq=1))
+        assert sink == [
+            list(range(0, 960)),
+            list(range(10000, 10960)),
+            list(range(10960, 11920)),
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_speak_pcm_scheduled_cancel_stops_and_clears() -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        stops: list = []
+        task = asyncio.create_task(
+            speak_pcm_scheduled(
+                avatar,
+                [array("f", [0.5] * 960)],
+                24000,
+                lambda samples, rate, at: None,
+                stop=lambda: stops.append("stop"),
+            )
+        )
+        await wait_until(lambda: avatar.flushes == 1)
+        task.cancel()
+        await asyncio.wait({task}, timeout=5)
+        assert task.cancelled()
+        assert stops == ["stop"]
+        assert avatar.clears == 1
+        assert avatar.handlers == {}
+
+    asyncio.run(scenario())
+
+
+def test_customer_playback_output_raising_play_is_logged_and_alignment_kept(
+    caplog,
+) -> None:
+    async def scenario() -> None:
+        inner = FakeInnerOutput()
+        calls: list = []
+
+        def play(samples, rate, at) -> None:
+            calls.append(list(samples))
+            if len(calls) == 1:
+                raise RuntimeError("player gone")
+
+        out = CustomerPlaybackAudioOutput(inner, play, sample_rate=24000)
+        frame, _data = int16_frame(range(1920))
+        await out.capture_frame(frame)
+        out.on_playback_scheduled(sched(0))
+        out.on_playback_scheduled(sched(1))
+        assert calls == [list(range(0, 960)), list(range(960, 1920))]
+        assert len(out._buffer) == 0
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    assert any(
+        "play() failed" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_speak_pcm_scheduled_raising_play_is_logged_and_alignment_kept(
+    caplog,
+) -> None:
+    async def scenario() -> None:
+        avatar = StubScheduledAvatar()
+        calls: list = []
+
+        def play(samples, rate, at) -> None:
+            calls.append(list(samples))
+            if len(calls) == 1:
+                raise RuntimeError("player gone")
+
+        chunks = [array("f", [float(i) for i in range(1920)])]
+        task = asyncio.create_task(
+            speak_pcm_scheduled(avatar, chunks, 24000, play)
+        )
+        await wait_until(lambda: avatar.pushed)
+        handler = avatar.handlers["playback_scheduled"]
+        handler(sched(0))
+        handler(sched(1))
+        assert calls == [
+            [float(i) for i in range(0, 960)],
+            [float(i) for i in range(960, 1920)],
+        ]
+        avatar.handlers["playback_finished"](
+            SimpleNamespace(playback_position=0.08, interrupted=False)
+        )
+        await asyncio.wait_for(task, timeout=5)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    assert any(
+        "play() failed" in record.getMessage() for record in caplog.records
+    )
