@@ -640,6 +640,7 @@ class LingospeakVideoGenerator(
         self._next_due: float | None = None
         self._epoch = 0
         self._closing_drain_pending = False
+        self._closing_tail: deque = deque()
         self._closing_lease_stopped = False
         self._topup_task: asyncio.Task | None = None
         self._warmed = False
@@ -991,6 +992,21 @@ class LingospeakVideoGenerator(
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
         self._closing_drain_pending = True
+        # A reply flushed before this interrupt has its cross-fade tail
+        # already pumped into the queues: rest-drawn non-speech frames
+        # ending the reply. Dropping them cuts presented speech straight
+        # to the rest picture, and the engine has no closing frames to
+        # drain (its reply already ended), so preserve that trailing run
+        # for the drain to present after the segment end.
+        queued = [*self._queue, *self._pending]
+        tail_start = len(queued)
+        while tail_start > 0:
+            frame = queued[tail_start - 1]
+            if frame.idle or frame.is_speech:
+                break
+            tail_start -= 1
+        if tail_start < len(queued) and queued[-1].ends_reply:
+            self._closing_tail = deque(queued[tail_start:])
         self._queue.clear()
         self._pending.clear()
         self._reset_feed_credit()
@@ -1086,6 +1102,7 @@ class LingospeakVideoGenerator(
         if self._closed:
             return
         self._closed = True
+        self._closing_tail.clear()
         self._queue.clear()
         self._pending.clear()
         self._release_feed_credit()
@@ -1424,12 +1441,19 @@ class LingospeakVideoGenerator(
         while self._closing_drain_pending and time.monotonic() < deadline:
             self._closing_drain_pending = False
             epoch = self._epoch
-            try:
-                frames = await self._run_engine(self._engine.pump_frames)
-            except EngineError as exc:
-                self._note_engine_error(exc, "closing pump")
-                return
-            self._note_engine_success()
+            if self._closing_tail:
+                # Fade-tail frames pumped before the interrupt (see
+                # _interrupt_local): present them first, in order, ahead
+                # of anything the engine still hands out.
+                frames = list(self._closing_tail)
+                self._closing_tail.clear()
+            else:
+                try:
+                    frames = await self._run_engine(self._engine.pump_frames)
+                except EngineError as exc:
+                    self._note_engine_error(exc, "closing pump")
+                    return
+                self._note_engine_success()
             if epoch != self._epoch:
                 continue
             closing = []
