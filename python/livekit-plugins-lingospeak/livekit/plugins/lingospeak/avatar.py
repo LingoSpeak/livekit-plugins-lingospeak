@@ -1453,12 +1453,15 @@ class _CodecAvatarRunner(AvatarRunner):
         each frame is presented that many frame periods after the audio
         it was paired with by the generator. A normally ended segment
         flushes the held frames before the playback-finished
-        notification; an interrupted segment drops them with the rest of
-        the stale mouth motion.
+        notification; an interrupted segment drops them and clears the
+        synchronizer queues, so no stale speech frame presents after the
+        interrupt and the next presented frame is the generator's next
+        idle rest frame.
         """
         async for frame in self._video_gen:
             if isinstance(frame, AudioSegmentEnd):
                 if frame.interrupted:
+                    await self._clear_synchronizer_queues()
                     self._debug_count("video_dropped_held", len(self._held_video_frames))
                     self._held_video_frames.clear()
                 else:
@@ -1526,10 +1529,25 @@ class _CodecAvatarRunner(AvatarRunner):
             }
         counts[key] = counts.get(key, 0) + delta
 
+    async def _clear_synchronizer_queues(self) -> None:
+        """Clears queued synchronizer frames so stale speech never presents after an interrupt.
+
+        The framework clear drops generator frames only; frames already
+        pushed to the synchronizer would otherwise present after the
+        clear. Clearing here makes the next presented frame the
+        generator's next idle rest frame.
+        """
+        clear_queue = getattr(self._av_sync, "clear_queue", None)
+        if clear_queue is not None:
+            await clear_queue()
+
     def _on_clear_buffer(self) -> None:
-        """Drops held video with the stale queue, then the framework step."""
+        """Drops held video, clears synchronizer queues, then the framework step."""
         self._debug_count("video_dropped_held", len(self._held_video_frames))
         self._held_video_frames.clear()
+        clear_task = asyncio.create_task(self._clear_synchronizer_queues())
+        self._tasks.add(clear_task)
+        clear_task.add_done_callback(self._tasks.discard)
         super()._on_clear_buffer()
 
     async def _publish_track(self) -> None:
