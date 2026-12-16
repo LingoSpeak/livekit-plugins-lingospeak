@@ -122,9 +122,9 @@ class Engine(Protocol):
 
     def interrupt(self, presented: int | None = None) -> None: ...
 
-    def pump_frames(self) -> list[EngineFrame]: ...
+    def pump_frames(self, presented: int | None = None) -> list[EngineFrame]: ...
 
-    def idle_frame(self) -> EngineFrame: ...
+    def idle_frame(self, presented: int | None = None) -> EngineFrame: ...
 
     def set_state(self, state_code: int) -> None: ...
 
@@ -286,10 +286,19 @@ class SubprocessEngine:
         with self._lock:
             self._write_message(CMD_INTERRUPT, payload)
 
-    def pump_frames(self) -> list[EngineFrame]:
-        """Pokes the engine until it has nothing drawn, and returns every frame drawn."""
+    def pump_frames(self, presented: int | None = None) -> list[EngineFrame]:
+        """Pokes the engine until it has nothing drawn, and returns every frame drawn.
+
+        `presented` is the handed-out serial of the last frame this caller
+        actually presented (8-byte little-endian), or None for the legacy
+        empty payload. A poke can draw an idle-fallback frame, and a
+        helper that anchors idle draws at the presented picture (0.2.19+)
+        needs the serial to fade from what was presented, not from the
+        newest handed-out picture.
+        """
+        payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            self._write_message(CMD_POKE)
+            self._write_message(CMD_POKE, payload)
             frames: list[EngineFrame] = []
             error: str | None = None
             while True:
@@ -306,10 +315,16 @@ class SubprocessEngine:
                 raise EngineError(error)
             return frames
 
-    def idle_frame(self) -> EngineFrame:
-        """Draws one idle frame (the avatar at rest, from the package alone)."""
+    def idle_frame(self, presented: int | None = None) -> EngineFrame:
+        """Draws one idle frame (the avatar at rest, from the package alone).
+
+        `presented` carries the same anchored-idle serial as `pump_frames`:
+        the last presented frame's serial as 8-byte little-endian, or None
+        for the legacy empty payload.
+        """
+        payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            self._write_message(CMD_IDLE)
+            self._write_message(CMD_IDLE, payload)
             frame: EngineFrame | None = None
             error: str | None = None
             while True:

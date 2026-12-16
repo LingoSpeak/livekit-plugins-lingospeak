@@ -183,6 +183,13 @@ FRAME_SECONDS = 0.04
 # about 70 ms ahead of the presented voice once recorder stamp bias is
 # removed, so two frames (80 ms) centres the presented lead near zero.
 PRESENTATION_VIDEO_DELAY_FRAMES = 2
+# Audio frames are held back this many milliseconds in the runner before
+# they are pushed beside their video, shifting presented audio later
+# against the held video. The offline clip_lead replay on the six
+# retained captures (issue 69 counted3 root cause) measured +20 ms
+# moving every negative lead 20 ms toward zero with SyncNet still at
+# zero frames on every arm, so the hold is 960 samples at 48 kHz.
+PRESENTATION_AUDIO_HOLD_MS = 20
 ENGINE_ERROR_BUDGET = 3
 OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
@@ -1168,7 +1175,7 @@ class LingospeakVideoGenerator(
             self._warmed = True
             epoch = self._epoch
             try:
-                frames = await self._run_engine(self._engine.pump_frames)
+                frames = await self._run_engine(self._engine.pump_frames, self._idle_serial())
             except EngineError as e:
                 if self._note_engine_error(e, "warmup"):
                     await self._finish_fatal()
@@ -1301,7 +1308,7 @@ class LingospeakVideoGenerator(
                         segment.end_after_frame = True
                         continue
                 try:
-                    idle = await self._run_engine(self._engine.idle_frame)
+                    idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
                 except EngineError as e:
                     if self._note_engine_error(e, "idle"):
                         self._queue.clear()
@@ -1361,7 +1368,7 @@ class LingospeakVideoGenerator(
                     segment.end_after_frame = True
                     continue
             try:
-                idle = await self._run_engine(self._engine.idle_frame)
+                idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
             except EngineError as e:
                 if self._note_engine_error(e, "idle"):
                     await self._finish_fatal()
@@ -1413,12 +1420,14 @@ class LingospeakVideoGenerator(
         if serial is not None:
             self._last_yielded_serial = serial
 
-    def _helper_anchored(self) -> bool:
-        """Whether the connected helper anchors interrupts (0.2.18+)."""
+    def _helper_anchored(
+        self, min_version: tuple[int, int, int] = (0, 2, 18)
+    ) -> bool:
+        """Whether the connected helper supports anchoring at `min_version`."""
         version = _parse_version_tuple(
             getattr(self._engine, "helper_version", None) or ""
         )
-        return version is not None and version >= (0, 2, 18)
+        return version is not None and version >= min_version
 
     def _interrupt_serial(self) -> int | None:
         """The presented serial an interrupt sends, or None when unanchored.
@@ -1430,6 +1439,19 @@ class LingospeakVideoGenerator(
         empty payload and keep the preserved-tail behaviour.
         """
         if not self._helper_anchored():
+            return None
+        return self._last_yielded_serial
+
+    def _idle_serial(self) -> int | None:
+        """The presented serial an idle draw sends, or None when unanchored.
+
+        Helpers from 0.2.19 anchor idle draws (direct idle frames and
+        idle-fallback frames a poke may draw) at the last picture this
+        generator actually yielded, instead of the newest handed out,
+        which presentation lags by the whole queue depth. Older helpers,
+        0.2.18 included, get the legacy empty payload on both commands.
+        """
+        if not self._helper_anchored((0, 2, 19)):
             return None
         return self._last_yielded_serial
 
@@ -1515,7 +1537,7 @@ class LingospeakVideoGenerator(
                 self._closing_tail.clear()
             else:
                 try:
-                    frames = await self._run_engine(self._engine.pump_frames)
+                    frames = await self._run_engine(self._engine.pump_frames, self._idle_serial())
                 except EngineError as exc:
                     self._note_engine_error(exc, "closing pump")
                     return
@@ -1584,7 +1606,7 @@ class LingospeakVideoGenerator(
         """
         epoch = self._epoch
         try:
-            frames = await self._run_engine(self._engine.pump_frames)
+            frames = await self._run_engine(self._engine.pump_frames, self._idle_serial())
         except EngineError as exc:
             self._note_engine_error(exc, "pump")
             if clear_on_error:
@@ -1683,6 +1705,9 @@ class _CodecAvatarRunner(AvatarRunner):
         # before start() raises AttributeError and masks cancellation.
         self._read_audio_atask = None
         self._held_video_frames: deque = deque()
+        self._held_audio = bytearray()
+        self._held_audio_rate = 0
+        self._held_audio_channels = 0
         self._cleared_tail_frames: deque = deque()
         self._sync_clear_task = None
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
@@ -1714,8 +1739,10 @@ class _CodecAvatarRunner(AvatarRunner):
                     await self._clear_synchronizer_queues()
                     self._debug_count("video_dropped_held", len(self._held_video_frames))
                     self._held_video_frames.clear()
+                    self._drop_held_audio()
                     await self._flush_cleared_tail_frames()
                 else:
+                    await self._flush_held_audio()
                     await self._flush_held_video()
                 if self._debug_frames:
                     log.debug(
@@ -1755,16 +1782,92 @@ class _CodecAvatarRunner(AvatarRunner):
                     self._debug_count("video_pushed")
                 continue
 
-            await self._av_sync.push(frame)
             if isinstance(frame, rtc.AudioFrame):
-                if self._playback_position == 0.0 and frame.duration > 0.0:
-                    notify_task = self._audio_recv.notify_playback_started()
-                    if asyncio.iscoroutine(notify_task):
-                        task = asyncio.create_task(notify_task)
-                        self._tasks.add(task)
-                        task.add_done_callback(self._tasks.discard)
+                await self._forward_audio(frame)
+                continue
 
-                self._playback_position += frame.duration
+            await self._av_sync.push(frame)
+
+    async def _forward_audio(self, frame: rtc.AudioFrame) -> None:
+        """Pushes one audio frame, holding `PRESENTATION_AUDIO_HOLD_MS` back.
+
+        With the hold at zero the frame pushes unchanged, as before. With
+        a positive hold, incoming samples queue in a byte buffer and only
+        the samples beyond the hold are pushed, so presented audio shifts
+        that far later against its video; the held tail flushes at a
+        normal segment end and drops at an interrupted end or a clear,
+        like the held video frames.
+        """
+        hold_ms = PRESENTATION_AUDIO_HOLD_MS
+        if hold_ms <= 0 or frame.sample_rate <= 0:
+            await self._push_audio_frame(frame)
+            return
+        channels = frame.num_channels or 1
+        buffer = self._held_audio_buffer()
+        if buffer and (
+            self._held_audio_rate != frame.sample_rate
+            or self._held_audio_channels != channels
+        ):
+            await self._flush_held_audio()
+            buffer = self._held_audio_buffer()
+        self._held_audio_rate = frame.sample_rate
+        self._held_audio_channels = channels
+        buffer.extend(bytes(frame.data))
+        frame_bytes = 2 * channels
+        hold_frames = int(frame.sample_rate * hold_ms / 1000)
+        emit_frames = len(buffer) // frame_bytes - hold_frames
+        if emit_frames <= 0:
+            return
+        emit_bytes = emit_frames * frame_bytes
+        chunk = bytes(buffer[:emit_bytes])
+        del buffer[:emit_bytes]
+        await self._push_audio_frame(
+            rtc.AudioFrame(chunk, frame.sample_rate, channels, emit_frames)
+        )
+
+    async def _push_audio_frame(self, frame: rtc.AudioFrame) -> None:
+        """Pushes one audio frame and accounts its playback position."""
+        await self._av_sync.push(frame)
+        if self._playback_position == 0.0 and frame.duration > 0.0:
+            notify_task = self._audio_recv.notify_playback_started()
+            if asyncio.iscoroutine(notify_task):
+                task = asyncio.create_task(notify_task)
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+        self._playback_position += frame.duration
+
+    def _held_audio_buffer(self) -> bytearray:
+        buffer = getattr(self, "_held_audio", None)
+        if buffer is None:
+            buffer = bytearray()
+            self._held_audio = buffer
+            self._held_audio_rate = 0
+            self._held_audio_channels = 0
+        return buffer
+
+    async def _flush_held_audio(self) -> None:
+        """Pushes every held audio sample to the synchronizer, in order."""
+        buffer = getattr(self, "_held_audio", None)
+        if not buffer:
+            return
+        rate = getattr(self, "_held_audio_rate", 0)
+        channels = getattr(self, "_held_audio_channels", 0) or 1
+        frame_bytes = 2 * channels
+        frames = len(buffer) // frame_bytes
+        chunk = bytes(buffer[: frames * frame_bytes])
+        buffer.clear()
+        self._held_audio_rate = 0
+        self._held_audio_channels = 0
+        if frames and rate > 0:
+            await self._push_audio_frame(rtc.AudioFrame(chunk, rate, channels, frames))
+
+    def _drop_held_audio(self) -> None:
+        """Drops held audio samples so stale speech never presents late."""
+        buffer = getattr(self, "_held_audio", None)
+        if buffer is not None:
+            buffer.clear()
+        self._held_audio_rate = 0
+        self._held_audio_channels = 0
 
     async def _flush_held_video(self) -> None:
         """Pushes every held video frame to the synchronizer, in order."""
@@ -1862,6 +1965,7 @@ class _CodecAvatarRunner(AvatarRunner):
         self._stash_cleared_tail_frames()
         self._debug_count("video_dropped_held", len(self._held_video_frames))
         self._held_video_frames.clear()
+        self._drop_held_audio()
         clear_task = asyncio.create_task(self._clear_synchronizer_queues())
         self._sync_clear_task = clear_task
         self._tasks.add(clear_task)

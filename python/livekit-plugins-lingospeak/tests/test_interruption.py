@@ -321,10 +321,10 @@ def test_queued_frames_yield_while_a_topup_poke_is_blocked() -> None:
             self.release = threading.Event()
             self.armed = False
 
-        def pump_frames(self):  # type: ignore[override]
+        def pump_frames(self, presented=None):  # type: ignore[override]
             if self.armed:
                 self.release.wait(timeout=10)
-            return super().pump_frames()
+            return super().pump_frames(presented)
 
     async def scenario() -> None:
         fake = BlockingEngine()
@@ -384,10 +384,10 @@ def test_background_poke_failures_surface_as_fatal_engine_errors() -> None:
             super().__init__()
             self.armed = False
 
-        def pump_frames(self):  # type: ignore[override]
+        def pump_frames(self, presented=None):  # type: ignore[override]
             if self.armed:
                 raise RuntimeError("poke exploded")
-            return super().pump_frames()
+            return super().pump_frames(presented)
 
     async def scenario() -> None:
         fake = FailingEngine()
@@ -463,9 +463,9 @@ def test_abandoned_agen_close_does_not_cancel_an_inflight_topup_poke() -> None:
             self.entered = threading.Event()
             self.release = threading.Event()
 
-        def pump_frames(self):  # type: ignore[override]
+        def pump_frames(self, presented=None):  # type: ignore[override]
             self.calls += 1
-            frames = super().pump_frames()
+            frames = super().pump_frames(presented)
             if (
                 self.hold_from_call is not None
                 and self.calls >= self.hold_from_call
