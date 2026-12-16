@@ -199,6 +199,61 @@ def test_interrupt_yields_engine_closing_frames_after_segment_end() -> None:
     asyncio.run(scenario())
 
 
+def test_interrupt_after_flush_presents_pumped_fade_tail() -> None:
+    """An interrupt landing after the reply flushed still presents the tail.
+
+    The reply's cross-fade tail frames (rest-drawn, non-speech) are
+    already pumped into the generator queues when the interrupt
+    arrives, and the engine has no closing frames to drain because its
+    reply already ended. The queued tail must present after the
+    interrupted segment end instead of being dropped, so the presented
+    picture fades to rest instead of cutting from speech to rest in
+    one frame pair.
+    """
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(16000, 0.4):
+                await gen.push_audio(frame)
+            silence = rtc.AudioFrame(bytes(2 * 640), 16000, 1, 640)
+            for _ in range(3):
+                await gen.push_audio(silence)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            videos = []
+            while len(videos) < 3:
+                item = await next_item(agen)
+                if isinstance(item, rtc.VideoFrame):
+                    videos.append(item)
+            assert gen.clear() == 120
+            await wait_for_engine_interrupt(fake)
+
+            end = await next_item(agen)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+
+            tail_videos = []
+            for _ in range(3):
+                item = await next_item(agen)
+                assert isinstance(item, rtc.VideoFrame)
+                tail_videos.append(item)
+            # The three queued silence tail frames (tags 10, 11, 12)
+            # present video-only after the end; no stale speech frame
+            # (tags 3-9) and no audio frame follows the interrupt.
+            assert [bytes(v.data)[0] for v in tail_videos] == [10, 11, 12]
+            assert gen.stats["audio_frames_yielded"] == 3
+
+            idle = await next_item(agen)
+            assert isinstance(idle, rtc.VideoFrame)
+            assert bytes(idle.data)[0] == 255
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_closing_drain_is_capped_at_five_frames() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
