@@ -49,6 +49,8 @@ class FakeEngine:
         self.flush_count = 0
         self.interrupts = 0
         self.closes = 0
+        self.closing_frames: list = []
+        self._closing_pending: list = []
         self.states: list[int] = []
         self._replies: deque = deque()
         self._current: list | None = None
@@ -88,6 +90,7 @@ class FakeEngine:
         self.flushed = False
         self._replies.clear()
         self._current = None
+        self._closing_pending = list(self.closing_frames)
 
     def fed_samples(self) -> array:
         """Every sample fed to the current replies, in feed order."""
@@ -99,6 +102,10 @@ class FakeEngine:
         return out
 
     def pump_frames(self) -> list[EngineFrame]:
+        if self._closing_pending:
+            batch = self._closing_pending
+            self._closing_pending = []
+            return batch
         frames: list[EngineFrame] = []
         while self._replies:
             chunks, closed = self._replies[0]

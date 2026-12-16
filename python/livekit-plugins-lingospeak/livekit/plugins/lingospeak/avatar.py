@@ -35,7 +35,12 @@ of the interrupted segment (speech frames already yielded, 40 ms each), and
 the generator emits `playback_started` on a segment's first yielded frame
 and `playback_finished` (with `playback_position` seconds and `interrupted`)
 when its segment end is yielded. `LingospeakAvatarSession` and
-`AvatarWorker` forward both events and delegate `clear()`.
+`AvatarWorker` forward both events and delegate `clear()`. Before an
+interrupted segment end, the iterator also drains the engine's
+post-interrupt closing frames (the cross-fade from the last speech
+picture to the rest picture) as video-only frames, so the presented
+picture fades to rest instead of cutting from the last speech frame
+to a pure rest frame in one pair.
 
 Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
 
@@ -629,6 +634,8 @@ class LingospeakVideoGenerator(
         self._out_rate: int | None = None
         self._next_due: float | None = None
         self._epoch = 0
+        self._closing_drain_pending = False
+        self._closing_lease_stopped = False
         self._warmed = False
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
@@ -977,6 +984,7 @@ class LingospeakVideoGenerator(
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
+        self._closing_drain_pending = True
         self._queue.clear()
         self._pending.clear()
         self._reset_feed_credit()
@@ -1128,6 +1136,9 @@ class LingospeakVideoGenerator(
                     or (not self._queue and not self._pending)
                 )
             ):
+                if segment.end_interrupted and self._closing_drain_pending:
+                    async for closing_frame in self._drain_closing_frames():
+                        yield closing_frame
                 self._segments.popleft()
                 if self._producer_segment is segment:
                     self._producer_segment = None
@@ -1139,6 +1150,8 @@ class LingospeakVideoGenerator(
                 yield AudioSegmentEnd(interrupted=interrupted)
                 if self._fatal:
                     await self._finish_fatal()
+                    return
+                if self._closing_lease_stopped:
                     return
                 continue
             if self._fatal and not self._queue and not self._pending:
@@ -1331,6 +1344,65 @@ class LingospeakVideoGenerator(
         cap = max(1, self._config.max_queued_frames)
         while self._pending and len(self._queue) < cap:
             self._queue.append(self._pending.popleft())
+
+    async def _drain_closing_frames(self):
+        """Yields the engine's post-interrupt closing frames as video-only frames.
+
+        The helper answers an interrupt with closing frames: its last
+        speech picture cross-faded to the rest picture over a few
+        frames, carrying silence. They sit in the engine queue until
+        pumped, and nothing pumps after an interrupt until the next
+        reply, so without this drain they are stranded and the first
+        idle frame cuts straight from the last presented speech frame
+        to the pure rest picture in one pair — a jump several times
+        the normal per-frame change. The closing frames are yielded
+        here, paced like idle frames and with no audio (their silence
+        is no segment audio), before the interrupted segment end.
+        Anything else in the pumped batch (a reply fed during the
+        drain) is queued back for the normal yield path.
+        """
+        for _attempt in range(2):
+            if not self._closing_drain_pending:
+                return
+            self._closing_drain_pending = False
+            epoch = self._epoch
+            try:
+                frames = await self._run_engine(self._engine.pump_frames)
+            except EngineError as exc:
+                self._note_engine_error(exc, "closing pump")
+                return
+            self._note_engine_success()
+            if epoch != self._epoch:
+                continue
+            closing = []
+            remainder = []
+            for index, frame in enumerate(frames):
+                if frame.is_speech or frame.idle:
+                    remainder = frames[index:]
+                    break
+                closing.append(frame)
+                if frame.ends_reply:
+                    remainder = frames[index + 1:]
+                    break
+            if remainder:
+                self._queue_pumped(remainder)
+            for frame in closing:
+                await self._pace()
+                self.stats["idle_frames"] += 1
+                if self.metering is not None:
+                    ok = self.metering.record_frame(speech=False, idle=True)
+                    if not ok:
+                        self._closing_lease_stopped = True
+                        self.stats["lease_stops"] += 1
+                        return
+                if self._debug_frames:
+                    log.debug(
+                        "lingospeak frame yield t=%.3f kind=closing queue=%d",
+                        time.monotonic(),
+                        len(self._queue),
+                    )
+                yield self._to_video_frame(frame)
+            return
 
     async def _pump_pending(
         self, *, reset_idle: bool = False, clear_on_error: bool = True
