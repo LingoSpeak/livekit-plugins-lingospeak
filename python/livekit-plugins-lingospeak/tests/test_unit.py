@@ -48,6 +48,8 @@ class FakeEngine:
         self.flushed = False
         self.flush_count = 0
         self.interrupts = 0
+        self.interrupt_presented: list = []
+        self.helper_version = None
         self.closes = 0
         self.closing_frames: list = []
         self._closing_pending: list = []
@@ -84,8 +86,9 @@ class FakeEngine:
         reply[1] = True
         self._current = None
 
-    def interrupt(self) -> None:
+    def interrupt(self, presented=None) -> None:
         self.interrupts += 1
+        self.interrupt_presented.append(presented)
         self.pending = array("f")
         self.flushed = False
         self._replies.clear()
@@ -250,6 +253,77 @@ def test_interrupt_leaves_no_stale_frames():
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_anchored_interrupt_names_the_last_yielded_serial() -> None:
+    """With a 0.2.18 helper, a clear interrupts anchored at the last frame
+    the generator actually yielded, not the newest pumped one: presentation
+    lags the pumped queue, and anchoring at the newest queued picture is
+    the diag52 pose jump."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.18"
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            videos = 0
+            while videos < 10:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    videos += 1
+            gen.clear_buffer()
+            await asyncio.sleep(0.2)
+            assert fake.interrupts >= 1
+            assert fake.interrupt_presented[-1] == 9, (
+                "the 10th yielded frame carries serial 9 in handout order"
+            )
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_anchored_helper_drops_the_kept_tail_legacy_preserves_it() -> None:
+    """The fade tail a clear would drop is preserved for legacy helpers but
+    dropped for anchored ones, whose closing frames anchor at the last
+    yielded picture instead. Legacy helpers also get the empty payload."""
+
+    async def scenario(helper_version, expect_preserved: bool) -> None:
+        fake = FakeEngine()
+        fake.helper_version = helper_version
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            silent = array("f", [0.0] * 3840)
+            await gen.push_audio(
+                rtc.AudioFrame(
+                    float_to_int16_bytes(silent), 24000, 1, len(silent)
+                )
+            )
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await asyncio.wait_for(agen.__anext__(), timeout=5)
+            gen.clear_buffer()
+            await asyncio.sleep(0.2)
+            if expect_preserved:
+                assert len(gen._closing_tail) > 0, "legacy helper keeps the tail"
+                assert fake.interrupt_presented[-1] is None
+            else:
+                assert len(gen._closing_tail) == 0, "anchored helper drops the tail"
+                assert fake.interrupt_presented[-1] == 0
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario(None, True))
+    asyncio.run(scenario("0.2.17", True))
+    asyncio.run(scenario("0.2.18", False))
 
 
 def test_queue_cap_bounds_the_burst_without_dropping_speech():

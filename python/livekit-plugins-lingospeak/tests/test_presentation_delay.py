@@ -257,6 +257,46 @@ def test_clear_after_segment_end_preserves_yielded_fade_tail() -> None:
     asyncio.run(main())
 
 
+def test_clear_with_anchored_helper_drops_the_fade_tail() -> None:
+    """With an anchored helper (0.2.18+) the runner does not stash the
+    yielded fade tail around a clear: the engine closing frames anchor
+    at the last yielded picture, and presenting the kept tail instead
+    would reintroduce the queue-lag pose jump (diag52)."""
+
+    async def main() -> None:
+        rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
+        frames = [
+            AudioSegmentEnd(interrupted=True),
+            *rests,
+            AudioSegmentEnd(interrupted=False),
+        ]
+        runner, sync, _receiver = _make_runner(frames)
+
+        class _AnchoredGenerator(_FakeGenerator):
+            def _helper_anchored(self) -> bool:
+                return True
+
+        runner._video_gen = _AnchoredGenerator(frames)
+        stale_speech = _video_frame(1)
+        tail_queued = _fade_tail_frame(201)
+        tail_held = _fade_tail_frame(202)
+        queue = asyncio.Queue()
+        queue.put_nowait((tail_queued, None))
+        sync._video_queue = queue
+        runner._held_video_frames.append(stale_speech)
+        runner._held_video_frames.append(tail_held)
+        runner._on_clear_buffer()
+        assert runner._held_video_frames == deque()
+
+        await runner._forward_video()
+
+        assert tail_queued not in sync.pushed
+        assert tail_held not in sync.pushed
+        assert sync.pushed == [*rests]
+
+    asyncio.run(main())
+
+
 def test_to_video_frame_tags_only_rest_drawn_reply_frames() -> None:
     gen = make_generator(FakeEngine())
     speech = EngineFrame(
