@@ -33,6 +33,12 @@ def _audio_frame() -> rtc.AudioFrame:
     return rtc.AudioFrame(bytes(2 * 1600), 16000, 1, 1600)
 
 
+def _fade_tail_frame(fill: int = 0) -> rtc.VideoFrame:
+    frame = _video_frame(fill)
+    frame._lingospeak_fade_tail = True
+    return frame
+
+
 class _FakeGenerator:
     def __init__(self, frames):
         self._frames = list(frames)
@@ -191,6 +197,98 @@ def test_clear_buffer_clears_synchronizer_queues() -> None:
         assert ("clear", None) in sync.events
 
     asyncio.run(main())
+
+
+def test_clear_buffer_preserves_yielded_fade_tail_frames() -> None:
+    """A clear that lands while a flushed reply's fade tail sits in the
+    runner queues must not cut speech straight to rest.
+
+    The generator already yielded the tail frames, so its queue-side
+    preservation cannot see them; the runner drops stale speech and
+    queue-clears the synchronizer, but the tagged tail frames pushed
+    to the synchronizer queue and held behind their audio present
+    after the interrupted segment end, in order, before rest.
+    """
+
+    async def main() -> None:
+        rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
+        frames = [
+            AudioSegmentEnd(interrupted=True),
+            *rests,
+            AudioSegmentEnd(interrupted=False),
+        ]
+        runner, sync, _receiver = _make_runner(frames)
+        stale_speech = _video_frame(1)
+        tail_queued = _fade_tail_frame(201)
+        tail_held = _fade_tail_frame(202)
+        queue = asyncio.Queue()
+        queue.put_nowait((tail_queued, None))
+        sync._video_queue = queue
+        runner._held_video_frames.append(stale_speech)
+        runner._held_video_frames.append(tail_held)
+        runner._on_clear_buffer()
+        assert runner._held_video_frames == deque()
+
+        await runner._forward_video()
+
+        assert stale_speech not in sync.pushed
+        assert sync.pushed == [tail_queued, tail_held, *rests]
+
+    asyncio.run(main())
+
+
+def test_clear_after_segment_end_preserves_yielded_fade_tail() -> None:
+    """Same preservation when the segment end was already processed:
+    the stashed tail presents before the next frame, not after rest."""
+
+    async def main() -> None:
+        rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
+        frames = [*rests, AudioSegmentEnd(interrupted=False)]
+        runner, sync, _receiver = _make_runner(frames)
+        tail = _fade_tail_frame(207)
+        runner._held_video_frames.append(tail)
+        runner._on_clear_buffer()
+        assert runner._held_video_frames == deque()
+
+        await runner._forward_video()
+
+        assert sync.pushed == [tail, *rests]
+
+    asyncio.run(main())
+
+
+def test_to_video_frame_tags_only_rest_drawn_reply_frames() -> None:
+    gen = make_generator(FakeEngine())
+    speech = EngineFrame(
+        bgra=bytes(4 * 4 * 4),
+        width=4,
+        height=4,
+        audio_rate=16000,
+        audio=array("f", [0.3] * 640),
+        is_speech=True,
+        ends_reply=True,
+    )
+    tail = EngineFrame(
+        bgra=bytes(4 * 4 * 4),
+        width=4,
+        height=4,
+        audio_rate=16000,
+        audio=array("f", [0.0] * 640),
+        is_speech=False,
+        ends_reply=True,
+    )
+    idle = EngineFrame(
+        bgra=bytes(4 * 4 * 4),
+        width=4,
+        height=4,
+        audio_rate=16000,
+        audio=array("f", [0.0] * 640),
+        idle=True,
+    )
+
+    assert not getattr(gen._to_video_frame(speech), "_lingospeak_fade_tail", False)
+    assert getattr(gen._to_video_frame(tail), "_lingospeak_fade_tail", False) is True
+    assert not getattr(gen._to_video_frame(idle), "_lingospeak_fade_tail", False)
 
 
 def test_delay_is_two_frames() -> None:
