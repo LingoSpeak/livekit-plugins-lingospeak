@@ -32,3 +32,31 @@ README covers install, usage, options, and defaults.
 Node `0.1.0` shipped via npm from `main`; the GitHub `v0.1.0` tag predates
 the Node package, so the next tagged cut (`v0.2.0`) will be the first tagged
 release to include it, per the pairing rules in `RELEASE.md`.
+
+## Checks (run locally)
+
+This repository uses no GitHub Actions and never had a CI workflow.
+Run every check locally before pushing or merging:
+
+```sh
+# Python (from the repository root; see RELEASE.md for the release gates)
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python pytest build twine
+uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
+.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
+
+# Node (in nodejs/livekit-plugins-lingospeak/)
+npm install
+npm run typecheck
+npm test
+npm run build
+```
+
+Prerequisites: Python 3.12 and uv; Node >= 22 and npm. The Python
+suite above is the release-gate unit suite (`RELEASE.md`). The wider
+tests under `python/livekit-plugins-lingospeak/tests/` also run under
+the same venv, and the unit
+suite also runs ephemerally with
+`uv run --with pytest pytest tests/test_unit.py` from
+`python/livekit-plugins-lingospeak/`. The live-integration tests skip
+themselves unless their environment variables are set.
