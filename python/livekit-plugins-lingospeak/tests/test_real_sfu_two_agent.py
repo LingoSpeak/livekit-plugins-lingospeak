@@ -247,6 +247,13 @@ def test_missing_server_binary_is_reported(monkeypatch):
     assert server_binary() is None
 
 
+def test_server_command_is_loopback_only():
+    argv, env = _server_command("livekit-server", Path("/tmp/livekit.yaml"))
+    assert argv[argv.index("--bind") + 1] == "127.0.0.1"
+    assert argv[argv.index("--node-ip") + 1] == "127.0.0.1"
+    assert env["LIVEKIT_RTC_NODE_IP_IPV6"] == "::1"
+
+
 def test_allocated_ports_stay_in_local_range(monkeypatch):
     monkeypatch.delenv("LIVEKIT_SERVER_PORT", raising=False)
     ws_port, udp_first, udp_last, tcp_port = allocate_ports()
@@ -537,6 +544,31 @@ def stop_server(process: subprocess.Popen) -> None:
         process.wait(timeout=10)
 
 
+def _server_command(binary: str, config_path: Path) -> tuple[list[str], dict[str, str]]:
+    """Loopback-only server invocation for the throwaway local server.
+
+    `--bind` restricts the signalling listener, `--node-ip` restricts the
+    advertised IPv4 ICE candidates, and the IPv6 node IP env var restricts
+    the advertised IPv6 candidates. Without these the server advertises a
+    candidate per host interface address (LAN IPv4 addresses, ULA IPv6)
+    and binds a UDP socket per candidate per transport, which exhausts
+    the four-port range in `allocate_ports` once a host has more than one
+    address: later participants get no `udp4` candidate and their connect
+    times out in `wait_pc_connection`.
+    """
+    argv = [
+        binary,
+        "--bind",
+        "127.0.0.1",
+        "--node-ip",
+        "127.0.0.1",
+        "--config",
+        str(config_path),
+    ]
+    env = {**os.environ, "LIVEKIT_RTC_NODE_IP_IPV6": "::1"}
+    return argv, env
+
+
 async def _start_server(binary: str, workdir: Path):
     """Starts the loopback server; returns (process, url, api_key, api_secret)."""
     ws_port, udp_first, udp_last, tcp_port = allocate_ports()
@@ -555,11 +587,13 @@ async def _start_server(binary: str, workdir: Path):
         encoding="utf-8",
     )
     log_path = workdir / "livekit-server.log"
+    argv, env = _server_command(binary, config_path)
     process = subprocess.Popen(
-        [binary, "--config", str(config_path)],
+        argv,
         stdout=log_path.open("w", encoding="utf-8"),
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        env=env,
     )
     try:
         for _ in range(100):
