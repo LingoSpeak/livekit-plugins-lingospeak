@@ -18,11 +18,14 @@ surfaces from `version.py` (see "Single version source" below).
 | --- | --- | --- |
 | Python wheel | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>-py3-none-any.whl` |
 | Python sdist | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>.tar.gz` |
-| macOS helper tarball | `lingospeak-runtime` crate `lingospeak-avatar`, binary `lingospeak-avatar-helper` | `lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz` |
-| Node tarball `[INFERENCE]` | `nodejs/livekit-plugins-lingospeak/` via `npm pack`; attached to the GitHub Release until npm publish is unblocked (RELEASES.md §7.3: hold at tarball + GitHub Release) | `@lingospeak/livekit-plugin-lingospeak` scoped tarball name from `npm pack` |
+| macOS helper tarball | `lingospeak-runtime` `scripts/build-helper-macos.sh` at the helper tag commit | `lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz` |
+| Linux helper tarball | `lingospeak-runtime` `scripts/build-helper-linux-vvps.sh <HELPER_VERSION>` (remote build host, from the helper tag) | `lingospeak-avatar-helper-linux-x86_64.tar.gz` |
+| Node tarball | `nodejs/livekit-plugins-lingospeak/` via `npm pack`; attached to the GitHub Release and published to npm (Step 8) | `@lingospeak/livekit-plugin-lingospeak` scoped tarball name from `npm pack` |
 | `SHA256SUMS` | hashes of the exact files above | `SHA256SUMS` |
 
-`<VERSION>` is the bare SemVer string with no `v` prefix (RELEASES.md §2);
+`<HELPER_VERSION>` is the runtime workspace version at the helper tag; it
+differs from the plugin `<VERSION>` on most cuts. `<VERSION>` is the bare
+SemVer string with no `v` prefix (RELEASES.md §2);
 the `v` belongs only to the tag and release name. The `v0.1.0` cut shipped
 the wheel, sdist and helper tarball with recorded sizes and SHA-256 hashes in
 its release notes; the Node package did not exist in that cut.
@@ -198,50 +201,43 @@ node -e "import('@lingospeak/livekit-plugin-lingospeak').then(() => console.log(
 repository's `nodejs/` layout; npm derives the tarball filename
 `lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz` from the scoped name.)
 
-## Step 4: helper tarball (macOS universal, from RUNTIME_COMMIT)
+## Step 4: helper tarballs (macOS universal and Linux x86_64, from RUNTIME_COMMIT)
 
 The helper source is `crates/lingospeak-avatar/src/bin/lingospeak-avatar-helper.rs`
 in `lingospeak-runtime` (length-prefixed stdio subprocess protocol; the
-Python package never downloads or embeds it, per the Python README). The
-`v0.1.0` tarball contains a single universal (arm64 + x86_64) binary,
-lipo-merged from separately built `aarch64-apple-darwin` and
-`x86_64-apple-darwin` release binaries.
+Python package never downloads or embeds it, per the Python README).
+
+macOS (local, shipped script, no feature flags):
 
 ```sh
-cd <RUNTIME>                      # lingospeak-runtime checkout
-git fetch origin && git checkout main && git pull --ff-only
+cd <RUNTIME>                      # lingospeak-runtime checkout at RUNTIME_COMMIT
 git rev-parse HEAD                # must equal recorded RUNTIME_COMMIT
-rustup target add aarch64-apple-darwin x86_64-apple-darwin   # [INFERENCE: target installs not recorded for v0.1.0]
-CARGO_TARGET_DIR="$(mktemp -d)" cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --features onnx --target aarch64-apple-darwin
-CARGO_TARGET_DIR=... cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper --features onnx --target x86_64-apple-darwin
+/tmp/lingospeak-quiet-run scripts/build-helper-macos.sh
+lipo -archs dist-macos-helper/lingospeak-avatar-helper   # must list both: arm64 x86_64
+shasum -a 256 dist-macos-helper/lingospeak-avatar-helper  # record: inner binary SHA-256
+tar -czf lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz -C dist-macos-helper lingospeak-avatar-helper
+tar -tzf lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz   # exactly one entry: lingospeak-avatar-helper
 ```
 
-`[INFERENCE: the per-target `--target` flags and a dedicated
-`CARGO_TARGET_DIR` are reconstructed from the v0.1.0 notes, which record the
-plain `cargo build --release -p lingospeak-avatar --bin lingospeak-avatar-helper`
-command, `CARGO_TARGET_DIR=/tmp/ls-release-cargo-target`, and the two slice
-names; the exact historical shell history is not recorded.] Then merge and
-pack:
+The script builds both Apple targets with plain `cargo build --release`
+(no `--features` flags) and lipo-merges them into one universal binary.
+
+Linux (remote build host, from the helper tag, so the tag must exist
+before this step):
 
 ```sh
-STAGE="$(mktemp -d)"
-lipo -create \
-  "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/lingospeak-avatar-helper" \
-  "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/lingospeak-avatar-helper" \
-  -output "$STAGE/lingospeak-avatar-helper"
-lipo -archs "$STAGE/lingospeak-avatar-helper"          # must list both: arm64 x86_64
-shasum -a 256 "$STAGE/lingospeak-avatar-helper"       # record: binary SHA-256 (v0.1.0 notes record this)
-tar -czf lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz -C "$STAGE" lingospeak-avatar-helper
-tar -tzf lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz   # exactly one entry: lingospeak-avatar-helper
+cd <RUNTIME>
+/tmp/lingospeak-quiet-run scripts/build-helper-linux-vvps.sh <HELPER_VERSION>
+tar -czf lingospeak-avatar-helper-linux-x86_64.tar.gz -C dist-linux-helper lingospeak-avatar-helper
+tar -tzf lingospeak-avatar-helper-linux-x86_64.tar.gz   # exactly one entry: lingospeak-avatar-helper
 ```
 
-macOS only: the helper renders speech on Apple platforms, through the
-Core ML loader for Core ML pairs and, with `--features onnx` on both target
-builds, the portable ONNX loader for ONNX pairs. Without the feature a
-macOS build falls through to the Core ML loader and cannot render an ONNX
-pair at all (the 0.1.7 tarball had exactly this defect; the runtime
-`onnx_helper_pair` test guards the packed-pair path). No Linux helper is
-shipped until a portable loader lands.
+The VVPS script builds from the `helper-<HELPER_VERSION>` tag archive in a
+throwaway container on the build host and stages
+`dist-linux-helper/lingospeak-avatar-helper` plus its `.sha256`; record
+that inner SHA-256 the same way. Report its BUILD_START/END, MIN_AVAIL_G,
+IMAGE_DIGEST and CLEANUP_OK lines to the build host owner (the script
+header owns that contract).
 
 ## Step 5: hash recording
 
@@ -250,7 +246,8 @@ Hash the exact files that will be attached — never rebuild after this point
 
 ```sh
 cd python/livekit-plugins-lingospeak
-shasum -a 256 dist/* <path-to>/lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz \
+shasum -a 256 dist/* <path-to>/lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz \
+  <path-to>/lingospeak-avatar-helper-linux-x86_64.tar.gz \
   <path-to>/lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz | tee SHA256SUMS
 ```
 
@@ -263,13 +260,15 @@ SHA-256 from Step 4, and each artifact's byte size.
 ## Step 6: tag and GitHub Release
 
 ```sh
-git tag -a v<VERSION> -m "livekit-plugins-lingospeak v<VERSION>" "$BUILD_COMMIT"
-git push origin main v<VERSION>
+TAGOBJ=$(gh api repos/LingoSpeak/livekit-plugins-lingospeak/git/tags -X POST -f tag=v<VERSION> -f type=commit -f object="$BUILD_COMMIT" -f message="livekit-plugins-lingospeak v<VERSION>" --jq .object.sha)
+gh api repos/LingoSpeak/livekit-plugins-lingospeak/git/refs -X POST -f ref=refs/tags/v<VERSION> -f sha="$TAGOBJ"
+gh api repos/LingoSpeak/livekit-plugins-lingospeak/git/refs/tags/v<VERSION>   # deref must resolve to BUILD_COMMIT
 gh release create v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak \
   --title "livekit-plugins-lingospeak v<VERSION>" \
   --notes-file release-notes-v<VERSION>.md \
   python/livekit-plugins-lingospeak/dist/* \
-  lingospeak-avatar-helper-<VERSION>-macos-universal.tar.gz \
+  lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz \
+  lingospeak-avatar-helper-linux-x86_64.tar.gz \
   lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz SHA256SUMS
 gh release view v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak --json tagName,assets,targetCommitish
 ```
@@ -286,14 +285,11 @@ re-hash it against `SHA256SUMS` before announcing (RELEASES.md §5.5). If
 release creation fails after the tag is pushed, do not move or delete the
 tag; fix the release creation instead `[INFERENCE]`.
 
-## Step 7: PyPI publish (gated — token does not exist yet)
+## Step 7: PyPI publish (Fort-gated by key name)
 
-PyPI is optional and gated on the owner creating the PyPI account/project
-and storing `PYPI_API_TOKEN` in Fort (name only; it has not been
-provisioned yet). Until then the GitHub Release is the complete release —
-installable from its assets — and the tag must not be blocked on PyPI
-setup (RELEASES.md §5.6). When the token exists, upload the recorded
-assets with no rebuild:
+PyPI publish runs last in the cut, through Fort by key name
+(`PYPI_API_TOKEN`, name only, never value), uploading the recorded
+assets with no rebuild (RELEASES.md §5.6):
 
 ```sh
 fort run --repo lingospeak-web --env prod --keys PYPI_API_TOKEN --mode env -- \
@@ -305,12 +301,10 @@ fort run --repo lingospeak-web --env prod --keys PYPI_API_TOKEN --mode env -- \
 clean venv: `pip install livekit-plugins-lingospeak==<VERSION>` and import
 prints `<VERSION>`.
 
-## Step 8: npm publish (gated — token does not exist yet)
+## Step 8: npm publish (Fort-gated by key name)
 
-npm publish is gated the same way: `NPM_TOKEN` must exist in Fort
-(owner-provisioned at publish time; name only, never value — RELEASES.md
-§7.3 step 5). Until then, hold at the tarball attached to the GitHub
-Release. When the token exists: confirm the scoped name
+npm publish runs last in the cut, through Fort by key name (`NPM_TOKEN`,
+name only, never value; RELEASES.md §7.3 step 5). Confirm the scoped name
 `@lingospeak/livekit-plugin-lingospeak`
 (§7.1 preferred path; already the name in `package.json`), then publish the
 recorded tarball:
