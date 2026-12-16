@@ -4,6 +4,7 @@ and playback started/finished event order around an interruption."""
 from __future__ import annotations
 
 import asyncio
+from array import array
 
 import pytest
 from livekit import rtc
@@ -14,6 +15,7 @@ from livekit.plugins.lingospeak import (
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
 )
+from livekit.plugins.lingospeak._engine import EngineFrame
 from livekit.plugins.lingospeak.avatar import _forward_playback_events
 from test_unit import FakeEngine, make_generator, tone_frames
 
@@ -137,6 +139,55 @@ def test_clear_returns_heard_ms_and_event_order_around_interrupt() -> None:
             assert finished_events[1].interrupted is False
             assert [k for k, _ in log].count("started") == 2
             assert gen.stats["last_heard_ms"] == 200
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_interrupt_yields_engine_closing_frames_before_segment_end() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.closing_frames = [
+            EngineFrame(
+                bgra=bytes([200 + step]) * (512 * 512 * 4),
+                width=512,
+                height=512,
+                audio_rate=16000,
+                audio=array("f", [0.0] * 640),
+                is_speech=False,
+                ends_reply=step == 5,
+            )
+            for step in range(1, 6)
+        ]
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            for _ in range(6):
+                await next_item(agen)
+            assert gen.clear() == 120
+            await wait_for_engine_interrupt(fake)
+
+            items = []
+            while True:
+                item = await next_item(agen)
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+            videos = [item for item in items if isinstance(item, rtc.VideoFrame)]
+            audios = [item for item in items if isinstance(item, rtc.AudioFrame)]
+            assert [bytes(video.data)[0] for video in videos] == [201, 202, 203, 204, 205]
+            assert audios == []
+            assert items[-1].interrupted is True
+            # Closing frames are video-only: heard audio accounting is unchanged.
+            assert gen.stats["audio_frames_yielded"] == 3
+
+            idle = await next_item(agen)
+            assert isinstance(idle, rtc.VideoFrame)
+            assert bytes(idle.data)[0] == 255
         finally:
             await gen.aclose()
 
