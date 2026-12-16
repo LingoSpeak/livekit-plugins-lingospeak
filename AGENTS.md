@@ -10,3 +10,9 @@ body content (install steps, API, environment variables, helper binary
 instructions) stays as-is.
 
 See [README.md](README.md) for the product description.
+
+## Checks (run locally)
+
+This repository uses no GitHub Actions. Before pushing or merging, run
+the Python unit suite and the Node checks in README.md "Checks (run
+locally)" and RELEASE.md (Python 3.12 + uv; Node >= 22 + npm).
