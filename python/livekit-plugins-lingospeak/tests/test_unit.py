@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import struct
 import threading
 import time
 from array import array
@@ -30,7 +31,16 @@ from livekit.plugins.lingospeak import (
     LingospeakVideoGenerator,
     MeteringSession,
 )
-from livekit.plugins.lingospeak._engine import EngineError, EngineFrame, SubprocessEngine
+from livekit.plugins.lingospeak._engine import (
+    CMD_IDLE,
+    CMD_POKE,
+    MSG_BATCH_END,
+    MSG_FRAME,
+    EngineError,
+    EngineFrame,
+    SubprocessEngine,
+    _FRAME_HEADER,
+)
 from livekit.plugins.lingospeak.avatar import (
     SEGMENT_END_IDLE_GRACE_FRAMES,
     _CodecAvatarRunner,
@@ -49,6 +59,8 @@ class FakeEngine:
         self.flush_count = 0
         self.interrupts = 0
         self.interrupt_presented: list = []
+        self.pump_presented: list = []
+        self.idle_presented: list = []
         self.helper_version = None
         self.closes = 0
         self.closing_frames: list = []
@@ -104,7 +116,8 @@ class FakeEngine:
         out.extend(self.pending)
         return out
 
-    def pump_frames(self) -> list[EngineFrame]:
+    def pump_frames(self, presented=None) -> list[EngineFrame]:
+        self.pump_presented.append(presented)
         if self._closing_pending:
             batch = self._closing_pending
             self._closing_pending = []
@@ -139,7 +152,8 @@ class FakeEngine:
         self.index += 1
         return frame
 
-    def idle_frame(self) -> EngineFrame:
+    def idle_frame(self, presented=None) -> EngineFrame:
+        self.idle_presented.append(presented)
         return EngineFrame(
             bgra=bytes([255]) * (512 * 512 * 4),
             width=512,
@@ -324,6 +338,80 @@ def test_anchored_helper_drops_the_kept_tail_legacy_preserves_it() -> None:
     asyncio.run(scenario(None, True))
     asyncio.run(scenario("0.2.17", True))
     asyncio.run(scenario("0.2.18", False))
+
+
+def test_idle_requests_name_the_last_yielded_serial_only_on_0_2_19() -> None:
+    """Idle draws anchor at the last yielded picture on 0.2.19+: the first
+    idle request after one speech frame names serial 0, the next names the
+    first idle frame's serial. Pokes carry the same serial. Helpers older
+    than 0.2.19, 0.2.18 included, get the legacy empty payload on both
+    commands even though 0.2.18 already anchors interrupts."""
+
+    async def scenario(helper_version, expect_anchored: bool) -> None:
+        fake = FakeEngine()
+        fake.helper_version = helper_version
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.04):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await collect_until_segment_end(agen)
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            assert len(videos) == 1
+            idles = []
+            while len(idles) < 2:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    idles.append(item)
+            assert all(bytes(i.data)[0] == 255 for i in idles)
+            if expect_anchored:
+                assert fake.idle_presented[:2] == [0, 1]
+                assert fake.pump_presented[0] is None and 0 in fake.pump_presented[1:]
+            else:
+                assert fake.idle_presented
+                assert all(p is None for p in fake.idle_presented)
+                assert all(p is None for p in fake.pump_presented)
+                assert all(p is None for p in fake.interrupt_presented)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario("0.2.19", True))
+    asyncio.run(scenario("0.2.18", False))
+    asyncio.run(scenario("0.2.17", False))
+    asyncio.run(scenario(None, False))
+
+
+def test_poke_and_idle_carry_the_presented_serial_payload() -> None:
+    """The subprocess wire sends the presented serial as 8-byte
+    little-endian on CMD_POKE and CMD_IDLE, and the legacy empty payload
+    when no serial is given."""
+    engine = object.__new__(SubprocessEngine)
+    engine._lock = threading.Lock()
+    written: list = []
+    engine._write_message = lambda kind, payload=b"": written.append((kind, payload))  # type: ignore[method-assign]
+    engine._read_message = lambda: (MSG_BATCH_END, b"")  # type: ignore[method-assign]
+
+    assert engine.pump_frames() == []
+    assert engine.pump_frames(41) == []
+
+    bgra = bytes(16 * 16 * 4)
+    audio = array("f", [0.0] * 640)
+    payload = _FRAME_HEADER.pack(16, 16, 16000, 640, 4) + bgra + audio.tobytes()
+    messages = iter([(MSG_FRAME, payload), (MSG_BATCH_END, b"")])
+    engine._read_message = lambda: next(messages)  # type: ignore[method-assign]
+    assert engine.idle_frame(7).idle
+    messages = iter([(MSG_FRAME, payload), (MSG_BATCH_END, b"")])
+    engine._read_message = lambda: next(messages)  # type: ignore[method-assign]
+    assert engine.idle_frame().idle
+
+    assert written == [
+        (CMD_POKE, b""),
+        (CMD_POKE, struct.pack("<Q", 41)),
+        (CMD_IDLE, struct.pack("<Q", 7)),
+        (CMD_IDLE, b""),
+    ]
 
 
 def test_queue_cap_bounds_the_burst_without_dropping_speech():
@@ -1066,13 +1154,14 @@ def test_warmup_frames_after_interrupt_are_not_enqueued() -> None:
             self.release_pump = threading.Event()
             self._blocked = False
 
-        def pump_frames(self):  # type: ignore[override]
+        def pump_frames(self, presented=None):  # type: ignore[override]
             if not self._blocked:
                 self._blocked = True
                 self.pump_started.set()
                 self.release_pump.wait(timeout=5)
+                self.pump_presented.append(presented)
                 return [self._frame(array("f", [0.3] * 640), ends=False)]
-            return super().pump_frames()
+            return super().pump_frames(presented)
 
     async def scenario() -> None:
         fake = BlockingWarmupEngine()
@@ -1116,10 +1205,11 @@ class GatedPumpEngine(FakeEngine):
         super().__init__()
         self.released = False
 
-    def pump_frames(self) -> list[EngineFrame]:  # type: ignore[override]
+    def pump_frames(self, presented=None) -> list[EngineFrame]:  # type: ignore[override]
         if not self.released:
+            self.pump_presented.append(presented)
             return []
-        return super().pump_frames()
+        return super().pump_frames(presented)
 
 
 class EndsReplyEngine(FakeEngine):
@@ -1129,7 +1219,8 @@ class EndsReplyEngine(FakeEngine):
         super().__init__()
         self._sent_ends = False
 
-    def pump_frames(self) -> list[EngineFrame]:  # type: ignore[override]
+    def pump_frames(self, presented=None) -> list[EngineFrame]:  # type: ignore[override]
+        self.pump_presented.append(presented)
         if self._sent_ends or not self._replies or not self._replies[0][0]:
             return []
         piece = self._replies[0][0].popleft()
@@ -1557,8 +1648,8 @@ class SlowPumpEngine(FakeEngine):
         self.seconds_per_frame = seconds_per_frame
         self.big_pump_started = threading.Event()
 
-    def pump_frames(self):  # type: ignore[override]
-        frames = super().pump_frames()
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        frames = super().pump_frames(presented)
         if len(frames) >= 40:
             self.big_pump_started.set()
         if frames:

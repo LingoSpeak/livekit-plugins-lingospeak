@@ -133,8 +133,8 @@ class RecordingEngine(FakeEngine):
         self._tail = False
         super().interrupt(presented)
 
-    def pump_frames(self) -> list:
-        frames = super().pump_frames()
+    def pump_frames(self, presented=None) -> list:
+        frames = super().pump_frames(presented)
         combined = ([self._held] if self._held is not None else []) + frames
         self._held = None
         if not combined:

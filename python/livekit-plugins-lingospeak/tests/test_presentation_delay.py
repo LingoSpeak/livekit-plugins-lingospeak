@@ -17,8 +17,10 @@ from collections import deque
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
+import livekit.plugins.lingospeak.avatar as avatar_module
 from livekit.plugins.lingospeak._engine import EngineFrame
 from livekit.plugins.lingospeak.avatar import (
+    PRESENTATION_AUDIO_HOLD_MS,
     PRESENTATION_VIDEO_DELAY_FRAMES,
     _CodecAvatarRunner,
 )
@@ -31,6 +33,14 @@ def _video_frame(fill: int = 0) -> rtc.VideoFrame:
 
 def _audio_frame() -> rtc.AudioFrame:
     return rtc.AudioFrame(bytes(2 * 1600), 16000, 1, 1600)
+
+
+def _filled_audio_frame(fill: int) -> rtc.AudioFrame:
+    return rtc.AudioFrame(bytes([fill]) * (2 * 1600), 16000, 1, 1600)
+
+
+def _pushed_audio(sync: _FakeSynchronizer) -> list:
+    return [frame for frame in sync.pushed if isinstance(frame, rtc.AudioFrame)]
 
 
 def _fade_tail_frame(fill: int = 0) -> rtc.VideoFrame:
@@ -100,7 +110,10 @@ def _make_runner(frames) -> tuple[_CodecAvatarRunner, _FakeSynchronizer, _FakeAu
     return runner, runner._av_sync, runner._audio_recv
 
 
-def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end() -> None:
+def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     videos = [_video_frame() for _ in range(4)]
     audios = [_audio_frame() for _ in range(4)]
     frames = []
@@ -122,7 +135,8 @@ def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end() -> N
     assert len(receiver.finished_notifications) == 1
 
 
-def test_interrupted_segment_end_drops_held_video() -> None:
+def test_interrupted_segment_end_drops_held_video(monkeypatch) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     videos = [_video_frame() for _ in range(3)]
     audios = [_audio_frame() for _ in range(3)]
     frames = [
@@ -541,3 +555,86 @@ def test_forward_debug_counts_only_when_debug_enabled() -> None:
         "video_flushed": 2,
         "video_dropped_held": 0,
     }
+
+
+def test_audio_hold_is_20_ms_from_the_offline_replay() -> None:
+    assert PRESENTATION_AUDIO_HOLD_MS == 20
+
+
+def test_audio_hold_zero_pushes_audio_unchanged(monkeypatch) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+    audios = [_filled_audio_frame(fill) for fill in (1, 2)]
+    runner, sync, receiver = _make_runner(
+        [*audios, AudioSegmentEnd(interrupted=False)]
+    )
+
+    asyncio.run(runner._forward_video())
+
+    assert _pushed_audio(sync) == audios
+    assert receiver.started_notifications == 1
+
+
+def test_audio_hold_shifts_audio_by_the_hold_and_flushes_at_segment_end(
+    monkeypatch,
+) -> None:
+    """A 20 ms hold at 16 kHz keeps 320 samples back: the first push is
+    1280 of 1600 samples, steady pushes are full frames made of the held
+    tail plus the new head, and the held tail flushes at the segment end
+    with every input byte presented exactly once, in order."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
+    audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
+    runner, sync, receiver = _make_runner(
+        [*audios, AudioSegmentEnd(interrupted=False)]
+    )
+
+    asyncio.run(runner._forward_video())
+
+    pushed = _pushed_audio(sync)
+    assert [len(bytes(frame.data)) for frame in pushed] == [2560, 3200, 3200, 640]
+    assert b"".join(bytes(frame.data) for frame in pushed) == b"".join(
+        bytes(frame.data) for frame in audios
+    )
+    assert len(receiver.finished_notifications) == 1
+    assert abs(receiver.finished_notifications[0][0] - 0.3) < 1e-9
+    assert receiver.started_notifications == 1
+    assert getattr(runner, "_held_audio", bytearray()) == bytearray()
+
+
+def test_audio_hold_tail_drops_at_an_interrupted_segment_end(monkeypatch) -> None:
+    """The held tail of an interrupted segment never presents after the
+    interrupt: it drops with the segment, and the next segment presents
+    its own audio in full."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
+    audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
+    frames = [
+        audios[0],
+        audios[1],
+        AudioSegmentEnd(interrupted=True),
+        audios[2],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, sync, _receiver = _make_runner(frames)
+
+    asyncio.run(runner._forward_video())
+
+    pushed = _pushed_audio(sync)
+    assert b"".join(bytes(frame.data) for frame in pushed) == (
+        bytes(audios[0].data) + bytes(audios[1].data)[:2560] + bytes(audios[2].data)
+    )
+
+
+def test_clear_buffer_drops_held_audio(monkeypatch) -> None:
+    """A clear drops audio still inside the hold, so no stale speech
+    presents late from the buffer."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
+
+    async def main() -> None:
+        runner, _sync, _receiver = _make_runner([_filled_audio_frame(1)])
+        await runner._forward_video()
+        assert len(runner._held_audio) == 640
+        runner._on_clear_buffer()
+        assert runner._held_audio == bytearray()
+        for task in list(runner._tasks):
+            await task
+
+    asyncio.run(main())
