@@ -35,12 +35,12 @@ of the interrupted segment (speech frames already yielded, 40 ms each), and
 the generator emits `playback_started` on a segment's first yielded frame
 and `playback_finished` (with `playback_position` seconds and `interrupted`)
 when its segment end is yielded. `LingospeakAvatarSession` and
-`AvatarWorker` forward both events and delegate `clear()`. Before an
+`AvatarWorker` forward both events and delegate `clear()`. After an
 interrupted segment end, the iterator also drains the engine's
 post-interrupt closing frames (the cross-fade from the last speech
-picture to the rest picture) as video-only frames, so the presented
-picture fades to rest instead of cutting from the last speech frame
-to a pure rest frame in one pair.
+picture to the rest picture, bounded to five frames or 200 ms) as
+video-only frames, so the presented picture fades to rest instead of
+cutting from the last speech frame to a pure rest frame in one pair.
 
 Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
 
@@ -189,6 +189,11 @@ SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 POKE_TOPUP_FRAMES = 25
+# Closing-frame drain bounds: the helper's cross-fade is five frames, and
+# the drain must never delay the interrupted segment's aftermath beyond
+# that contract, whatever a misbehaving helper sends.
+CLOSING_DRAIN_MAX_FRAMES = 5
+CLOSING_DRAIN_MAX_SECONDS = 0.2
 
 AUDIO_STREAM_TOPIC = "lk.audio_stream"
 AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate"
@@ -636,6 +641,7 @@ class LingospeakVideoGenerator(
         self._epoch = 0
         self._closing_drain_pending = False
         self._closing_lease_stopped = False
+        self._topup_task: asyncio.Task | None = None
         self._warmed = False
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
@@ -1089,6 +1095,11 @@ class LingospeakVideoGenerator(
                     await self.metering.aclose()
                 except Exception as exc:
                     log.warning("hosted metering close failed: %s", exc)
+            task = self._topup_task
+            self._topup_task = None
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             await self._run_engine(self._engine.close)
         finally:
             self._executor.shutdown(wait=True)
@@ -1102,6 +1113,11 @@ class LingospeakVideoGenerator(
             async for item in self._generate_loop():
                 yield item
         finally:
+            # No top-up cancellation here: this finally also runs when an
+            # abandoned iterator is closed (its asyncgen finalizer) while
+            # a later iterator is live, and cancelling the shared poke
+            # then would discard the batch it is carrying. `aclose`
+            # owns cancellation.
             self._generating = False
             self._release_feed_credit()
 
@@ -1136,9 +1152,6 @@ class LingospeakVideoGenerator(
                     or (not self._queue and not self._pending)
                 )
             ):
-                if segment.end_interrupted and self._closing_drain_pending:
-                    async for closing_frame in self._drain_closing_frames():
-                        yield closing_frame
                 self._segments.popleft()
                 if self._producer_segment is segment:
                     self._producer_segment = None
@@ -1151,6 +1164,14 @@ class LingospeakVideoGenerator(
                 if self._fatal:
                     await self._finish_fatal()
                     return
+                # Drain after the segment end, not before it: the runner
+                # drops held video and clears its queues at an interrupted
+                # end, so closing frames yielded before the end would be
+                # truncated there (the presented fade cut to rest). After
+                # the end they present in full before the next idle frame.
+                if interrupted and self._closing_drain_pending:
+                    async for closing_frame in self._drain_closing_frames():
+                        yield closing_frame
                 if self._closing_lease_stopped:
                     return
                 continue
@@ -1162,9 +1183,11 @@ class LingospeakVideoGenerator(
                 and len(self._queue) + len(self._pending) < POKE_TOPUP_FRAMES
                 and (self._producer_segment is not None or self._segments)
             ):
-                pumped = await self._pump_pending(clear_on_error=False)
-                if pumped is True:
-                    continue
+                # Top up in the background and yield a queued frame now:
+                # awaiting the poke inline starved presentation for the
+                # whole batch draw (the presented picture repeated the
+                # last frame while the engine drew).
+                self._start_topup_poke()
             if self._queue:
                 frame = self._queue.popleft()
                 await self._pace()
@@ -1345,6 +1368,36 @@ class LingospeakVideoGenerator(
         while self._pending and len(self._queue) < cap:
             self._queue.append(self._pending.popleft())
 
+    def _start_topup_poke(self) -> None:
+        """Starts a background top-up poke when none is running.
+
+        The poke queues its batch through `_pump_pending` (epoch-checked,
+        so an interrupt during the poke discards it) while the iterator
+        keeps yielding already-queued frames. `_pump_pending` handles
+        `EngineError` itself; any unexpected exception from a background
+        poke is logged with its traceback and counted through
+        `_note_engine_error`, so repeated failures reach the fatal
+        budget and end the session with an error like inline failures.
+        """
+        task = self._topup_task
+        if task is not None and not task.done():
+            return
+        epoch = self._epoch
+
+        async def _topup() -> None:
+            # An interrupt since this poke was created supersedes it: do
+            # not pump at all, or this poke would consume the closing
+            # batch the drain is about to pump (and discard it as stale).
+            if epoch != self._epoch:
+                return
+            try:
+                await self._pump_pending(clear_on_error=False)
+            except Exception as exc:  # noqa: BLE001 - unexpected errors surface
+                log.warning("lingospeak top-up poke failed", exc_info=exc)
+                self._note_engine_error(exc, "top-up poke")  # type: ignore[arg-type]
+
+        self._topup_task = asyncio.ensure_future(_topup())
+
     async def _drain_closing_frames(self):
         """Yields the engine's post-interrupt closing frames as video-only frames.
 
@@ -1357,13 +1410,18 @@ class LingospeakVideoGenerator(
         to the pure rest picture in one pair — a jump several times
         the normal per-frame change. The closing frames are yielded
         here, paced like idle frames and with no audio (their silence
-        is no segment audio), before the interrupted segment end.
-        Anything else in the pumped batch (a reply fed during the
-        drain) is queued back for the normal yield path.
+        is no segment audio), after the interrupted segment end (the
+        runner clears its queues at that end, which would truncate a
+        fade yielded before it). The drain is bounded by
+        `CLOSING_DRAIN_MAX_FRAMES` frames and `CLOSING_DRAIN_MAX_SECONDS`
+        seconds, whichever comes first, so a misbehaving helper cannot
+        delay the aftermath; anything beyond the bound, and anything
+        else in a pumped batch (a reply fed during the drain), is
+        queued back for the normal yield path.
         """
-        for _attempt in range(2):
-            if not self._closing_drain_pending:
-                return
+        deadline = time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
+        yielded = 0
+        while self._closing_drain_pending and time.monotonic() < deadline:
             self._closing_drain_pending = False
             epoch = self._epoch
             try:
@@ -1384,11 +1442,17 @@ class LingospeakVideoGenerator(
                 if frame.ends_reply:
                     remainder = frames[index + 1:]
                     break
-            if remainder:
-                self._queue_pumped(remainder)
-            for frame in closing:
+            deferred: list = []
+            for index, frame in enumerate(closing):
+                if self._closed or epoch != self._epoch:
+                    deferred.extend(closing[index:])
+                    break
+                if yielded >= CLOSING_DRAIN_MAX_FRAMES or time.monotonic() >= deadline:
+                    deferred.append(frame)
+                    continue
                 await self._pace()
                 self.stats["idle_frames"] += 1
+                yielded += 1
                 if self.metering is not None:
                     ok = self.metering.record_frame(speech=False, idle=True)
                     if not ok:
@@ -1402,7 +1466,16 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                     )
                 yield self._to_video_frame(frame)
-            return
+            if deferred or remainder:
+                # Deferred closing frames belong to the closed segment:
+                # mark them idle so the normal yield path presents them
+                # video-only, with no playback start and no heard count
+                # charged to whatever segment yields them next.
+                for frame in deferred:
+                    frame.idle = True
+                self._queue_pumped(deferred + remainder)
+            if not closing:
+                return
 
     async def _pump_pending(
         self, *, reset_idle: bool = False, clear_on_error: bool = True

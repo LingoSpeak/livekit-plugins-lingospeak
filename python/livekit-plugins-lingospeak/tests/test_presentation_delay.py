@@ -11,15 +11,18 @@ generator and a recording synchronizer; the runner is built without
 from __future__ import annotations
 
 import asyncio
+from array import array
 from collections import deque
 
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
+from livekit.plugins.lingospeak._engine import EngineFrame
 from livekit.plugins.lingospeak.avatar import (
     PRESENTATION_VIDEO_DELAY_FRAMES,
     _CodecAvatarRunner,
 )
+from test_unit import FakeEngine, make_generator, tone_frames
 
 
 def _video_frame(fill: int = 0) -> rtc.VideoFrame:
@@ -192,6 +195,192 @@ def test_clear_buffer_clears_synchronizer_queues() -> None:
 
 def test_delay_is_two_frames() -> None:
     assert PRESENTATION_VIDEO_DELAY_FRAMES == 2
+
+
+class _CapturingSynchronizer:
+    """Synchronizer stand-in with an explicit capture step.
+
+    Pushed frames pend until `capture_pending` presents them;
+    `clear_queue` drops whatever is still pending, as the real
+    synchronizer's clear does to never-captured frames.
+    """
+
+    def __init__(self) -> None:
+        self.pushed = []
+        self.pending = []
+        self.presented = []
+        self.gating_pushes = False
+        self.blocked_pushes = 0
+        self._push_release = asyncio.Event()
+        self._push_release.set()
+
+    def arm_push_gate(self) -> None:
+        self.gating_pushes = True
+        self._push_release.clear()
+
+    def release_push_gate(self) -> None:
+        self.gating_pushes = False
+        self._push_release.set()
+
+    async def push(self, frame, timestamp=None) -> None:
+        if self.gating_pushes:
+            self.blocked_pushes += 1
+            await self._push_release.wait()
+        self.pushed.append(frame)
+        self.pending.append(frame)
+
+    async def clear_queue(self) -> None:
+        self.pending.clear()
+
+    def capture_pending(self) -> None:
+        self.presented.extend(self.pending)
+        self.pending.clear()
+
+
+def _presented_runner(gen, sync: _CapturingSynchronizer):
+    runner = object.__new__(_CodecAvatarRunner)
+    runner._video_gen = gen
+    runner._av_sync = sync
+    runner._audio_recv = _FakeAudioReceiver()
+    runner._video_publication = object()
+    runner._playback_position = 0.0
+    runner._audio_playing = False
+    runner._tasks = set()
+    runner._held_video_frames = deque()
+    runner._debug_frames = False
+    runner._debug_forward_counts = {
+        "video_received": 0,
+        "video_pushed": 0,
+        "video_flushed": 0,
+        "video_dropped_held": 0,
+    }
+    return runner
+
+
+def _video_tags(frames) -> list[int]:
+    return [
+        bytes(frame.data)[0]
+        for frame in frames
+        if isinstance(frame, rtc.VideoFrame)
+    ]
+
+
+async def _wait_until(predicate, timeout: float = 5.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        assert loop.time() < deadline, "condition never became true"
+        await asyncio.sleep(0.001)
+
+
+async def _wait_for_engine_interrupt(fake: FakeEngine) -> None:
+    await _wait_until(lambda: fake.interrupts >= 1)
+
+
+def _closing_frames(count: int) -> list[EngineFrame]:
+    return [
+        EngineFrame(
+            bgra=bytes([200 + step]) * (512 * 512 * 4),
+            width=512,
+            height=512,
+            audio_rate=16000,
+            audio=array("f", [0.0] * 640),
+            is_speech=False,
+            ends_reply=step == count,
+        )
+        for step in range(1, count + 1)
+    ]
+
+
+def test_presented_fade_completes_before_rest_after_interrupt() -> None:
+    """Presented sequence: speech, closing fade, rest — no cut, no hold.
+
+    The generator drains the engine closing frames after the interrupted
+    segment end, so the runner's hold-plus-clear at that end cannot
+    truncate the fade: every closing step presents before the first
+    rest (idle) frame, and no presented frame repeats the previous one.
+    """
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.closing_frames = _closing_frames(5)
+        gen = make_generator(fake)
+        sync = _CapturingSynchronizer()
+        runner = _presented_runner(gen, sync)
+        forward = asyncio.create_task(runner._forward_video())
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3
+            )
+            sync.capture_pending()
+
+            # Force the generator behind on speech: block the forward
+            # loop inside a synchronizer push, so the generator is
+            # suspended at its current yield with the remaining speech
+            # still queued behind it when the interrupt lands. The
+            # interrupt itself runs on the (idle) engine executor.
+            sync.arm_push_gate()
+            await _wait_until(lambda: sync.blocked_pushes >= 1)
+            runner._on_clear_buffer()
+            await _wait_for_engine_interrupt(fake)
+            sync.release_push_gate()
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pending) if t == 255]) >= 2
+            )
+            sync.capture_pending()
+        finally:
+            sync.release_push_gate()
+            forward.cancel()
+            await gen.aclose()
+
+        presented = _video_tags(sync.presented)
+        fade_at = presented.index(201)
+        assert presented[fade_at : fade_at + 5] == [201, 202, 203, 204, 205]
+        # The fade follows the last presented speech frame and completes
+        # before the first rest frame: no cut, and no closing step held
+        # or dropped between the speech frame and rest.
+        assert presented[fade_at - 1] < 200
+        assert presented[fade_at + 5] == 255
+
+    asyncio.run(scenario())
+
+
+def test_presented_rest_after_interrupted_tiny_reply_without_closing_frames() -> None:
+    """An interrupted tiny reply has no closing frames: speech never
+    presents, rest follows with no hold (every presented rest frame is
+    the next idle frame, here indistinguishable by tag beyond flow)."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        sync = _CapturingSynchronizer()
+        runner = _presented_runner(gen, sync)
+        # A tiny reply: fed one chunk, then cleared before the forward
+        # loop ever runs, so no frame of it is due.
+        await gen.push_pcm(array("f", [0.3] * 640), 16000)
+        gen.clear_buffer()
+        await _wait_for_engine_interrupt(fake)
+        forward = asyncio.create_task(runner._forward_video())
+        try:
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pushed) if t == 255]) >= 3
+            )
+            sync.capture_pending()
+        finally:
+            forward.cancel()
+            await gen.aclose()
+
+        presented = _video_tags(sync.presented)
+        # No speech frame from the tiny reply presented, and idle rest
+        # frames flow (three captured) instead of holding one frame.
+        assert presented
+        assert all(tag == 255 for tag in presented)
+        assert len(presented) >= 3
+
+    asyncio.run(scenario())
 
 
 def test_forward_debug_counts_only_when_debug_enabled() -> None:
