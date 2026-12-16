@@ -63,7 +63,7 @@ class DyingEngine:
         self._check()
         self.flushed = True
 
-    def interrupt(self) -> None:
+    def interrupt(self, presented=None) -> None:
         self._check()
         self.pending = array("f")
         self.flushed = False

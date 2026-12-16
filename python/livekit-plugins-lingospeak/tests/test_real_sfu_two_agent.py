@@ -128,10 +128,10 @@ class RecordingEngine(FakeEngine):
         self._tail = True
         super().flush_tail()
 
-    def interrupt(self) -> None:
+    def interrupt(self, presented=None) -> None:
         self._held = None
         self._tail = False
-        super().interrupt()
+        super().interrupt(presented)
 
     def pump_frames(self) -> list:
         frames = super().pump_frames()

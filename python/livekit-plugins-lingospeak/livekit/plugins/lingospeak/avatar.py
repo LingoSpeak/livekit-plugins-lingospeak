@@ -154,6 +154,7 @@ from ._engine import (
     Engine,
     EngineError,
     SubprocessEngine,
+    _parse_version_tuple,
 )
 from .metering import (
     HostedLease,
@@ -641,6 +642,13 @@ class LingospeakVideoGenerator(
         self._epoch = 0
         self._closing_drain_pending = False
         self._closing_tail: deque = deque()
+        # Handed-out frame serials for anchored interrupts: every frame the
+        # engine hands this generator takes the next serial (frames dropped
+        # on an epoch change included, so the count stays aligned with the
+        # helper's), and the last serial actually yielded downstream is what
+        # an anchored interrupt names (see `_interrupt_serial`).
+        self._next_serial = 0
+        self._last_yielded_serial: int | None = None
         self._closing_lease_stopped = False
         self._topup_task: asyncio.Task | None = None
         self._warmed = False
@@ -788,7 +796,9 @@ class LingospeakVideoGenerator(
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
                 self._interrupt_local()
-                await self._run_engine_counted("interrupt", self._engine.interrupt)
+                await self._run_engine_counted(
+                    "interrupt", self._engine.interrupt, self._interrupt_serial()
+                )
             else:
                 await self._flush_segment()
             return
@@ -923,7 +933,7 @@ class LingospeakVideoGenerator(
                 sample_rate,
             )
             self._interrupt_local()
-            await self._run_engine(self._engine.interrupt)
+            await self._run_engine(self._engine.interrupt, self._interrupt_serial())
             return
         self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
@@ -997,16 +1007,22 @@ class LingospeakVideoGenerator(
         # ending the reply. Dropping them cuts presented speech straight
         # to the rest picture, and the engine has no closing frames to
         # drain (its reply already ended), so preserve that trailing run
-        # for the drain to present after the segment end.
-        queued = [*self._queue, *self._pending]
-        tail_start = len(queued)
-        while tail_start > 0:
-            frame = queued[tail_start - 1]
-            if frame.idle or frame.is_speech:
-                break
-            tail_start -= 1
-        if tail_start < len(queued) and queued[-1].ends_reply:
-            self._closing_tail = deque(queued[tail_start:])
+        # for the drain to present after the segment end. An anchored
+        # helper (0.2.18+) makes that preservation the jump instead: the
+        # kept tail is anchored at the newest pumped picture while
+        # presentation lags the queue, so with an anchored interrupt the
+        # tail is dropped and the drain presents the engine closing
+        # frames anchored at the last yielded picture.
+        if not self._helper_anchored():
+            queued = [*self._queue, *self._pending]
+            tail_start = len(queued)
+            while tail_start > 0:
+                frame = queued[tail_start - 1]
+                if frame.idle or frame.is_speech:
+                    break
+                tail_start -= 1
+            if tail_start < len(queued) and queued[-1].ends_reply:
+                self._closing_tail = deque(queued[tail_start:])
         self._queue.clear()
         self._pending.clear()
         self._reset_feed_credit()
@@ -1040,7 +1056,9 @@ class LingospeakVideoGenerator(
         if self._closed:
             return
         self._interrupt_local()
-        future = self._executor.submit(self._engine.interrupt)
+        future = self._executor.submit(
+            self._engine.interrupt, self._interrupt_serial()
+        )
         future.add_done_callback(_log_future_error)
 
     def clear(self) -> int:
@@ -1091,7 +1109,9 @@ class LingospeakVideoGenerator(
             or any(s.flushed for s in self._segments)
         )
         self._interrupt_local()
-        future = self._executor.submit(self._engine.interrupt)
+        future = self._executor.submit(
+            self._engine.interrupt, self._interrupt_serial()
+        )
         future.add_done_callback(_log_future_error)
         if self.metering is not None:
             self.metering.flush(final=True)
@@ -1155,6 +1175,7 @@ class LingospeakVideoGenerator(
                     return
             else:
                 self._note_engine_success()
+                self._tag_received(frames)
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
         while not self._closed:
@@ -1247,6 +1268,7 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                         segment.idle_after_reply_end,
                     )
+                self._note_yielded(frame)
                 audio = self._to_audio_frame(frame)
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
@@ -1293,6 +1315,7 @@ class LingospeakVideoGenerator(
                     await asyncio.sleep(0.05)
                     continue
                 self._note_engine_success()
+                self._tag_received([idle])
                 await self._pace()
                 self.stats["idle_frames"] += 1
                 if self.metering is not None:
@@ -1315,6 +1338,7 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                         segment.idle_after_reply_end if segment is not None else -1,
                     )
+                self._note_yielded(idle)
                 yield self._to_video_frame(idle)
                 continue
             # No producer: reply tail frames can still sit in the engine
@@ -1345,6 +1369,7 @@ class LingospeakVideoGenerator(
                 await asyncio.sleep(0.05)
                 continue
             self._note_engine_success()
+            self._tag_received([idle])
             await self._pace()
             self.stats["idle_frames"] += 1
             if self.metering is not None:
@@ -1365,8 +1390,48 @@ class LingospeakVideoGenerator(
                     len(self._queue),
                     segment.idle_after_reply_end if segment is not None else -1,
                 )
+            self._note_yielded(idle)
             yield self._to_video_frame(idle)
             continue
+
+    def _tag_received(self, frames) -> None:
+        """Numbers every frame the engine just handed out, in handout order.
+
+        Frames already tagged keep their serial (re-queued remainders pass
+        through here again), and frames a racing interrupt discards still
+        consume theirs, so serials stay aligned with the helper's count of
+        handed-out frames.
+        """
+        for frame in frames:
+            if getattr(frame, "_lingospeak_serial", None) is None:
+                frame._lingospeak_serial = self._next_serial
+                self._next_serial += 1
+
+    def _note_yielded(self, frame) -> None:
+        """Records `frame`'s serial as the last one yielded downstream."""
+        serial = getattr(frame, "_lingospeak_serial", None)
+        if serial is not None:
+            self._last_yielded_serial = serial
+
+    def _helper_anchored(self) -> bool:
+        """Whether the connected helper anchors interrupts (0.2.18+)."""
+        version = _parse_version_tuple(
+            getattr(self._engine, "helper_version", None) or ""
+        )
+        return version is not None and version >= (0, 2, 18)
+
+    def _interrupt_serial(self) -> int | None:
+        """The presented serial an interrupt sends, or None when unanchored.
+
+        Anchored helpers close from the last picture this generator actually
+        yielded instead of the newest handed out, which presentation lags
+        by the whole queue depth; that lag is what turned a clear into a
+        pose jump in the diag52 captures. Older helpers get the legacy
+        empty payload and keep the preserved-tail behaviour.
+        """
+        if not self._helper_anchored():
+            return None
+        return self._last_yielded_serial
 
     def _queue_pumped(self, frames: list) -> None:
         """Holds pumped frames pending and tops the yield queue up to its cap.
@@ -1376,6 +1441,7 @@ class LingospeakVideoGenerator(
         `_queue` as it drains, so no speech frame is dropped to make
         room.
         """
+        self._tag_received(frames)
         self._pending.extend(frames)
         self._top_up_queue()
 
@@ -1454,6 +1520,7 @@ class LingospeakVideoGenerator(
                     self._note_engine_error(exc, "closing pump")
                     return
                 self._note_engine_success()
+                self._tag_received(frames)
             if epoch != self._epoch:
                 continue
             closing = []
@@ -1489,6 +1556,7 @@ class LingospeakVideoGenerator(
                         time.monotonic(),
                         len(self._queue),
                     )
+                self._note_yielded(frame)
                 yield self._to_video_frame(frame)
             if deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
@@ -1530,6 +1598,9 @@ class LingospeakVideoGenerator(
                 self._producer_segment = None
             return None
         self._note_engine_success()
+        # Tag before the epoch check: a batch a racing interrupt discards
+        # still consumed handed-out serials on the helper side.
+        self._tag_received(frames)
         if epoch != self._epoch:
             return None
         if not frames:
@@ -1720,6 +1791,12 @@ class _CodecAvatarRunner(AvatarRunner):
         are kept, in presentation order (synchronizer queue first,
         then the hold queue), to be pushed back after the clear.
         """
+        # An anchored helper (0.2.18+) closes from the last yielded picture
+        # itself, so the preserved tail would only reintroduce the
+        # queue-lag jump it was kept to avoid; drop it with the rest.
+        anchored = getattr(self._video_gen, "_helper_anchored", None)
+        if callable(anchored) and anchored():
+            return
         stash = self._cleared_tail_frames_stash()
         seen = {id(frame) for frame in stash}
         queue = getattr(self._av_sync, "_video_queue", None)

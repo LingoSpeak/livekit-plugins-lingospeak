@@ -120,7 +120,7 @@ class Engine(Protocol):
 
     def flush_tail(self) -> None: ...
 
-    def interrupt(self) -> None: ...
+    def interrupt(self, presented: int | None = None) -> None: ...
 
     def pump_frames(self) -> list[EngineFrame]: ...
 
@@ -277,9 +277,14 @@ class SubprocessEngine:
         with self._lock:
             self._write_message(CMD_FLUSH)
 
-    def interrupt(self) -> None:
+    def interrupt(self, presented: int | None = None) -> None:
+        # An anchored interrupt carries the handed-out serial of the last
+        # frame this caller actually presented (8-byte little-endian). The
+        # legacy empty payload asks for the unanchored form, and helpers
+        # older than 0.2.18 ignore the payload entirely.
+        payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            self._write_message(CMD_INTERRUPT)
+            self._write_message(CMD_INTERRUPT, payload)
 
     def pump_frames(self) -> list[EngineFrame]:
         """Pokes the engine until it has nothing drawn, and returns every frame drawn."""
