@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
+import time
 from array import array
 from collections import deque
 from types import SimpleNamespace
@@ -145,7 +147,9 @@ class FakeEngine:
 
 
 def make_generator(fake: FakeEngine, **overrides) -> LingospeakVideoGenerator:
-    config = LingospeakAvatarConfig(avatar_package="unused", fps=1000.0, **overrides)
+    values = {"avatar_package": "unused", "fps": 1000.0}
+    values.update(overrides)
+    config = LingospeakAvatarConfig(**values)
     return LingospeakVideoGenerator(config, engine=fake)
 
 
@@ -241,20 +245,29 @@ def test_interrupt_leaves_no_stale_frames():
     asyncio.run(scenario())
 
 
-def test_backpressure_drops_oldest_and_keeps_the_newest():
+def test_queue_cap_bounds_the_burst_without_dropping_speech():
     async def scenario() -> None:
         fake = FakeEngine()
         gen = make_generator(fake, max_queued_frames=5)
+        agen = gen.__aiter__()
         try:
             for frame in tone_frames(24000, 1.0):
                 await gen.push_audio(frame)
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-            items = await collect_until_segment_end(gen.__aiter__())
+            items = []
+            max_queue = 0
+            while True:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                items.append(item)
+                max_queue = max(max_queue, len(gen._queue))
+                if isinstance(item, AudioSegmentEnd):
+                    break
             videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
-            assert len(videos) == 5
-            assert gen.stats["frames_dropped"] >= 20
-            assert bytes(videos[0].data)[0] == 20
+            assert [bytes(v.data)[0] for v in videos] == list(range(25))
+            assert gen.stats["frames_dropped"] == 0
+            assert max_queue <= 5
         finally:
+            await aclose_quietly(agen)
             await gen.aclose()
 
     asyncio.run(scenario())
@@ -1293,11 +1306,17 @@ def test_fade_and_ends_reply_frames_survive_queue_pressure() -> None:
                 for a in first
                 if isinstance(a, rtc.AudioFrame) and not any(a.data)
             ]
-            assert len(silent_first) == 5
+            assert len(silent_first) == 4
             assert first[-1].interrupted is False
             second = await collect_until_segment_end(agen)
             assert second[-1].interrupted is False
-            assert gen.stats["frames_dropped"] > 0
+            silent_second = [
+                a
+                for a in second
+                if isinstance(a, rtc.AudioFrame) and not any(a.data)
+            ]
+            assert len(silent_second) == 4
+            assert gen.stats["frames_dropped"] == 0
         finally:
             await aclose_quietly(agen)
             await gen.aclose()
@@ -1325,7 +1344,6 @@ def test_debug_frame_logging_only_when_debug_enabled(caplog) -> None:
     assert any("kind=idle" in message for message in messages)
     assert any("kind=ends_reply" in message for message in messages)
     assert gen._debug_frames is True
-    assert gen._debug_drop_reasons == {}
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="livekit.plugins.lingospeak"):
@@ -1366,7 +1384,7 @@ def test_debug_instrumentation_survives_all_counter_paths(caplog) -> None:
 
     with caplog.at_level(logging.DEBUG, logger="livekit.plugins.lingospeak"):
 
-        async def unprotected_drops() -> LingospeakVideoGenerator:
+        async def queued_turns() -> LingospeakVideoGenerator:
             fake = TailEngine()
             gen = make_generator(fake, max_queued_frames=12)
             agen = gen.__aiter__()
@@ -1384,7 +1402,7 @@ def test_debug_instrumentation_survives_all_counter_paths(caplog) -> None:
                 await gen.aclose()
             return gen
 
-        async def protected_drops() -> LingospeakVideoGenerator:
+        async def many_chunks() -> LingospeakVideoGenerator:
             fake = TailEngine()
             gen = make_generator(fake, max_queued_frames=12)
             agen = gen.__aiter__()
@@ -1398,10 +1416,10 @@ def test_debug_instrumentation_survives_all_counter_paths(caplog) -> None:
                 await gen.aclose()
             return gen
 
-        gen1 = asyncio.run(unprotected_drops())
-        gen2 = asyncio.run(protected_drops())
-        assert gen1._debug_drop_reasons.get("unprotected", 0) > 0
-        assert gen2._debug_drop_reasons.get("protected_oldest", 0) > 0
+        gen1 = asyncio.run(queued_turns())
+        gen2 = asyncio.run(many_chunks())
+        assert gen1.stats["frames_dropped"] == 0
+        assert gen2.stats["frames_dropped"] == 0
 
         async def forward() -> dict:
             frames = [
@@ -1446,6 +1464,196 @@ def test_debug_instrumentation_survives_all_counter_paths(caplog) -> None:
     messages = [record.getMessage() for record in caplog.records]
     assert any("kind=speech" in message for message in messages)
     assert any("kind=idle" in message for message in messages)
-    assert any("reason=unprotected" in message for message in messages)
-    assert any("reason=protected_oldest" in message for message in messages)
+    assert not any("enqueue drop" in message for message in messages)
     assert any("forward segment end" in message for message in messages)
+
+
+class SlowPumpEngine(FakeEngine):
+    """Pump renders at a fixed rate, so one poke blocks for its whole batch."""
+
+    def __init__(self, seconds_per_frame: float = 0.002) -> None:
+        super().__init__()
+        self.seconds_per_frame = seconds_per_frame
+        self.big_pump_started = threading.Event()
+
+    def pump_frames(self):  # type: ignore[override]
+        frames = super().pump_frames()
+        if len(frames) >= 40:
+            self.big_pump_started.set()
+        if frames:
+            time.sleep(self.seconds_per_frame * len(frames))
+        return frames
+
+
+def _is_idle_video(item) -> bool:
+    return isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] == 255
+
+
+async def _cancel_quietly(task) -> None:
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def test_yield_gap_after_normal_segment_end_stays_within_two_frame_intervals():
+    async def scenario() -> None:
+        fake = SlowPumpEngine()
+        gen = make_generator(fake, fps=25.0)
+        agen = gen.__aiter__()
+        producer = None
+        try:
+            await gen.push_audio(next(tone_frames(24000, 0.04)))
+            for _ in range(2):
+                await asyncio.wait_for(agen.__anext__(), timeout=5)
+
+            async def produce() -> None:
+                for frame in tone_frames(24000, 2.4):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+            producer = asyncio.create_task(produce())
+            stamps = [time.monotonic()]
+            seen_end = False
+            idle_after_end = 0
+            while True:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=10)
+                stamps.append(time.monotonic())
+                if isinstance(item, AudioSegmentEnd):
+                    assert item.interrupted is False
+                    seen_end = True
+                elif seen_end and _is_idle_video(item):
+                    idle_after_end += 1
+                    if idle_after_end >= 3:
+                        break
+                assert len(stamps) < 500
+            await producer
+            gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+            assert max(gaps) <= 0.08, [round(gap, 3) for gap in gaps if gap > 0.08]
+        finally:
+            if producer is not None:
+                await _cancel_quietly(producer)
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_yield_gap_after_interrupted_end_stays_within_two_frame_intervals():
+    async def scenario() -> None:
+        fake = SlowPumpEngine()
+        gen = make_generator(fake, fps=25.0)
+        agen = gen.__aiter__()
+        producer = None
+        watcher = None
+        cleared_at: list[float] = []
+        try:
+            await gen.push_audio(next(tone_frames(24000, 0.04)))
+            for _ in range(2):
+                await asyncio.wait_for(agen.__anext__(), timeout=5)
+
+            async def produce() -> None:
+                for frame in tone_frames(24000, 4.8):
+                    await gen.push_audio(frame)
+
+            producer_holder: list = []
+
+            async def interrupt_soon() -> None:
+                while gen._queue or getattr(gen, "_pending", None):
+                    await asyncio.sleep(0.002)
+                deadline = time.monotonic() + 0.3
+                while not fake.big_pump_started.is_set():
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(0.002)
+                if producer_holder:
+                    await _cancel_quietly(producer_holder[0])
+                cleared_at.append(time.monotonic())
+                gen.clear_buffer()
+
+            producer = asyncio.create_task(produce())
+            producer_holder.append(producer)
+            watcher = asyncio.create_task(interrupt_soon())
+            stamps = []
+            items = []
+            idle_after_end = 0
+            seen_end = False
+            while True:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=10)
+                stamps.append(time.monotonic())
+                items.append(item)
+                assert len(items) < 600, "interrupted segment end never arrived"
+                if isinstance(item, AudioSegmentEnd):
+                    assert item.interrupted is True
+                    seen_end = True
+                elif seen_end and _is_idle_video(item):
+                    idle_after_end += 1
+                    if idle_after_end >= 2:
+                        break
+            assert cleared_at, "interrupt watcher never fired"
+            end_index = next(
+                index
+                for index, item in enumerate(items)
+                if isinstance(item, AudioSegmentEnd)
+            )
+            assert stamps[end_index] - cleared_at[0] <= 0.08
+            gaps = [
+                b - a
+                for a, b in zip(stamps[end_index:], stamps[end_index + 1 :])
+            ]
+            assert not gaps or max(gaps) <= 0.08, [round(g, 3) for g in gaps if g > 0.08]
+        finally:
+            if watcher is not None:
+                await _cancel_quietly(watcher)
+            if producer is not None:
+                await _cancel_quietly(producer)
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_downstream_suspension_resume_drops_no_speech_and_never_bursts_past_cap():
+    async def scenario() -> None:
+        fake = SlowPumpEngine()
+        gen = make_generator(fake, fps=25.0, max_queued_frames=8)
+        agen = gen.__aiter__()
+        producer = None
+        try:
+            await gen.push_audio(next(tone_frames(24000, 0.04)))
+            items = [
+                await asyncio.wait_for(agen.__anext__(), timeout=5) for _ in range(2)
+            ]
+
+            async def produce() -> None:
+                for frame in tone_frames(24000, 2.4):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+            producer = asyncio.create_task(produce())
+            for _ in range(3):
+                items.append(await asyncio.wait_for(agen.__anext__(), timeout=10))
+            await asyncio.sleep(0.5)
+            max_queue = 0
+            while True:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=10)
+                items.append(item)
+                max_queue = max(max_queue, len(gen._queue))
+                if isinstance(item, AudioSegmentEnd):
+                    assert item.interrupted is False
+                    break
+                assert len(items) < 500
+            await producer
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            tags = [bytes(v.data)[0] for v in videos if bytes(v.data)[0] != 255]
+            assert tags == list(range(61))
+            assert gen.stats["frames_dropped"] == 0
+            assert max_queue <= 8
+        finally:
+            if producer is not None:
+                await _cancel_quietly(producer)
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())

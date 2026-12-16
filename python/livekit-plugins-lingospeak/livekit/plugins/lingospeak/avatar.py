@@ -182,6 +182,8 @@ OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
+FEED_CREDIT_FRAMES = 25
+POKE_TOPUP_FRAMES = 25
 
 AUDIO_STREAM_TOPIC = "lk.audio_stream"
 AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate"
@@ -561,18 +563,6 @@ class _SegmentState:
     input_samples: int = 0
 
 
-def _frame_is_protected(frame) -> bool:
-    """Fade-tail and reply-ending frames survive queue pressure.
-
-    Reply-end tail frames (non-idle, non-speech: the silent fade steps)
-    and the `ends_reply` frame carry the mouth closing; dropping them
-    under backpressure presents a cut instead of a fade.
-    """
-    return bool(getattr(frame, "ends_reply", False)) or (
-        not getattr(frame, "idle", False) and not getattr(frame, "is_speech", False)
-    )
-
-
 class LingospeakVideoGenerator(
     VideoGenerator, rtc.EventEmitter[Literal["playback_started", "playback_finished"]]
 ):
@@ -609,6 +599,11 @@ class LingospeakVideoGenerator(
         self._fatal_finished = False
         self._closed = False
         self._queue: deque = deque()
+        self._pending: deque = deque()
+        self._fed_chunks = 0
+        self._credit_yielded = 0
+        self._credit_event: asyncio.Event | None = None
+        self._generating = False
         self.stats = {
             "frames_yielded": 0,
             "frames_dropped": 0,
@@ -638,7 +633,6 @@ class LingospeakVideoGenerator(
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
-        self._debug_drop_reasons: dict[str, int] = {}
 
     @property
     def current_state(self) -> AvatarState:
@@ -921,8 +915,14 @@ class LingospeakVideoGenerator(
         self._inbuf.extend(samples)
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
         while len(self._inbuf) >= chunk:
+            if self._generating and self._fed_ahead() >= FEED_CREDIT_FRAMES:
+                await self._wait_feed_credit(chunk)
+                if self._closed or len(self._inbuf) < chunk:
+                    return
+                continue
             piece = self._inbuf[:chunk]
             del self._inbuf[:chunk]
+            self._fed_chunks += 1
             await self._run_engine_counted("feed", self._engine.feed, piece, sample_rate)
 
     async def _flush_input_buffer(self) -> None:
@@ -930,12 +930,56 @@ class LingospeakVideoGenerator(
             piece = self._inbuf[:]
             rate = self._inbuf_rate
             self._inbuf = array("f")
+            self._fed_chunks += max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
             await self._run_engine_counted("feed", self._engine.feed, piece, rate)
+
+    def _fed_ahead(self) -> int:
+        """Fed 40 ms chunks whose frames the iterator has not yielded yet."""
+        return max(0, self._fed_chunks - self._credit_yielded)
+
+    def _release_feed_credit(self) -> None:
+        event = self._credit_event
+        if event is not None:
+            event.set()
+
+    def _reset_feed_credit(self) -> None:
+        self._fed_chunks = 0
+        self._credit_yielded = 0
+        self._release_feed_credit()
+
+    async def _wait_feed_credit(self, chunk: int) -> None:
+        """Waits until fed-ahead audio drops below the credit bound.
+
+        Released by frame yields, interrupts and close; the timeout is a
+        recheck fallback so a missed release can never hang a push.
+        """
+        if self._credit_event is None:
+            self._credit_event = asyncio.Event()
+        event = self._credit_event
+        while (
+            not self._closed
+            and self._generating
+            and len(self._inbuf) >= chunk
+            and self._fed_ahead() >= FEED_CREDIT_FRAMES
+        ):
+            event.clear()
+            if (
+                self._closed
+                or not self._generating
+                or self._fed_ahead() < FEED_CREDIT_FRAMES
+            ):
+                break
+            try:
+                await asyncio.wait_for(event.wait(), timeout=0.25)
+            except TimeoutError:
+                pass
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
         self._queue.clear()
+        self._pending.clear()
+        self._reset_feed_credit()
         self._pcm_byte_carry = b""
         self._pcm_sample_carry = array("f")
         self._inbuf = array("f")
@@ -1029,6 +1073,8 @@ class LingospeakVideoGenerator(
             return
         self._closed = True
         self._queue.clear()
+        self._pending.clear()
+        self._release_feed_credit()
         try:
             if self.metering is not None:
                 try:
@@ -1043,6 +1089,15 @@ class LingospeakVideoGenerator(
         return self._generate()
 
     async def _generate(self):
+        self._generating = True
+        try:
+            async for item in self._generate_loop():
+                yield item
+        finally:
+            self._generating = False
+            self._release_feed_credit()
+
+    async def _generate_loop(self):
         if self.metering is not None and self.metering.enabled:
             await self.metering.start()
             if not self.metering.guard.check():
@@ -1060,13 +1115,18 @@ class LingospeakVideoGenerator(
             else:
                 self._note_engine_success()
                 if frames and epoch == self._epoch:
-                    self._enqueue(frames)
+                    self._queue_pumped(frames)
         while not self._closed:
+            self._top_up_queue()
             segment = self._yield_segment()
             if (
                 segment is not None
                 and segment.end_pending
-                and (segment.end_after_frame or segment.end_interrupted or not self._queue)
+                and (
+                    segment.end_after_frame
+                    or segment.end_interrupted
+                    or (not self._queue and not self._pending)
+                )
             ):
                 self._segments.popleft()
                 if self._producer_segment is segment:
@@ -1081,13 +1141,25 @@ class LingospeakVideoGenerator(
                     await self._finish_fatal()
                     return
                 continue
-            if self._fatal and not self._queue:
+            if self._fatal and not self._queue and not self._pending:
                 await self._finish_fatal()
                 return
+            if (
+                self._queue
+                and len(self._queue) + len(self._pending) < POKE_TOPUP_FRAMES
+                and (self._producer_segment is not None or self._segments)
+            ):
+                pumped = await self._pump_pending(clear_on_error=False)
+                if pumped is True:
+                    continue
             if self._queue:
                 frame = self._queue.popleft()
                 await self._pace()
                 self.stats["frames_yielded"] += 1
+                if not frame.idle:
+                    self._credit_yielded += 1
+                    if self._fed_ahead() < FEED_CREDIT_FRAMES:
+                        self._release_feed_credit()
                 ok = True
                 if self.metering is not None:
                     ok = self.metering.record_frame(
@@ -1136,26 +1208,8 @@ class LingospeakVideoGenerator(
                         segment.end_after_frame = True
                 continue
             if self._producer_segment is not None:
-                epoch = self._epoch
-                try:
-                    frames = await self._run_engine(self._engine.pump_frames)
-                except EngineError as e:
-                    self._note_engine_error(e, "pump")
-                    self._queue.clear()
-                    for pending in self._segments:
-                        pending.end_pending = True
-                        pending.end_interrupted = True
-                        pending.end_after_frame = False
-                    self._producer_segment = None
-                    continue
-                self._note_engine_success()
-                if epoch != self._epoch:
-                    continue
-                if frames:
-                    segment = self._yield_segment()
-                    if segment is not None:
-                        segment.idle_after_reply_end = 0
-                    self._enqueue(frames)
+                pumped = await self._pump_pending(reset_idle=True)
+                if pumped is not False:
                     continue
                 segment = self._yield_segment()
                 if segment is not None and not segment.end_pending:
@@ -1176,6 +1230,8 @@ class LingospeakVideoGenerator(
                 except EngineError as e:
                     if self._note_engine_error(e, "idle"):
                         self._queue.clear()
+                        self._pending.clear()
+                        self._reset_feed_credit()
                         for pending in self._segments:
                             pending.end_pending = True
                             pending.end_interrupted = True
@@ -1214,20 +1270,8 @@ class LingospeakVideoGenerator(
             # paced idle frames are yielded either way: presentation must
             # never starve behind a pending segment.
             if self._segments:
-                try:
-                    frames = await self._run_engine(self._engine.pump_frames)
-                except EngineError as e:
-                    self._note_engine_error(e, "pump")
-                    self._queue.clear()
-                    for pending in self._segments:
-                        pending.end_pending = True
-                        pending.end_interrupted = True
-                        pending.end_after_frame = False
-                    self._producer_segment = None
-                    continue
-                self._note_engine_success()
-                if frames:
-                    self._enqueue(frames)
+                pumped = await self._pump_pending()
+                if pumped is not False:
                     continue
                 segment = self._yield_segment()
                 if (
@@ -1271,37 +1315,62 @@ class LingospeakVideoGenerator(
             yield self._to_video_frame(idle)
             continue
 
-    def _enqueue(self, frames: list) -> None:
-        for frame in frames:
-            self._queue.append(frame)
-            while len(self._queue) > self._config.max_queued_frames:
-                drop_index = next(
-                    (
-                        index
-                        for index, queued in enumerate(self._queue)
-                        if not _frame_is_protected(queued)
-                    ),
-                    None,
-                )
-                if drop_index is None:
-                    drop_index = 0
-                    reason = "protected_oldest"
-                else:
-                    reason = "unprotected"
-                self._queue.rotate(-drop_index)
-                self._queue.popleft()
-                self._queue.rotate(drop_index)
-                self.stats["frames_dropped"] += 1
-                if self._debug_frames:
-                    self._debug_drop_reasons[reason] = (
-                        self._debug_drop_reasons.get(reason, 0) + 1
-                    )
-                    log.debug(
-                        "lingospeak enqueue drop reason=%s queue=%d dropped=%d",
-                        reason,
-                        len(self._queue),
-                        self.stats["frames_dropped"],
-                    )
+    def _queue_pumped(self, frames: list) -> None:
+        """Holds pumped frames pending and tops the yield queue up to its cap.
+
+        A pumped batch can exceed the queue cap after a downstream
+        suspension; the excess waits in `_pending` and meters into
+        `_queue` as it drains, so no speech frame is dropped to make
+        room.
+        """
+        self._pending.extend(frames)
+        self._top_up_queue()
+
+    def _top_up_queue(self) -> None:
+        """Moves pending frames into the yield queue up to its cap."""
+        cap = max(1, self._config.max_queued_frames)
+        while self._pending and len(self._queue) < cap:
+            self._queue.append(self._pending.popleft())
+
+    async def _pump_pending(
+        self, *, reset_idle: bool = False, clear_on_error: bool = True
+    ) -> bool | None:
+        """Pokes the engine once and queues whatever it drew.
+
+        Returns True when frames arrived, False when the engine had
+        none drawn, and None when an epoch change or an engine error
+        discarded the batch: the caller then re-loops instead of
+        treating the poke as empty. With `clear_on_error` false (the
+        early top-up poke while frames are still buffered), an error
+        only counts toward the fatal budget and leaves the buffered
+        frames and segments for the queue-empty poke to handle.
+        """
+        epoch = self._epoch
+        try:
+            frames = await self._run_engine(self._engine.pump_frames)
+        except EngineError as exc:
+            self._note_engine_error(exc, "pump")
+            if clear_on_error:
+                self._queue.clear()
+                self._pending.clear()
+                self._reset_feed_credit()
+                for pending in self._segments:
+                    pending.end_pending = True
+                    pending.end_interrupted = True
+                    pending.end_after_frame = False
+                self._producer_segment = None
+            return None
+        self._note_engine_success()
+        if epoch != self._epoch:
+            return None
+        if not frames:
+            return False
+        if reset_idle:
+            segment = self._yield_segment()
+            if segment is not None:
+                segment.idle_after_reply_end = 0
+        self._queue_pumped(frames)
+        return True
 
     async def _pace(self) -> None:
         interval = 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
