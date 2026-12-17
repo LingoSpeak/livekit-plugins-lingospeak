@@ -147,7 +147,7 @@ import sys
 import time
 from array import array
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -308,6 +308,88 @@ def _log_state_future_error(future) -> None:
         log.warning("lingospeak engine set_state failed: %s", error)
 
 
+def filter_non_tls_ice_servers(
+    ice_servers: Iterable[rtc.IceServer],
+) -> list[rtc.IceServer]:
+    """Returns the given ICE servers with every TLS TURN (`turns:`) URL removed.
+
+    STUN and TURN over UDP or TCP URLs keep their server, credentials and
+    order; a server left with no URLs is dropped. The input servers are
+    not mutated.
+    """
+    filtered: list[rtc.IceServer] = []
+    for server in ice_servers:
+        urls = [
+            url
+            for url in server.urls
+            if not url.strip().lower().startswith("turns:")
+        ]
+        if urls:
+            filtered.append(
+                rtc.IceServer(
+                    urls=urls,
+                    username=server.username,
+                    password=server.password,
+                )
+            )
+    return filtered
+
+
+def non_tls_rtc_config(ice_servers: Iterable[rtc.IceServer]) -> rtc.RtcConfiguration:
+    """Builds an RTC configuration whose ICE servers exclude TLS TURN.
+
+    See `filter_non_tls_ice_servers` for the filtering rule. Raises
+    `ValueError` when no non-TLS server remains: an empty ICE server
+    list falls back to the servers the SFU advertises, TLS TURN
+    included, so returning one would silently undo the exclusion.
+    """
+    filtered = filter_non_tls_ice_servers(ice_servers)
+    if not filtered:
+        raise ValueError(
+            "no non-TLS ICE servers: ice_servers must keep at least one "
+            "STUN or TURN (UDP/TCP) server"
+        )
+    return rtc.RtcConfiguration(ice_servers=filtered)
+
+
+def _room_connect_options(config: LingospeakAvatarConfig) -> rtc.RoomOptions | None:
+    """Room options for the worker connection, or `None` for the default connect.
+
+    The default returns `None`, so the caller connects with no options
+    and the server-advertised ICE servers apply unchanged. The opt-in
+    (`config.exclude_tls_turn_servers`) requires `config.ice_servers`,
+    the server's advertised list as the deployment knows it, and fails
+    instead of silently falling back to the advertised TLS TURN server
+    when no non-TLS server remains.
+    """
+    if not config.exclude_tls_turn_servers:
+        return None
+    if config.ice_servers is None:
+        raise ValueError(
+            "exclude_tls_turn_servers requires ice_servers on "
+            "LingospeakAvatarConfig: pass the server's advertised ICE "
+            "server list so its TLS TURN (`turns:`) entries can be excluded"
+        )
+    filtered = filter_non_tls_ice_servers(config.ice_servers)
+    if not filtered:
+        raise ValueError(
+            "exclude_tls_turn_servers left no non-TLS ICE servers: "
+            "ice_servers must keep at least one STUN or TURN (UDP/TCP) server"
+        )
+    return rtc.RoomOptions(rtc_config=rtc.RtcConfiguration(ice_servers=filtered))
+
+
+async def _connect_worker_room(
+    room: rtc.Room, url: str, token: str, config: LingospeakAvatarConfig
+) -> None:
+    """Connects the worker room, applying the config's non-TLS ICE opt-in if set."""
+    options = _room_connect_options(config)
+    if options is None:
+        await room.connect(url, token)
+    else:
+        await room.connect(url, token, options=options)
+
+
 @dataclass
 class LingospeakAvatarConfig:
     """Everything a LingoSpeak avatar worker needs, with no path or credential baked in.
@@ -326,6 +408,10 @@ class LingospeakAvatarConfig:
     `play_at_ms` (absolute epoch milliseconds) is each frame's
     presented-audio time (yield time plus `PRESENTATION_AUDIO_HOLD_MS`)
     minus `play_at_lead_ms` (default 200).
+    `exclude_tls_turn_servers=True` with `ice_servers` set to the server's
+    advertised list connects the worker room with an explicit RTC config
+    keeping only STUN and TURN over UDP or TCP servers, dropping every
+    `turns:` URL. Off by default, so the advertised servers apply unchanged.
     Hosted billing refuses that combination.
 
     Hosted billing is off unless `hosted_billing` is set, a hosted lease is
@@ -360,6 +446,8 @@ class LingospeakAvatarConfig:
     meter_avatar_digest: str = ""
     publish_audio: bool = True
     play_at_lead_ms: int = 200
+    ice_servers: Sequence[rtc.IceServer] | None = None
+    exclude_tls_turn_servers: bool = False
 
     def resolved_url(self) -> str | None:
         """The worker room URL from config, or the `LIVEKIT_URL` environment name."""
@@ -3471,7 +3559,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         worker_room = rtc.Room()
         self._worker_room = worker_room
         try:
-            await worker_room.connect(url, token)
+            await _connect_worker_room(worker_room, url, token, self._config)
             self._runner, self._receiver, self._generator = _make_runner(
                 worker_room,
                 self._config,
@@ -3619,7 +3707,7 @@ class AvatarWorker(
 
         room.on("connection_state_changed", _on_connection_state_changed)
         try:
-            await room.connect(resolved_url, resolved_token)
+            await _connect_worker_room(room, resolved_url, resolved_token, self._config)
             self._runner, self._receiver, self._generator = _make_runner(
                 room, self._config, on_engine_fatal=self._handle_generator_fatal
             )

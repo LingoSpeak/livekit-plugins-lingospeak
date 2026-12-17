@@ -423,6 +423,8 @@ Exported from `livekit.plugins.lingospeak` (the package `__all__`, plus
 | `NullReporter` | Class | Reporter that acknowledges every interval and never renews |
 | `ReportOutcome` | Class | One report attempt's outcome: `ack`, `retry`, or `stop`, plus any returned lease |
 | `StopReason` | Enum | Why hosted metering stopped |
+| `filter_non_tls_ice_servers` | Function | Returns ICE servers with every TLS TURN (`turns:`) URL removed, keeping STUN and TURN over UDP or TCP |
+| `non_tls_rtc_config` | Function | Builds an RTC configuration from ICE servers with TLS TURN excluded |
 | `run_avatar_worker` | Function | Runs one `AvatarWorker` until its room disconnects, then releases everything |
 | `__version__` | Constant | Package version string |
 

@@ -13,8 +13,13 @@ import type {
   UserState,
   UserStateChangedEvent,
 } from "@livekit/agents";
-import { TrackKind } from "@livekit/rtc-node";
-import type { Room } from "@livekit/rtc-node";
+import {
+  ContinualGatheringPolicy,
+  IceServer,
+  IceTransportType,
+  TrackKind,
+} from "@livekit/rtc-node";
+import type { Room, RtcConfiguration } from "@livekit/rtc-node";
 import {
   chunkToFrames,
   PcmSegmentBuffer,
@@ -83,6 +88,64 @@ function snapshotPcmSamples(samples: PcmSamples): PcmSamples {
 export interface PushPcmOptions {
   /** Interleaved channel count: 1 (default) or 2. Channels stay on the wire. */
   numChannels?: number;
+}
+
+/**
+ * Returns the given ICE servers with every TLS TURN (`turns:`) URL
+ * removed, mirroring `filter_non_tls_ice_servers` in the Python
+ * package. STUN and TURN over UDP or TCP URLs keep their server,
+ * credentials and order; a server left with no URLs is dropped. The
+ * input servers are not mutated.
+ */
+export function filterNonTlsIceServers(
+  iceServers: readonly IceServer[],
+): IceServer[] {
+  const filtered: IceServer[] = [];
+  for (const server of iceServers) {
+    const urls = server.urls.filter(
+      (url) => !url.trim().toLowerCase().startsWith("turns:"),
+    );
+    if (urls.length > 0) {
+      filtered.push(
+        new IceServer({
+          urls,
+          username: server.username,
+          password: server.password,
+        }),
+      );
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Builds an RTC configuration whose ICE servers exclude TLS TURN,
+ * mirroring `non_tls_rtc_config` in the Python package. This sender
+ * never connects a room itself: pass the result as `rtcConfig` when
+ * connecting the room given to this session (or to the framework
+ * connect call that creates it), with the deployment's advertised
+ * ICE server list as the input. Without this opt-in the room connects
+ * with no explicit RTC configuration, so the advertised servers
+ * apply unchanged. Throws when no non-TLS server remains: an empty
+ * ICE server list falls back to the servers the SFU advertises,
+ * TLS TURN included, so returning one would silently undo the
+ * exclusion.
+ */
+export function nonTlsRtcConfig(
+  iceServers: readonly IceServer[],
+): RtcConfiguration {
+  const filtered = filterNonTlsIceServers(iceServers);
+  if (filtered.length === 0) {
+    throw new Error(
+      "no non-TLS ICE servers: iceServers must keep at least one " +
+        "STUN or TURN (UDP/TCP) server",
+    );
+  }
+  return {
+    iceTransportType: IceTransportType.TRANSPORT_ALL,
+    continualGatheringPolicy: ContinualGatheringPolicy.GATHER_CONTINUALLY,
+    iceServers: filtered,
+  };
 }
 
 function logSetStateFailure(
