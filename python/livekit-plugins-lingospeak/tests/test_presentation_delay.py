@@ -17,12 +17,20 @@ from collections import deque
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
+import livekit.plugins.lingospeak.avatar as avatar_module
 from livekit.plugins.lingospeak._engine import EngineFrame
 from livekit.plugins.lingospeak.avatar import (
+    PRESENTATION_AUDIO_HOLD_MS,
     PRESENTATION_VIDEO_DELAY_FRAMES,
     _CodecAvatarRunner,
 )
-from test_unit import FakeEngine, make_generator, tone_frames
+from test_unit import (
+    FakeEngine,
+    aclose_quietly,
+    collect_until_segment_end,
+    make_generator,
+    tone_frames,
+)
 
 
 def _video_frame(fill: int = 0) -> rtc.VideoFrame:
@@ -31,6 +39,14 @@ def _video_frame(fill: int = 0) -> rtc.VideoFrame:
 
 def _audio_frame() -> rtc.AudioFrame:
     return rtc.AudioFrame(bytes(2 * 1600), 16000, 1, 1600)
+
+
+def _filled_audio_frame(fill: int) -> rtc.AudioFrame:
+    return rtc.AudioFrame(bytes([fill]) * (2 * 1600), 16000, 1, 1600)
+
+
+def _pushed_audio(sync: _FakeSynchronizer) -> list:
+    return [frame for frame in sync.pushed if isinstance(frame, rtc.AudioFrame)]
 
 
 def _fade_tail_frame(fill: int = 0) -> rtc.VideoFrame:
@@ -100,7 +116,10 @@ def _make_runner(frames) -> tuple[_CodecAvatarRunner, _FakeSynchronizer, _FakeAu
     return runner, runner._av_sync, runner._audio_recv
 
 
-def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end() -> None:
+def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     videos = [_video_frame() for _ in range(4)]
     audios = [_audio_frame() for _ in range(4)]
     frames = []
@@ -122,7 +141,8 @@ def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end() -> N
     assert len(receiver.finished_notifications) == 1
 
 
-def test_interrupted_segment_end_drops_held_video() -> None:
+def test_interrupted_segment_end_drops_held_video(monkeypatch) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     videos = [_video_frame() for _ in range(3)]
     audios = [_audio_frame() for _ in range(3)]
     frames = [
@@ -253,6 +273,46 @@ def test_clear_after_segment_end_preserves_yielded_fade_tail() -> None:
         await runner._forward_video()
 
         assert sync.pushed == [tail, *rests]
+
+    asyncio.run(main())
+
+
+def test_clear_with_anchored_helper_drops_the_fade_tail() -> None:
+    """With an anchored helper (0.2.18+) the runner does not stash the
+    yielded fade tail around a clear: the engine closing frames anchor
+    at the last yielded picture, and presenting the kept tail instead
+    would reintroduce the queue-lag pose jump (diag52)."""
+
+    async def main() -> None:
+        rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
+        frames = [
+            AudioSegmentEnd(interrupted=True),
+            *rests,
+            AudioSegmentEnd(interrupted=False),
+        ]
+        runner, sync, _receiver = _make_runner(frames)
+
+        class _AnchoredGenerator(_FakeGenerator):
+            def _helper_anchored(self) -> bool:
+                return True
+
+        runner._video_gen = _AnchoredGenerator(frames)
+        stale_speech = _video_frame(1)
+        tail_queued = _fade_tail_frame(201)
+        tail_held = _fade_tail_frame(202)
+        queue = asyncio.Queue()
+        queue.put_nowait((tail_queued, None))
+        sync._video_queue = queue
+        runner._held_video_frames.append(stale_speech)
+        runner._held_video_frames.append(tail_held)
+        runner._on_clear_buffer()
+        assert runner._held_video_frames == deque()
+
+        await runner._forward_video()
+
+        assert tail_queued not in sync.pushed
+        assert tail_held not in sync.pushed
+        assert sync.pushed == [*rests]
 
     asyncio.run(main())
 
@@ -501,3 +561,212 @@ def test_forward_debug_counts_only_when_debug_enabled() -> None:
         "video_flushed": 2,
         "video_dropped_held": 0,
     }
+
+
+def test_audio_hold_is_20_ms_from_the_offline_replay() -> None:
+    assert PRESENTATION_AUDIO_HOLD_MS == 20
+
+
+def test_audio_hold_zero_pushes_audio_unchanged(monkeypatch) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+    audios = [_filled_audio_frame(fill) for fill in (1, 2)]
+    runner, sync, receiver = _make_runner(
+        [*audios, AudioSegmentEnd(interrupted=False)]
+    )
+
+    asyncio.run(runner._forward_video())
+
+    assert _pushed_audio(sync) == audios
+    assert receiver.started_notifications == 1
+
+
+def test_audio_hold_shifts_audio_by_the_hold_and_flushes_at_segment_end(
+    monkeypatch,
+) -> None:
+    """A 20 ms hold at 16 kHz keeps 320 samples back: the first push is
+    1280 of 1600 samples, steady pushes are full frames made of the held
+    tail plus the new head, and the held tail flushes at the segment end
+    with every input byte presented exactly once, in order."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
+    audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
+    runner, sync, receiver = _make_runner(
+        [*audios, AudioSegmentEnd(interrupted=False)]
+    )
+
+    asyncio.run(runner._forward_video())
+
+    pushed = _pushed_audio(sync)
+    assert [len(bytes(frame.data)) for frame in pushed] == [2560, 3200, 3200, 640]
+    assert b"".join(bytes(frame.data) for frame in pushed) == b"".join(
+        bytes(frame.data) for frame in audios
+    )
+    assert len(receiver.finished_notifications) == 1
+    assert abs(receiver.finished_notifications[0][0] - 0.3) < 1e-9
+    assert receiver.started_notifications == 1
+    assert getattr(runner, "_held_audio", bytearray()) == bytearray()
+
+
+def test_audio_hold_tail_drops_at_an_interrupted_segment_end(monkeypatch) -> None:
+    """The held tail of an interrupted segment never presents after the
+    interrupt: it drops with the segment, and the next segment presents
+    its own audio in full."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
+    audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
+    frames = [
+        audios[0],
+        audios[1],
+        AudioSegmentEnd(interrupted=True),
+        audios[2],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, sync, _receiver = _make_runner(frames)
+
+    asyncio.run(runner._forward_video())
+
+    pushed = _pushed_audio(sync)
+    assert b"".join(bytes(frame.data) for frame in pushed) == (
+        bytes(audios[0].data) + bytes(audios[1].data)[:2560] + bytes(audios[2].data)
+    )
+
+
+def test_clear_buffer_drops_held_audio(monkeypatch) -> None:
+    """A clear drops audio still inside the hold, so no stale speech
+    presents late from the buffer."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
+
+    async def main() -> None:
+        runner, _sync, _receiver = _make_runner([_filled_audio_frame(1)])
+        await runner._forward_video()
+        assert len(runner._held_audio) == 640
+        runner._on_clear_buffer()
+        assert runner._held_audio == bytearray()
+        for task in list(runner._tasks):
+            await task
+
+    asyncio.run(main())
+
+
+def test_pump_pending_sends_empty_payload_despite_last_yielded_serial() -> None:
+    """A poke must not name the last yielded serial: when speech frames
+    are still queued, the idle fallback a poke may draw presents after
+    them, so anchoring it at the last yielded picture starts its fade
+    ~a queue depth in the past and cuts (diag54)."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.19"
+        gen = make_generator(fake)
+        try:
+            gen._last_yielded_serial = 7
+            assert await gen._pump_pending() is False
+            assert fake.pump_presented == [None]
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class _StallPokeEngine(FakeEngine):
+    """Fake helper with the poke-fallback contract: a poke that draws no
+    speech appends one idle-fallback frame cross-faded from the anchored
+    picture — the `presented` serial when given, else the newest handed
+    out. The fallback's first byte is that picture's speech tag, so the
+    presented sequence shows which picture the fade started from."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.handed_out: list[int] = []
+        self.stalled = False
+
+    def _frame(self, piece, *, ends: bool) -> EngineFrame:
+        frame = super()._frame(piece, ends=ends)
+        self.handed_out.append(frame.bgra[0])
+        return frame
+
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        if not self.stalled:
+            return super().pump_frames(presented)
+        self.pump_presented.append(presented)
+        anchor = (
+            self.handed_out[presented]
+            if presented is not None
+            else self.handed_out[-1]
+        )
+        return [
+            EngineFrame(
+                bgra=bytes([anchor]) * (512 * 512 * 4),
+                width=512,
+                height=512,
+                audio_rate=16000,
+                audio=array("f", [0.0] * 640),
+                idle=True,
+            )
+        ]
+
+
+def test_stall_poke_idle_fallback_blends_from_last_queued_speech_frame() -> None:
+    """Presented sequence: yielded speech, queued speech, stall-poke idle
+    fallback — the fallback fades from the last queued speech frame (its
+    actual predecessor in presentation order), not from the last yielded
+    frame, so no cut. The poke itself must carry no serial."""
+
+    async def scenario() -> None:
+        fake = _StallPokeEngine()
+        fake.helper_version = "0.2.19"
+        gen = make_generator(fake)
+        try:
+            for _ in range(5):
+                fake.feed(array("f", [0.3] * 960), 24000)
+            assert await gen._pump_pending() is True
+            # The generator yields the first two speech frames; three
+            # stay queued behind them.
+            yielded = []
+            for _ in range(2):
+                frame = gen._queue.popleft()
+                gen._note_yielded(frame)
+                yielded.append(frame.bgra[0])
+            assert yielded == [0, 1]
+            assert gen._last_yielded_serial == 1
+            assert [frame.bgra[0] for frame in gen._queue] == [2, 3, 4]
+
+            fake.stalled = True
+            assert await gen._pump_pending() is True
+
+            presented = yielded + [frame.bgra[0] for frame in gen._queue]
+            assert presented == [0, 1, 2, 3, 4, 4]
+            assert fake.pump_presented[-1] is None
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_direct_idle_frame_still_sends_last_yielded_serial() -> None:
+    """A direct idle draw still anchors at the last yielded picture: with
+    the generator queue empty the idle presents right after it, so the
+    yielded serial is the correct fade source there."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.19"
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.04):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await collect_until_segment_end(agen)
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            assert len(videos) == 1
+            idles = []
+            while len(idles) < 2:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    idles.append(item)
+            assert all(bytes(i.data)[0] == 255 for i in idles)
+            assert fake.idle_presented[:2] == [0, 1]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
