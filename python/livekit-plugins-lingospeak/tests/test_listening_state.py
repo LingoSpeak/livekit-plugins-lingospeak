@@ -68,14 +68,15 @@ class FakeAgentSession:
         self._handlers: dict[str, list] = {}
 
     def on(self, event: str, callback):
-        handlers = self._handlers.setdefault(event, [])
-        handlers.append(callback)
+        # Real AgentSession contract (livekit-agents 1.9.2): on()
+        # returns the callback itself; off() unregisters it.
+        self._handlers.setdefault(event, []).append(callback)
+        return callback
 
-        def unsubscribe() -> None:
-            if callback in handlers:
-                handlers.remove(callback)
-
-        return unsubscribe
+    def off(self, event: str, callback) -> None:
+        handlers = self._handlers.get(event, [])
+        if callback in handlers:
+            handlers.remove(callback)
 
     def emit_user_state(self, new_state: str) -> None:
         old = self.user_state
@@ -326,6 +327,35 @@ def test_datastream_sender_wires_agent_state_to_set_state_rpc() -> None:
         agent_session.emit_user_state("listening")
         await asyncio.sleep(0.05)
         assert room.local_participant.calls == calls_after_manual
+
+    asyncio.run(scenario())
+
+
+def test_detach_unregisters_handlers_from_real_agent_session() -> None:
+    from livekit.agents.voice.agent_session import AgentSession
+
+    async def scenario() -> None:
+        agent_session = AgentSession()
+        room = FakeSenderRoom()
+        avatar = LingospeakAvatarSession(
+            LingospeakAvatarConfig(avatar_package="unused")
+        )
+        avatar.attach_to_agent_session(agent_session, room)
+        for event in ("user_state_changed", "agent_state_changed"):
+            assert len(agent_session._events.get(event, {})) == 1
+        agent_session.emit(
+            "user_state_changed", SimpleNamespace(new_state="speaking")
+        )
+        assert avatar._user_state == "speaking"
+
+        avatar.detach_from_agent_session()
+        for event in ("user_state_changed", "agent_state_changed"):
+            assert agent_session._events.get(event, {}) == {}
+        agent_session.emit(
+            "user_state_changed", SimpleNamespace(new_state="listening")
+        )
+        assert avatar._user_state == "speaking"
+        avatar.detach_from_agent_session()
 
     asyncio.run(scenario())
 
