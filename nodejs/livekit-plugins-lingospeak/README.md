@@ -24,9 +24,10 @@ To build from this repository instead, see Development below.
 ## Usage
 
 ```ts
-import { AgentSession, Agent } from "@livekit/agents";
+import { AgentSession, Agent, initializeLogger } from "@livekit/agents";
 import { LingospeakAvatarSession } from "@lingospeak/livekit-plugin-lingospeak";
 
+initializeLogger({ pretty: true }); // once, before constructing sessions
 const room = /* your connected @livekit/rtc-node Room */;
 const avatar = new LingospeakAvatarSession({
   // No override needed for the Python worker: the default destination
