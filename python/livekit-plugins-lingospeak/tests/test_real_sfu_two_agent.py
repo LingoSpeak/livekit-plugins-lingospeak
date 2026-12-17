@@ -15,7 +15,7 @@ The test skips cleanly when no `livekit-server` binary is present (set
 generated per run for the throwaway local server and are asserted absent
 from every participant's metadata and attributes. Ports default to a free
 block inside 21400-21499; set `LIVEKIT_SERVER_PORT` to pin the signalling
-port (CI). See the Development section of the package README.
+port (CI). See DEVELOPMENT.md beside the package README.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from livekit.plugins.lingospeak import (
 )
 from livekit.plugins.lingospeak.avatar import _make_runner
 from livekit.plugins.lingospeak._resample import float_to_int16_bytes
-from test_listening_state import FakeAgentSession
+from test_listening_state import FakeAgentSession, assert_helper_at_least_required_version
 from test_unit import FakeEngine
 
 BOUND = "agent-bound"
@@ -128,13 +128,13 @@ class RecordingEngine(FakeEngine):
         self._tail = True
         super().flush_tail()
 
-    def interrupt(self) -> None:
+    def interrupt(self, presented=None) -> None:
         self._held = None
         self._tail = False
-        super().interrupt()
+        super().interrupt(presented)
 
-    def pump_frames(self) -> list:
-        frames = super().pump_frames()
+    def pump_frames(self, presented=None) -> list:
+        frames = super().pump_frames(presented)
         combined = ([self._held] if self._held is not None else []) + frames
         self._held = None
         if not combined:
@@ -245,6 +245,13 @@ def assert_no_secrets(participants, secrets_to_hide: list[str]) -> None:
 def test_missing_server_binary_is_reported(monkeypatch):
     monkeypatch.setenv("LIVEKIT_SERVER_BIN", "/nonexistent/livekit-server")
     assert server_binary() is None
+
+
+def test_server_command_is_loopback_only():
+    argv, env = _server_command("livekit-server", Path("/tmp/livekit.yaml"))
+    assert argv[argv.index("--bind") + 1] == "127.0.0.1"
+    assert argv[argv.index("--node-ip") + 1] == "127.0.0.1"
+    assert env["LIVEKIT_RTC_NODE_IP_IPV6"] == "::1"
 
 
 def test_allocated_ports_stay_in_local_range(monkeypatch):
@@ -423,7 +430,7 @@ def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
     """Datastream sender auto-wiring reaches the standalone worker.
 
     The bound agent attaches a sender session to a fake AgentSession; the
-    standalone worker runs the real helper 0.2.13 against the Maria
+    standalone worker runs the real helper against the Maria
     package (both from the environment, skipped when absent). Emitting
     user/agent state on the sender must land as generator state on the
     worker, and the helper READY payload must report the state cap.
@@ -472,7 +479,7 @@ def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
                 await runner.start()
 
                 engine = generator._engine
-                assert engine.helper_version == "0.2.13"
+                assert_helper_at_least_required_version(engine.helper_version)
                 assert engine._state_supported
 
                 assert await wait_until(
@@ -537,6 +544,31 @@ def stop_server(process: subprocess.Popen) -> None:
         process.wait(timeout=10)
 
 
+def _server_command(binary: str, config_path: Path) -> tuple[list[str], dict[str, str]]:
+    """Loopback-only server invocation for the throwaway local server.
+
+    `--bind` restricts the signalling listener, `--node-ip` restricts the
+    advertised IPv4 ICE candidates, and the IPv6 node IP env var restricts
+    the advertised IPv6 candidates. Without these the server advertises a
+    candidate per host interface address (LAN IPv4 addresses, ULA IPv6)
+    and binds a UDP socket per candidate per transport, which exhausts
+    the four-port range in `allocate_ports` once a host has more than one
+    address: later participants get no `udp4` candidate and their connect
+    times out in `wait_pc_connection`.
+    """
+    argv = [
+        binary,
+        "--bind",
+        "127.0.0.1",
+        "--node-ip",
+        "127.0.0.1",
+        "--config",
+        str(config_path),
+    ]
+    env = {**os.environ, "LIVEKIT_RTC_NODE_IP_IPV6": "::1"}
+    return argv, env
+
+
 async def _start_server(binary: str, workdir: Path):
     """Starts the loopback server; returns (process, url, api_key, api_secret)."""
     ws_port, udp_first, udp_last, tcp_port = allocate_ports()
@@ -555,11 +587,13 @@ async def _start_server(binary: str, workdir: Path):
         encoding="utf-8",
     )
     log_path = workdir / "livekit-server.log"
+    argv, env = _server_command(binary, config_path)
     process = subprocess.Popen(
-        [binary, "--config", str(config_path)],
+        argv,
         stdout=log_path.open("w", encoding="utf-8"),
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        env=env,
     )
     try:
         for _ in range(100):

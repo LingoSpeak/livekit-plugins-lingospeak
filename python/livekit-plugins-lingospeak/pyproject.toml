@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -27,6 +27,10 @@ dependencies = [
 [project.urls]
 Homepage = "https://docs.lingospeak.ai"
 Repository = "https://github.com/LingoSpeak/livekit-plugins-lingospeak"
+
+[tool.pyright]
+include = ["livekit/plugins/lingospeak"]
+pythonVersion = "3.11"
 
 [tool.hatch.version]
 path = "livekit/plugins/lingospeak/version.py"

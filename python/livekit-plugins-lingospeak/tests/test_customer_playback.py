@@ -81,17 +81,36 @@ async def consume_to_segment_end(agen, log: list | None = None) -> list:
 
 def test_scheduled_play_at_arithmetic_is_exact() -> None:
     anchor_epoch = 1_700_000_000_000
-    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 100.0, 200) == 1699999999800
-    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 101.25, 200) == anchor_epoch + 1050
-    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 101.25, 0) == anchor_epoch + 1250
+    hold_ms = avatar_module.PRESENTATION_AUDIO_HOLD_MS
+    assert hold_ms == 20
+    # Agreement with published mode by construction: a frame yielded at
+    # anchor + 1250 ms is presented as published audio at that time plus
+    # the presentation hold, and the customer schedule is that presented
+    # time minus the lead, so with a zero lead the schedules coincide
+    # for the same frame.
+    presented_ms = anchor_epoch + 1250 + hold_ms
+    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 101.25, 0) == presented_ms
+    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 101.25, 200) == presented_ms - 200
+    assert (
+        _scheduled_play_at_ms(anchor_epoch, 100.0, 100.0, 200)
+        == anchor_epoch + hold_ms - 200
+    )
     # The helper takes no wall-clock "now" after anchoring, so a wall step
     # mid-segment cannot move the result: same monotonic inputs, same output.
-    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 102.5, 200) == anchor_epoch + 2300
+    assert (
+        _scheduled_play_at_ms(anchor_epoch, 100.0, 102.5, 200)
+        == anchor_epoch + 2300 + hold_ms
+    )
     table = [
         _scheduled_play_at_ms(anchor_epoch, 100.0, now, 200)
         for now in (100.0, 100.04, 100.08, 100.12)
     ]
-    assert table == [anchor_epoch - 200, anchor_epoch - 160, anchor_epoch - 120, anchor_epoch - 80]
+    assert table == [
+        anchor_epoch + hold_ms - 200,
+        anchor_epoch + hold_ms - 160,
+        anchor_epoch + hold_ms - 120,
+        anchor_epoch + hold_ms - 80,
+    ]
     assert all(b > a for a, b in zip(table, table[1:]))
     assert RPC_PLAYBACK_SCHEDULED == "lingospeak.playback_scheduled"
     event = PlaybackScheduledEvent(1, 2, 3, 4, 5)
@@ -159,7 +178,15 @@ def test_customer_mode_emits_scheduled_per_speech_frame() -> None:
             assert all(b >= a for a, b in zip(play_ats, play_ats[1:]))
             started_ev = next(ev for kind, ev in log if kind == "started")
             started_ms = int(started_ev.created_at * 1000)
-            assert started_ms <= scheduled[0].play_at_ms + 200 <= started_ms + 5
+            # play_at is presented-audio time minus the 200 ms lead, and
+            # presented time is the first yield (started) plus the
+            # presentation hold the published runner applies.
+            hold_ms = avatar_module.PRESENTATION_AUDIO_HOLD_MS
+            assert (
+                started_ms + hold_ms
+                <= scheduled[0].play_at_ms + 200
+                <= started_ms + hold_ms + 5
+            )
             # Each scheduled event is recorded before its frame's audio item.
             for pos, (kind, ev) in enumerate(log):
                 if kind != "scheduled":
@@ -579,8 +606,16 @@ def test_forward_video_drops_audio_but_counts_position() -> None:
 
         recv, pushes, frames = await scenario_for(True)
         # Video is held behind its audio and flushes at the segment end,
-        # so both audio frames push before the one video frame.
-        assert pushes == [frames[0], frames[2], frames[1]]
+        # after the held audio tail. The presentation hold rechunks the
+        # published audio, so assert the presented sample total and its
+        # order, not the chunk layout or frame identity.
+        audio_pushes = [p for p in pushes if isinstance(p, rtc.AudioFrame)]
+        assert [p for p in pushes if isinstance(p, rtc.VideoFrame)] == [frames[1]]
+        assert pushes[-1] is frames[1]
+        assert b"".join(bytes(p.data) for p in audio_pushes) == (
+            bytes(frames[0].data) + bytes(frames[2].data)
+        )
+        assert sum(p.duration for p in audio_pushes) == pytest.approx(0.08)
         assert recv.started == 1
         assert len(recv.finished) == 1
         assert recv.finished[0][0] == pytest.approx(0.08)
@@ -601,22 +636,33 @@ def test_forward_video_customer_mode_interrupted_flag() -> None:
             recv = await _drive_forward_video(
                 runner, [_audio_frame(), AudioSegmentEnd(interrupted=True)]
             )
-            return recv
+            return recv, list(runner._recorded_pushes)
         finally:
             await runner.aclose()
             await receiver.aclose()
             await gen.aclose()
 
     async def scenario() -> None:
-        recv = await scenario_for(False)
+        # Customer mode bypasses the presentation hold entirely: no
+        # audio reaches the synchronizer, and the counted position is
+        # the full yielded frame even though the end is interrupted.
+        recv, pushes = await scenario_for(False)
+        assert all(not isinstance(p, rtc.AudioFrame) for p in pushes)
         assert recv.started == 1
         assert len(recv.finished) == 1
         assert recv.finished[0][0] == pytest.approx(0.04)
         assert recv.finished[0][1] is True
 
-        recv = await scenario_for(True)
+        # Published mode goes through the 20 ms hold (480 samples at
+        # 24 kHz): only the samples beyond the hold were presented
+        # before the interrupted end dropped the held tail, so the
+        # presented total and the counted position are 0.02 s, and the
+        # finished notify still reports interrupted=False.
+        recv, pushes = await scenario_for(True)
+        audio_pushes = [p for p in pushes if isinstance(p, rtc.AudioFrame)]
+        assert sum(p.duration for p in audio_pushes) == pytest.approx(0.02)
         assert len(recv.finished) == 1
-        assert recv.finished[0][0] == pytest.approx(0.04)
+        assert recv.finished[0][0] == pytest.approx(0.02)
         assert recv.finished[0][1] is False
 
     asyncio.run(scenario())

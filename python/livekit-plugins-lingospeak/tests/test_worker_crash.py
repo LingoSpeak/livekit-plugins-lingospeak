@@ -63,12 +63,12 @@ class DyingEngine:
         self._check()
         self.flushed = True
 
-    def interrupt(self) -> None:
+    def interrupt(self, presented=None) -> None:
         self._check()
         self.pending = array("f")
         self.flushed = False
 
-    def pump_frames(self) -> list[EngineFrame]:
+    def pump_frames(self, presented=None) -> list[EngineFrame]:
         self._check()
         chunk = int(self.rate * 0.04)
         frames: list[EngineFrame] = []
@@ -98,7 +98,7 @@ class DyingEngine:
             ends_reply=ends,
         )
 
-    def idle_frame(self) -> EngineFrame:
+    def idle_frame(self, presented=None) -> EngineFrame:
         self._check()
         return EngineFrame(
             bgra=bytes([255]) * (16 * 16 * 4),
@@ -120,7 +120,7 @@ class DieOnSecondPumpEngine(DyingEngine):
         super().__init__()
         self.pump_calls = 0
 
-    def pump_frames(self) -> list[EngineFrame]:
+    def pump_frames(self, presented=None) -> list[EngineFrame]:
         self.pump_calls += 1
         if self.pump_calls == 3:
             self.die()

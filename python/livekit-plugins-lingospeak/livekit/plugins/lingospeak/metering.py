@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, TypeGuard, cast, runtime_checkable
 from urllib.parse import urlsplit
 
 from .version import __version__ as _PACKAGE_VERSION
@@ -106,7 +106,7 @@ def _to_stop_reason(value: object) -> StopReason:
     return StopReason.STOPPED
 
 
-def _is_int(value: object) -> bool:
+def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -305,7 +305,7 @@ def _pending_count_of(reporter: object) -> int:
             value.close()
             return 0
     try:
-        return int(value)
+        return int(cast("int | float | str | bytes", value))
     except (TypeError, ValueError):
         return 0
 
@@ -326,7 +326,7 @@ def _reporter_dropped(reporter: object) -> int | None:
             value.close()
             return None
     try:
-        return int(value)
+        return int(cast("int | float | str | bytes", value))
     except (TypeError, ValueError):
         return None
 
@@ -845,7 +845,7 @@ class HttpServiceReporter:
             )
         result = self._transport(method, url, headers, body, effective_timeout)
         result = await _maybe_await(result)
-        status, payload = result
+        status, payload = cast("tuple[Any, Any]", result)
         return int(status), payload
 
     async def _sleep_delay(self, delay: float) -> None:
@@ -1440,8 +1440,10 @@ class MeteringSession:
         self._clear_queue()
 
     async def _reporter_loop(self) -> None:
+        queue = self._queue
+        assert queue is not None
         while True:
-            interval = await self._queue.get()
+            interval = await queue.get()
             try:
                 try:
                     outcome = await _maybe_await(self.reporter.report(interval))
@@ -1494,7 +1496,7 @@ class MeteringSession:
                             self._handle_stop(_to_stop_reason(getattr(drain_outcome, "reason", "")))
                             break
             finally:
-                self._queue.task_done()
+                queue.task_done()
 
     async def _call_renew(self, lease: HostedLease):
         renew = getattr(self.reporter, "renew", None)
@@ -1547,7 +1549,7 @@ class MeteringSession:
                                 )
                                 new_lease = None
                             if new_lease is not None:
-                                if not self.guard.accept_renewal(new_lease):
+                                if not self.guard.accept_renewal(cast(HostedLease, new_lease)):
                                     log.warning(
                                         "hosted lease renew ack rejected lease_id=%s expected_expires_at_ms=%s",
                                         self.guard.lease.lease_id
