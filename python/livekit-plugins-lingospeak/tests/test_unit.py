@@ -9,6 +9,7 @@ without a Rust binary, an avatar package, or a network.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import math
 import struct
@@ -40,6 +41,9 @@ from livekit.plugins.lingospeak._engine import (
     EngineFrame,
     SubprocessEngine,
     _FRAME_HEADER,
+    _HELPER_STDERR_LOG_BUDGET,
+    _HELPER_STDERR_LOG_MAX_CHARS,
+    _HELPER_STDERR_LOG_WINDOW_S,
 )
 from livekit.plugins.lingospeak.avatar import (
     SEGMENT_END_IDLE_GRACE_FRAMES,
@@ -585,6 +589,85 @@ def test_subprocess_engine_refuses_a_binary_that_exits_before_ready():
 
     with pytest.raises(EngineError, match="cannot start"):
         SubprocessEngine("/nonexistent/lingospeak-avatar-helper", "unused.lsavatar")
+
+
+def _make_stderr_engine(payload: bytes) -> SubprocessEngine:
+    engine = object.__new__(SubprocessEngine)
+    engine._proc = SimpleNamespace(stderr=io.BytesIO(payload))
+    engine._stderr_lines = deque(maxlen=50)
+    engine._stderr_log_window_start = time.monotonic()
+    engine._stderr_log_count = 0
+    engine._stderr_log_suppressed = 0
+    return engine
+
+
+def test_helper_stderr_lines_forward_to_plugin_log_at_info_capped(caplog) -> None:
+    """Anchor decision lines reach the plugin logger at INFO, each
+    capped, blank lines skipped, and the error tail keeps the lines."""
+    anchor = "avatar-anchor kind=interrupt serial=7 outcome=miss anchor=none"
+    long_line = "avatar-anchor kind=idle serial=1 outcome=hit " + "x" * 2000
+    payload = f"{anchor}\n{long_line}\n\n".encode()
+    engine = _make_stderr_engine(payload)
+
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        engine._drain_stderr()
+
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 2
+    assert any(anchor in message for message in infos)
+    capped = [message for message in infos if "kind=idle" in message]
+    assert len(capped) == 1
+    assert capped[0].endswith("[truncated]")
+    assert "x" * 600 not in capped[0]
+    assert (
+        len(capped[0])
+        <= len("lingospeak helper stderr: ")
+        + _HELPER_STDERR_LOG_MAX_CHARS
+        + len("…[truncated]")
+    )
+    tail = engine._stderr_tail()
+    assert anchor in tail
+    assert long_line[:60] in tail
+
+
+def test_helper_stderr_forwarding_is_rate_limited_with_summary(caplog) -> None:
+    """Over-budget lines in one window are suppressed and counted, then
+    summarized once when the next window opens; the tail is unaffected."""
+    overflow = 40
+    lines = "".join(
+        f"helper stderr line {i}\n" for i in range(_HELPER_STDERR_LOG_BUDGET + overflow)
+    )
+    engine = _make_stderr_engine(lines.encode())
+
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        engine._drain_stderr()
+
+    forwarded = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and "helper stderr line " in r.getMessage()
+    ]
+    assert len(forwarded) == _HELPER_STDERR_LOG_BUDGET
+    assert engine._stderr_log_suppressed == overflow
+    assert f"helper stderr line {_HELPER_STDERR_LOG_BUDGET + overflow - 1}" in (
+        engine._stderr_tail()
+    )
+
+    caplog.clear()
+    engine._proc.stderr = io.BytesIO(
+        b"avatar-anchor kind=idle serial=9 outcome=hit anchor=9\n"
+    )
+    engine._stderr_log_window_start -= _HELPER_STDERR_LOG_WINDOW_S + 1
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        engine._drain_stderr()
+
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(f"suppressed {overflow} lines" in message for message in messages)
+    assert any(
+        "avatar-anchor kind=idle serial=9 outcome=hit anchor=9" in message
+        for message in messages
+    )
+    assert engine._stderr_log_suppressed == 0
 
 
 import inspect
