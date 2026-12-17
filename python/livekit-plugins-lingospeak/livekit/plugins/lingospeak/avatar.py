@@ -151,7 +151,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, AsyncIterator, Literal
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, TypeAlias
 
 from livekit import rtc
 from livekit.agents.voice.avatar import (
@@ -235,20 +235,36 @@ _YIELD_LOG_WINDOW_S = 10.0
 CLOSING_DRAIN_MAX_FRAMES = 5
 CLOSING_DRAIN_MAX_SECONDS = 0.2
 
-AUDIO_STREAM_TOPIC = "lk.audio_stream"
-AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate"
-AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE = "num_channels"
-RPC_CLEAR_BUFFER = "lk.clear_buffer"
-RPC_PLAYBACK_STARTED = "lk.playback_started"
-RPC_PLAYBACK_FINISHED = "lk.playback_finished"
-RPC_SET_STATE = "lingospeak.set_state"
-RPC_PLAYBACK_SCHEDULED = "lingospeak.playback_scheduled"
+AUDIO_STREAM_TOPIC: str = "lk.audio_stream"
+AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE: str = "sample_rate"
+AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE: str = "num_channels"
+RPC_CLEAR_BUFFER: str = "lk.clear_buffer"
+RPC_PLAYBACK_STARTED: str = "lk.playback_started"
+RPC_PLAYBACK_FINISHED: str = "lk.playback_finished"
+RPC_SET_STATE: str = "lingospeak.set_state"
+RPC_PLAYBACK_SCHEDULED: str = "lingospeak.playback_scheduled"
 
 _SCHEDULE_PAYLOAD_LIMIT = 4096
 _SCHEDULE_QUEUE_SIZE = 64
 _SCHEDULE_RESPONSE_TIMEOUT = 5.0
 
 AvatarState = Literal["idle", "listening", "thinking"]
+
+
+class _ArrayLikePcm(Protocol):
+    """A numpy-like PCM buffer: a `dtype` naming `int16`, `float32` or
+    `float64`, plus `tobytes()`."""
+
+    @property
+    def dtype(self) -> object: ...
+
+    def tobytes(self) -> bytes: ...
+
+
+# Accepted `push_pcm` sample buffers: see `LingospeakVideoGenerator.push_pcm`.
+PcmSamples: TypeAlias = (
+    bytes | bytearray | memoryview | array[int] | array[float] | _ArrayLikePcm
+)
 
 _AVATAR_STATE_CODES: dict[str, int] = {
     "idle": STATE_IDLE,
@@ -443,7 +459,7 @@ class LingospeakAvatarConfig:
         if lease is not None and not getattr(lease, "worker_id", None):
             lease = replace(lease, worker_id=self.identity)
 
-        def _on_stop(*args, **kwargs) -> None:
+        def _on_stop(*args: object, **kwargs: object) -> None:
             candidate = kwargs.get("reason")
             if candidate is None and args:
                 candidate = args[0]
@@ -527,7 +543,7 @@ def _sanitize_floats(values: array) -> array:
     )
 
 
-def _pcm_to_interleaved_float(samples) -> array:
+def _pcm_to_interleaved_float(samples: PcmSamples) -> array:
     """Converts a PCM buffer to interleaved mono-rate float samples in [-1, 1].
 
     Memoryviews dispatch on their item format (`h`, `f`, or `d`) before
@@ -575,7 +591,7 @@ def _pcm_to_interleaved_float(samples) -> array:
 
 
 def _validate_sample_rate(
-    sample_rate, name: str = "sample_rate", *, min_rate: int = 1
+    sample_rate: int, name: str = "sample_rate", *, min_rate: int = 1
 ) -> int:
     """Requires a real integer sample rate in a sane range."""
     if type(sample_rate) is not int or not (min_rate <= sample_rate <= 384000):
@@ -586,7 +602,7 @@ def _validate_sample_rate(
     return sample_rate
 
 
-def _validate_lead_ms(play_at_lead_ms) -> int:
+def _validate_lead_ms(play_at_lead_ms: int) -> int:
     """Requires a real integer lead in milliseconds between 0 and 5000."""
     if type(play_at_lead_ms) is not int or not (0 <= play_at_lead_ms <= 5000):
         raise ValueError(
@@ -615,7 +631,9 @@ def _scheduled_play_at_ms(
     )
 
 
-def _validate_publish_audio(config, metering=None) -> None:
+def _validate_publish_audio(
+    config: LingospeakAvatarConfig, metering: MeteringSession | None = None
+) -> None:
     """Refuses customer playback combined with hosted billing.
 
     Hosted `speaking_ms` is priced from worker-reported played speech. In
@@ -647,7 +665,7 @@ def _downmix_to_mono(values: array, num_channels: int) -> array:
     return mono
 
 
-def _pcm_to_mono_float(samples, num_channels: int) -> array:
+def _pcm_to_mono_float(samples: PcmSamples, num_channels: int) -> array:
     """Converts a PCM buffer to mono float samples in [-1, 1].
 
     Accepts little-endian int16 bytes-like data, memoryviews of `h`, `f`
@@ -721,8 +739,16 @@ class LingospeakVideoGenerator(
         *,
         engine: Engine | None = None,
         metering: MeteringSession | None = None,
-        on_engine_fatal=None,
+        on_engine_fatal: Callable[[], None] | None = None,
     ) -> None:
+        """Starts the generator for `config`.
+
+        Creates the companion program process unless `engine` is given.
+        `metering` overrides the config's hosted metering session; without
+        it, a session is built from the config when hosted billing applies
+        (`None` otherwise). `on_engine_fatal`, when given, is called with
+        no arguments once the engine failure budget is exhausted.
+        """
         super().__init__()
         self._config = config
         _validate_lead_ms(config.play_at_lead_ms)
@@ -793,7 +819,7 @@ class LingospeakVideoGenerator(
 
     @property
     def current_state(self) -> AvatarState:
-        """The last state submitted to the engine (`idle` until one is sent)."""
+        """The last state queued for the engine (`idle` until one is queued)."""
         return self._sent_state
 
     def _is_speaking(self) -> bool:
@@ -836,7 +862,10 @@ class LingospeakVideoGenerator(
         remembered and applied when the segment ends, never sent to the
         engine during speech. Like `clear_buffer`, this runs synchronously
         and queues the engine write on the same single-thread executor, so
-        state writes stay ordered with feeds and interrupts.
+        state writes stay ordered with feeds and interrupts. A companion
+        program without reported state support never receives the byte:
+        the state is still recorded here (`current_state`), and one
+        warning names the minimum companion program version.
         """
         _avatar_state_code(state)
         self._desired_state = state
@@ -942,11 +971,14 @@ class LingospeakVideoGenerator(
         samples = _pcm_to_mono_float(data, frame.num_channels)
         await self._push_float_samples(samples, frame.sample_rate)
 
-    async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
+    async def push_pcm(
+        self, samples: PcmSamples, sample_rate: int, *, num_channels: int = 1
+    ) -> None:
         """Feeds raw PCM audio with no LiveKit frame or `AgentSession` involved.
 
-        `samples` is an int16 or float buffer (see `_pcm_to_mono_float` for
-        the accepted types) at `sample_rate`, in any chunking. Samples are
+        `samples` (`PcmSamples`) is an int16 or float buffer (see
+        `_pcm_to_mono_float` for the accepted types) at `sample_rate`, in
+        any chunking. Samples are
         buffered into 40 ms engine chunks at that rate and the published
         voice is resampled to the configured output rate, exactly as on
         the `push_audio` path. Call `flush_segment()` at the end of a
@@ -969,7 +1001,7 @@ class LingospeakVideoGenerator(
             return
         await self._push_float_samples(float_samples, sample_rate)
 
-    def _push_pcm_to_mono(self, samples, num_channels: int) -> array:
+    def _push_pcm_to_mono(self, samples: PcmSamples, num_channels: int) -> array:
         """Converts one `push_pcm` buffer, carrying split remainders across calls.
 
         Holds a trailing odd byte for int16 bytes-like input and trailing
@@ -1330,7 +1362,8 @@ class LingospeakVideoGenerator(
         finally:
             self._executor.shutdown(wait=True)
 
-    def __aiter__(self):
+    def __aiter__(self) -> AsyncIterator[rtc.VideoFrame | rtc.AudioFrame | AudioSegmentEnd]:
+        """Iterates published frames and segment ends (see the class docstring)."""
         return self._generate()
 
     async def _generate(self):
@@ -3108,8 +3141,11 @@ class LingospeakAvatarSession(_BaseAvatarSession):
     """
 
     def __init__(
-        self, config: LingospeakAvatarConfig | None = None, **config_kwargs
+        self, config: LingospeakAvatarConfig | None = None, **config_kwargs: Any
     ) -> None:
+        """Takes a ready `LingospeakAvatarConfig`, or builds one from
+        keyword arguments when `config` is omitted. Keyword arguments are
+        ignored when `config` is given."""
         super().__init__()
         self._config = config if config is not None else LingospeakAvatarConfig(**config_kwargs)
         self._worker_room: rtc.Room | None = None
@@ -3129,10 +3165,13 @@ class LingospeakAvatarSession(_BaseAvatarSession):
 
     @property
     def config(self) -> LingospeakAvatarConfig:
+        """The session's current config (replaced with the sender-bound
+        copy by `start`)."""
         return self._config
 
     @property
     def avatar_identity(self) -> str:
+        """The identity senders address to this avatar (`config.identity`)."""
         return self._config.identity
 
     def set_state(self, state: AvatarState) -> None:
@@ -3157,7 +3196,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._sender_desired_state = state
         self._ensure_sender_task()
 
-    def attach_to_agent_session(self, agent_session: AgentSession, room: rtc.Room) -> None:
+    def attach_to_agent_session(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
         """Wires this datastream sender to an AgentSession's state events.
 
         For deployments where the standalone `AvatarWorker` runs apart from
@@ -3347,6 +3386,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
 
     @property
     def provider(self) -> str:
+        """Framework provider name: always `"lingospeak"`."""
         return "lingospeak"
 
     def create_audio_output(
@@ -3372,8 +3412,10 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._sender_outputs.add(output)
         return output
 
-    async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
-        """Feeds raw PCM to the started avatar. See `LingospeakVideoGenerator.push_pcm`."""
+    async def push_pcm(self, samples: PcmSamples, sample_rate: int, *, num_channels: int = 1) -> None:
+        """Feeds raw PCM to the started avatar. See `LingospeakVideoGenerator.push_pcm`.
+
+        Raises `RuntimeError` before `start()`."""
         if self._generator is None:
             raise RuntimeError(
                 "LingospeakAvatarSession is not started: call start() before push_pcm"
@@ -3381,7 +3423,9 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         await self._generator.push_pcm(samples, sample_rate, num_channels=num_channels)
 
     async def flush_segment(self) -> None:
-        """Ends the current PCM reply segment. See `LingospeakVideoGenerator.flush_segment`."""
+        """Ends the current PCM reply segment. See `LingospeakVideoGenerator.flush_segment`.
+
+        Raises `RuntimeError` before `start()`."""
         if self._generator is None:
             raise RuntimeError(
                 "LingospeakAvatarSession is not started: call start() before flush_segment"
@@ -3389,12 +3433,23 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         await self._generator.flush_segment()
 
     def clear(self) -> int:
-        """Interrupts the current segment, returning heard milliseconds. See `LingospeakVideoGenerator.clear`."""
+        """Interrupts the current segment, returning heard milliseconds. See `LingospeakVideoGenerator.clear`.
+
+        Raises `RuntimeError` before `start()`."""
         if self._generator is None:
             raise RuntimeError("LingospeakAvatarSession is not started: call start() before clear")
         return self._generator.clear()
 
-    async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
+    async def start(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
+        """Joins the avatar worker to the room and starts publishing frames.
+
+        Binds audio to `room`'s local participant (a preset
+        `config.sender_identity` must match it), connects a second room
+        connection with the config's url/token, forwards generator
+        playback events onto this session, and wires agent/user state to
+        the avatar state. Raises `RuntimeError` on a second call and
+        `ValueError` when no url/token resolves.
+        """
         if self._started:
             raise RuntimeError("LingospeakAvatarSession.start() may only be called once")
         await super().start(agent_session, room)
@@ -3453,6 +3508,9 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         asyncio.get_running_loop().create_task(_teardown())
 
     async def aclose(self) -> None:
+        """Releases the worker connection, runner, generator and companion
+        program, then closes the base session. Safe before `start()`,
+        after a failed `start()`, and more than once."""
         try:
             await self._teardown_worker()
         finally:
@@ -3508,8 +3566,11 @@ class AvatarWorker(
     """
 
     def __init__(
-        self, config: LingospeakAvatarConfig | None = None, **config_kwargs
+        self, config: LingospeakAvatarConfig | None = None, **config_kwargs: Any
     ) -> None:
+        """Takes a ready `LingospeakAvatarConfig`, or builds one from
+        keyword arguments when `config` is omitted. Keyword arguments are
+        ignored when `config` is given."""
         super().__init__()
         self._config = config if config is not None else LingospeakAvatarConfig(**config_kwargs)
         self._room: rtc.Room | None = None
@@ -3521,9 +3582,18 @@ class AvatarWorker(
 
     @property
     def config(self) -> LingospeakAvatarConfig:
+        """The worker's config."""
         return self._config
 
     async def start(self, *, url: str | None = None, token: str | None = None) -> None:
+        """Joins the room and starts accepting the bound sender's segments,
+        publishing the avatar tracks.
+
+        `url`/`token` arguments win over the config and the `LIVEKIT_URL` /
+        `LIVEKIT_TOKEN` environment names. Raises `RuntimeError` on a
+        second call and `ValueError` when `sender_identity` is unset or no
+        url/token resolves.
+        """
         if self._started:
             raise RuntimeError("AvatarWorker.start() may only be called once")
         resolved_url = url or self._config.resolved_url()
@@ -3575,14 +3645,18 @@ class AvatarWorker(
 
         asyncio.get_running_loop().create_task(_disconnect())
 
-    async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
-        """Feeds raw PCM to the started worker. See `LingospeakVideoGenerator.push_pcm`."""
+    async def push_pcm(self, samples: PcmSamples, sample_rate: int, *, num_channels: int = 1) -> None:
+        """Feeds raw PCM to the started worker. See `LingospeakVideoGenerator.push_pcm`.
+
+        Raises `RuntimeError` before `start()`."""
         if self._generator is None:
             raise RuntimeError("AvatarWorker is not started: call start() before push_pcm")
         await self._generator.push_pcm(samples, sample_rate, num_channels=num_channels)
 
     async def flush_segment(self) -> None:
-        """Ends the current PCM reply segment. See `LingospeakVideoGenerator.flush_segment`."""
+        """Ends the current PCM reply segment. See `LingospeakVideoGenerator.flush_segment`.
+
+        Raises `RuntimeError` before `start()`."""
         if self._generator is None:
             raise RuntimeError(
                 "AvatarWorker is not started: call start() before flush_segment"
@@ -3590,13 +3664,17 @@ class AvatarWorker(
         await self._generator.flush_segment()
 
     def clear(self) -> int:
-        """Interrupts the current segment, returning heard milliseconds. See `LingospeakVideoGenerator.clear`."""
+        """Interrupts the current segment, returning heard milliseconds. See `LingospeakVideoGenerator.clear`.
+
+        Raises `RuntimeError` before `start()`."""
         if self._generator is None:
             raise RuntimeError("AvatarWorker is not started: call start() before clear")
         return self._generator.clear()
 
     def set_state(self, state: AvatarState) -> None:
-        """Sets the avatar state on the started worker. See `LingospeakVideoGenerator.set_state`."""
+        """Sets the avatar state on the started worker. See `LingospeakVideoGenerator.set_state`.
+
+        Raises `RuntimeError` before `start()`."""
         if self._generator is None:
             raise RuntimeError("AvatarWorker is not started: call start() before set_state")
         self._generator.set_state(state)
@@ -3648,9 +3726,12 @@ async def run_avatar_worker(
     *,
     url: str | None = None,
     token: str | None = None,
-    **config_kwargs,
+    **config_kwargs: Any,
 ) -> None:
-    """Runs one `AvatarWorker` until its room disconnects, then releases everything."""
+    """Runs one `AvatarWorker` until its room disconnects, then releases everything.
+
+    Keyword arguments build the config only when `config` is omitted
+    (see `AvatarWorker`)."""
     worker = AvatarWorker(config, **config_kwargs)
     await worker.start(url=url, token=token)
     try:

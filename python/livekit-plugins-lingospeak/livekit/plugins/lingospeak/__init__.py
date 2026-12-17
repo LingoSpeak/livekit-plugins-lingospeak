@@ -41,9 +41,10 @@ from .metering import (
 
 from .version import __version__
 
+# Short name for `LingospeakAvatarSession`, kept for existing imports.
 AvatarSession = LingospeakAvatarSession
 
-__all__ = [
+__all__: list[str] = [
     "AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE",
     "AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE",
     "AUDIO_STREAM_TOPIC",

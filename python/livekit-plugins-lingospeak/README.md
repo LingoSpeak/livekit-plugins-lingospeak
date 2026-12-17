@@ -134,8 +134,8 @@ any other participant are ignored. The avatar joins publish-only as
 
 | Track | Content |
 | --- | --- |
-| `avatar_video` | H264 video, 512x512 at 25 fps |
-| `avatar_audio` | Speech audio aligned to the video, at 48 kHz |
+| `avatar_video` | H264 video, 512x512 at 25 fps by default |
+| `avatar_audio` | Speech audio aligned to the video, at 48 kHz by default |
 
 > **Warning** Play the voice once. The avatar publishes the synced voice
 > itself. Do not also publish or play your agent's voice (a room audio
@@ -187,9 +187,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`worker.start()` waits until the participant named by `sender_identity`
-has joined the room, so in a single process connect that sender first (or
-run `start()` as a task), and give the sender's token data publishing so
+`worker.start()` joins the room and starts accepting streams from the
+participant named by `sender_identity`; that sender may join before or
+after `start()` returns. Give the sender's token data publishing so
 its `lk.clear_buffer` RPC and the avatar's playback RPC replies flow.
 
 The agent side streams TTS audio with the framework's
@@ -306,7 +306,6 @@ time to the avatar worker participant. The frozen contract (also in the
   cleared. A sender outside Agents must register handlers for both RPC
   methods (`register_rpc_method`) before streaming, or these notifications
   fail in the receiver and are retried.
-  cleared.
 - Customer playback: in `publish_audio=False` mode the worker sends one
   `lingospeak.playback_scheduled` RPC per speech frame to the bound
   sender only. The payload carries `segment_seq`, `frame_index`,
@@ -390,6 +389,47 @@ material to the customer, with no Agents framework on the customer side:
   aligned audio together, so A/V sync is kept.
 - Close is deterministic: runner, generator, companion program and room
   connection are released in that order, and `aclose()` is idempotent.
+
+## API
+
+Exported from `livekit.plugins.lingospeak` (the package `__all__`, plus
+`__version__`):
+
+| Name | Kind | What it is |
+| --- | --- | --- |
+| `AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE` | Constant | Stream attribute carrying the channel count (`num_channels`) |
+| `AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE` | Constant | Stream attribute carrying the sample rate (`sample_rate`) |
+| `AUDIO_STREAM_TOPIC` | Constant | Byte-stream topic, one stream per reply segment (`lk.audio_stream`) |
+| `AvatarState` | Type alias | `"idle" \| "listening" \| "thinking"` avatar states |
+| `AvatarSession` | Alias | `LingospeakAvatarSession` under its short name |
+| `AvatarWorker` | Class | Standalone avatar participant for one room, apart from any agent session |
+| `HostedLease` | Class | One hosted lease claim: identity, fencing epoch/fence, and budget expiry |
+| `HttpServiceReporter` | Class | Reports meter intervals and lease renewals to the billing service, retaining pending intervals for retry |
+| `IntervalReporter` | Protocol | Contract for reporting meter intervals and renewing leases |
+| `LeaseGuard` | Class | Tracks lease validity against a monotonic deadline and fires the stop callback once |
+| `LingospeakAvatarConfig` | Class | All avatar configuration: paths, room connection, published tracks, listening-state and hosted-metering inputs |
+| `LingospeakAvatarSession` | Class | In-process avatar session: joins the agent's room as its own participant and publishes the avatar tracks |
+| `LingospeakVideoGenerator` | Class | Push speech audio or raw PCM in, iterate synchronized video and audio frames out |
+| `MeterInterval` | Class | One metered usage interval envelope |
+| `MeteringSession` | Class | Owns the interval accumulator, the reporter task, and the renewal watchdog |
+| `PlaybackFinishedEvent` | Event | A segment ended: `playback_position` seconds and `interrupted` |
+| `PlaybackScheduledEvent` | Class | One-frame customer-playback schedule: `play_at_ms`, `segment_seq`, `frame_index`, `sample_rate`, `samples_per_frame` |
+| `PlaybackStartedEvent` | Event | A segment's first frame played |
+| `RPC_CLEAR_BUFFER` | Constant | Interruption RPC name (`lk.clear_buffer`) |
+| `RPC_PLAYBACK_FINISHED` | Constant | Segment-finished RPC name (`lk.playback_finished`) |
+| `RPC_PLAYBACK_SCHEDULED` | Constant | Per-frame schedule RPC name (`lingospeak.playback_scheduled`) |
+| `RPC_PLAYBACK_STARTED` | Constant | Segment-started RPC name (`lk.playback_started`) |
+| `RPC_SET_STATE` | Constant | Listening-state RPC name (`lingospeak.set_state`) |
+| `NullReporter` | Class | Reporter that acknowledges every interval and never renews |
+| `ReportOutcome` | Class | One report attempt's outcome: `ack`, `retry`, or `stop`, plus any returned lease |
+| `StopReason` | Enum | Why hosted metering stopped |
+| `run_avatar_worker` | Function | Runs one `AvatarWorker` until its room disconnects, then releases everything |
+| `__version__` | Constant | Package version string |
+
+Also exported, from their submodules: `LeaseRejected`, `IntervalAccumulator`,
+`METER_ENVELOPE_V2`, `USER_AGENT`, `path_digest` and `sha256_digest` from
+`livekit.plugins.lingospeak.metering`, and `PcmSamples` (the accepted
+`push_pcm` buffer types) from `livekit.plugins.lingospeak.avatar`.
 
 ## Companion renderer program
 
