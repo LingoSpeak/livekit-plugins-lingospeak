@@ -20,7 +20,7 @@ import logging
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -49,12 +49,13 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
-METER_ENVELOPE_V2 = 2
+METER_ENVELOPE_V2: int = 2
 
-USER_AGENT = f"livekit-plugins-lingospeak/{_PACKAGE_VERSION} (+https://lingospeak.ai)"
+USER_AGENT: str = f"livekit-plugins-lingospeak/{_PACKAGE_VERSION} (+https://lingospeak.ai)"
 
 
 class StopReason(str, Enum):
+    """Why hosted metering stopped (or was asked to stop)."""
     EXPIRED = "expired"
     REVOKED = "revoked"
     STALE_FENCE = "stale_fence"
@@ -341,13 +342,19 @@ class LeaseRejected(Exception):
     """Raised when the service refuses a lease renewal with a stop status."""
 
     def __init__(self, reason: StopReason | str = StopReason.STOPPED, message: str | None = None) -> None:
+        """`reason` (a `StopReason` or a string form) is coerced to a
+        `StopReason` and kept on `.reason`; `message` defaults to the
+        reason's value."""
         resolved = _to_stop_reason(reason)
-        self.reason = resolved
+        self.reason: StopReason = resolved
         super().__init__(message if message is not None else resolved.value)
 
 
 @dataclasses.dataclass(frozen=True)
 class HostedLease:
+    """One hosted lease claim: identity, fencing epoch/fence, and budget
+    expiry fields. Frozen; build renewals with `dataclasses.replace`."""
+
     lease_id: str
     epoch: int
     fence: int
@@ -361,7 +368,7 @@ class HostedLease:
     correlation_id: str = ""
 
     @classmethod
-    def from_dict(cls, data: Mapping) -> HostedLease:
+    def from_dict(cls, data: Mapping[str, Any]) -> HostedLease:
         """Build a lease from a mapping. Unknown keys are ignored.
 
         Required fields are lease_id as a non-empty string and epoch and
@@ -401,10 +408,18 @@ class LeaseGuard:
         lease: HostedLease | None = None,
         *,
         enabled: bool = False,
-        clock=time.monotonic,
-        wall=time.time,
-        on_stop=None,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        on_stop: Callable[[StopReason], None] | None = None,
     ) -> None:
+        """Tracks `lease` validity against a monotonic deadline derived
+        from its budget fields; inert unless `enabled`.
+
+        `clock`/`wall` return monotonic/wall-clock seconds. `on_stop`
+        fires once, with the `StopReason`, when the lease first stops
+        (see `check` and `stop`); callback exceptions are logged, not
+        raised.
+        """
         self.lease = lease
         self.enabled = bool(enabled)
         self.clock = clock
@@ -435,6 +450,7 @@ class LeaseGuard:
 
     @property
     def deadline(self) -> float | None:
+        """The monotonic deadline, or `None` when metering is disabled."""
         if not self.enabled:
             return None
         return self._deadline
@@ -469,6 +485,11 @@ class LeaseGuard:
             log.warning("hosted lease stop callback failed reason=%s", reason.value)
 
     def check(self) -> bool:
+        """Returns whether the lease is valid right now.
+
+        On the first transition to invalid, records the stop reason
+        (`NO_LEASE` with no lease, otherwise `EXPIRED`) and fires
+        `on_stop` once; later calls just return `False`."""
         if self.is_valid():
             return True
         if self.stop_reason is not None:
@@ -479,6 +500,9 @@ class LeaseGuard:
         return False
 
     def stop(self, reason: StopReason | str) -> bool:
+        """Stops the guard with `reason` (a `StopReason` or string form,
+        coerced). Returns `True` only for the first stop, which fires
+        `on_stop`; later calls return `False` and change nothing."""
         if self.stop_reason is not None:
             return False
         resolved = _to_stop_reason(reason)
@@ -487,6 +511,15 @@ class LeaseGuard:
         return True
 
     def accept_renewal(self, new_lease: HostedLease) -> bool:
+        """Adopts `new_lease` when it continues this lease with an
+        advanced budget, returning whether it was adopted.
+
+        A disabled guard returns `True` without adopting. Otherwise the lease id and
+        epoch must match, the fence must not go backwards, and the
+        budget must advance: a later expiry than the current one, or,
+        when neither lease has an expiry, a larger fence. A renewal
+        with no correlation id inherits the current lease's. A stopped
+        or expired guard adopts nothing."""
         if not self.enabled:
             return True
         if self.stop_reason is not None:
@@ -530,6 +563,8 @@ class LeaseGuard:
         return True
 
     def remaining_s(self) -> float | None:
+        """Seconds until the deadline, never below 0; `None` when
+        metering is disabled."""
         if not self.enabled:
             return None
         if self._deadline is None:
@@ -567,6 +602,10 @@ def path_digest(path: str | Path) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class MeterInterval:
+    """One metered usage interval envelope: v1 fields, plus v2 run
+    identity fields when the resolved envelope version is 2 or more
+    (see `resolved_envelope_version`)."""
+
     lease_id: str = ""
     epoch: int = 0
     fence: int = 0
@@ -599,13 +638,17 @@ class MeterInterval:
         )
 
     def resolved_envelope_version(self) -> int:
+        """The `envelope_version` when it is an integer of at least 2,
+        else 2 when any v2 identity field is set, else 1."""
         if _is_int(self.envelope_version) and self.envelope_version >= METER_ENVELOPE_V2:
             return int(self.envelope_version)
         if self._v2_identity_present():
             return METER_ENVELOPE_V2
         return 1
 
-    def envelope(self) -> dict:
+    def envelope(self) -> dict[str, Any]:
+        """The wire envelope mapping: v1 fields always, v2 identity
+        fields only when the resolved version is 2 or more."""
         data = {
             "lease_id": self.lease_id,
             "epoch": self.epoch,
@@ -638,7 +681,7 @@ class MeterInterval:
         return data
 
     @classmethod
-    def from_dict(cls, data: Mapping) -> MeterInterval:
+    def from_dict(cls, data: Mapping[str, Any]) -> MeterInterval:
         """Build an interval from a v1 or v2 envelope mapping.
 
         Unknown keys are ignored. A pre-v2 envelope (no v2 keys) parses
@@ -704,12 +747,18 @@ class MeterInterval:
         )
 
     def payload_hash(self) -> str:
+        """SHA-256 hex digest of the canonical JSON envelope (no
+        `sha256:` prefix)."""
         canonical = json.dumps(self.envelope(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 @dataclasses.dataclass
 class ReportOutcome:
+    """One report attempt's outcome: `status` is `ack`, `retry` or
+    `stop`; `reason` carries the stop reason's value on `stop`; `lease`
+    carries any lease returned with an `ack`."""
+
     status: str
     reason: str = ""
     lease: HostedLease | None = None
@@ -725,6 +774,10 @@ class IntervalReporter(Protocol):
     """
 
     async def report(self, interval: MeterInterval) -> ReportOutcome:
+        """Sends one interval and returns its outcome (`ack`, `retry`
+        or `stop`). A `retry` outcome means the identical envelope is
+        retained and resent on the next report or drain, never
+        duplicated."""
         ...
 
     async def renew(
@@ -733,8 +786,11 @@ class IntervalReporter(Protocol):
         *,
         expected_expires_at_ms: int | None = None,
         remaining_s: float | None = None,
-        clock=None,
+        clock: Callable[[], float] | None = None,
     ) -> HostedLease | None:
+        """Returns an advanced lease, or `None` when no renewal is
+        available yet. Implementations may raise `LeaseRejected` on a
+        stop answer."""
         ...
 
 
@@ -742,6 +798,7 @@ class NullReporter:
     """Reporter that accepts everything and never renews."""
 
     async def report(self, interval: MeterInterval) -> ReportOutcome:
+        """Always returns an `ack` outcome without sending anything."""
         return ReportOutcome(status="ack")
 
     async def renew(
@@ -750,8 +807,9 @@ class NullReporter:
         *,
         expected_expires_at_ms: int | None = None,
         remaining_s: float | None = None,
-        clock=None,
+        clock: Callable[[], float] | None = None,
     ) -> HostedLease | None:
+        """Always returns `None`."""
         return None
 
 
@@ -779,9 +837,13 @@ class HttpServiceReporter:
         timeout_s: float = 5.0,
         max_attempts: int = 3,
         backoff_s: float = 0.25,
-        transport=None,
+        transport: Callable[
+            [str, str, dict[str, str], bytes, float],
+            tuple[int, bytes] | Awaitable[tuple[int, bytes]],
+        ]
+        | None = None,
         pending_max: int = 240,
-        sleep=None,
+        sleep: Callable[[float], Awaitable[None] | None] | None = None,
         report_key: str | None = None,
     ) -> None:
         self.base_url = _validate_service_base_url(base_url)
@@ -813,6 +875,7 @@ class HttpServiceReporter:
 
     @property
     def pending_count(self) -> int:
+        """Intervals retained for retry."""
         return len(self._pending)
 
     def _signature_header(self, body: bytes) -> str | None:
@@ -946,6 +1009,12 @@ class HttpServiceReporter:
         return ReportOutcome(status="ack", lease=last_lease)
 
     async def report(self, interval: MeterInterval) -> ReportOutcome:
+        """Queues `interval` and drains the pending queue in order.
+
+        Returns the drain outcome (`ack`, `retry` or `stop`). When
+        `pending_max` intervals are already retained, the interval is
+        not queued and a `stop` outcome is returned instead of dropping
+        any retained interval."""
         async with self._lock:
             if len(self._pending) >= self.pending_max:
                 self.dropped += 1
@@ -960,6 +1029,8 @@ class HttpServiceReporter:
             return await self._drain_locked(attempts_per_interval=self.max_attempts)
 
     async def drain(self) -> ReportOutcome:
+        """Retries every retained interval once, in order. Returns an
+        `ack` outcome immediately when nothing is pending."""
         async with self._lock:
             if not self._pending:
                 return ReportOutcome(status="ack")
@@ -971,8 +1042,18 @@ class HttpServiceReporter:
         *,
         expected_expires_at_ms: int | None = None,
         remaining_s: float | None = None,
-        clock=None,
+        clock: Callable[[], float] | None = None,
     ) -> HostedLease | None:
+        """Asks the service to renew `lease` beyond
+        `expected_expires_at_ms` (falling back to the lease's own expiry).
+
+        Raises `LeaseRejected` when no expected expiry is known, when
+        the service answers with a stop status, or when an identical
+        request already produced a stop. Returns the advanced lease
+        (or the cached result of an identical request), or `None` when
+        the service did not answer with an advancing lease within the
+        attempt/budget limits (`remaining_s` caps the total budget
+        when given)."""
         expected = expected_expires_at_ms
         if expected is None:
             expected = getattr(lease, "expires_at_unix_ms", None)
@@ -1151,15 +1232,17 @@ class IntervalAccumulator:
         *,
         frame_s: float = 0.04,
         report_interval_s: float = 5.0,
-        clock=time.monotonic,
-        wall=time.time,
-        emit,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        emit: Callable[[MeterInterval], None],
         run_id: str = "",
         run_digest: str = "",
         scenario_digest: str = "",
         helper_digest: str = "",
         avatar_digest: str = "",
     ) -> None:
+        """Accumulates `frame_s` seconds per recorded frame into pending
+        counters, handing each flushed `MeterInterval` to `emit`."""
         self.guard = guard
         self.frame_s = float(frame_s)
         self.report_interval_s = float(report_interval_s)
@@ -1186,29 +1269,41 @@ class IntervalAccumulator:
 
     @property
     def total_served_s(self) -> float:
+        """Cumulative served seconds across all flushes."""
         return self._total_served_s
 
     @property
     def total_speaking_s(self) -> float:
+        """Cumulative speaking seconds across all flushes."""
         return self._total_speaking_s
 
     @property
     def pending_served_s(self) -> float:
+        """Served seconds not yet flushed into an interval."""
         return self._served_s
 
     @property
     def pending_speaking_s(self) -> float:
+        """Speaking seconds not yet flushed into an interval."""
         return self._speaking_s
 
     @property
     def served_s(self) -> float:
+        """Alias of `pending_served_s` (the same counter)."""
         return self._served_s
 
     @property
     def speaking_s(self) -> float:
+        """Alias of `pending_speaking_s` (the same counter)."""
         return self._speaking_s
 
     def record_frame(self, *, speech: bool, idle: bool) -> bool:
+        """Records one frame; returns `False` (recording nothing) when
+        the guard rejects it.
+
+        Adds `frame_s` to served time, and to speaking time only for a
+        speech frame that is not idle. Flushes a non-final interval
+        when pending served time reaches `report_interval_s`."""
         if not self.guard.check():
             return False
         self._served_s += self.frame_s
@@ -1223,6 +1318,9 @@ class IntervalAccumulator:
         return True
 
     def flush(self, *, final: bool = False) -> MeterInterval | None:
+        """Emits and returns the pending interval, or `None` when
+        nothing is pending or no lease is set. Emitting clears the
+        pending counters; `final` marks the interval final."""
         if self._served_s <= 0:
             return None
         lease = self.guard.lease
@@ -1286,16 +1384,16 @@ class MeteringSession:
     def __init__(
         self,
         guard: LeaseGuard,
-        reporter,
+        reporter: IntervalReporter,
         *,
         report_interval_s: float = 5.0,
         frame_s: float = 0.04,
-        clock=None,
-        wall=None,
+        clock: Callable[[], float] | None = None,
+        wall: Callable[[], float] | None = None,
         poll_s: float = 0.05,
         renew_before_s: float = 3.0,
         drain_timeout_s: float = 5.0,
-        on_stop=None,
+        on_stop: Callable[[StopReason], None] | None = None,
         queue_max: int = 240,
         run_id: str = "",
         run_digest: str = "",
@@ -1303,6 +1401,13 @@ class MeteringSession:
         helper_digest: str = "",
         avatar_digest: str = "",
     ) -> None:
+        """Owns an `IntervalAccumulator` feeding `reporter` through a
+        bounded queue (`queue_max` intervals).
+
+        `clock`/`wall` default to the guard's. `on_stop(reason)`, when
+        given, runs after the guard's own stop callback; stop callback
+        exceptions are logged, not raised. Raises `ValueError` when
+        `queue_max` is below 1."""
         if int(queue_max) < 1:
             raise ValueError("hosted metering queue_max must be at least 1")
         self._queue_max = int(queue_max)
@@ -1344,10 +1449,13 @@ class MeteringSession:
 
     @property
     def enabled(self) -> bool:
+        """Whether metering is on (the guard's `enabled`)."""
         return bool(self.guard.enabled)
 
     @property
-    def stats(self) -> dict:
+    def stats(self) -> dict[str, int]:
+        """Counters: intervals emitted, acked and dropped, plus
+        `reporter_dropped` when the reporter exposes a dropped count."""
         stats = {
             "intervals_emitted": self._intervals_emitted,
             "intervals_acked": self._intervals_acked,
@@ -1360,6 +1468,7 @@ class MeteringSession:
 
     @property
     def pending_count(self) -> int:
+        """Intervals queued here plus intervals retained by the reporter."""
         queued = self._queue.qsize() if self._queue is not None else 0
         return queued + _pending_count_of(self.reporter)
 
@@ -1380,11 +1489,15 @@ class MeteringSession:
             self.guard.stop(StopReason.STOPPED)
 
     def record_frame(self, *, speech: bool, idle: bool) -> bool:
+        """Records one frame via the accumulator. When metering is
+        disabled this records nothing and returns `True`."""
         if not self.enabled:
             return True
         return self.accumulator.record_frame(speech=speech, idle=idle)
 
     def flush(self, *, final: bool = False) -> MeterInterval | None:
+        """Flushes the accumulator; `None` when metering is disabled
+        or nothing is pending."""
         if not self.enabled:
             return None
         return self.accumulator.flush(final=final)
@@ -1412,6 +1525,8 @@ class MeteringSession:
         self.guard.on_stop = chained
 
     async def start(self) -> None:
+        """Starts the reporter and renewal watchdog tasks. A no-op when
+        disabled or already started."""
         if self._started or not self.enabled:
             return
         self._started = True
@@ -1564,6 +1679,9 @@ class MeteringSession:
             await asyncio.sleep(self._poll_s)
 
     async def aclose(self, *, final: bool = True) -> None:
+        """When enabled, flushes the final interval (unless
+        `final=False`), drains the reporter within the drain timeout,
+        and stops both tasks. Safe to call more than once."""
         if self._closed:
             return
         self._closed = True
