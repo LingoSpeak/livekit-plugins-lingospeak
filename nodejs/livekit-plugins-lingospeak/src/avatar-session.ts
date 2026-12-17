@@ -23,7 +23,11 @@ import {
   type PcmSamples,
 } from "./pcm.js";
 import { RPC_SET_STATE, type AvatarState } from "./constants.js";
-import { registerPlaybackRpcHandlers } from "./playback-rpc.js";
+import {
+  registerPlaybackRpcHandlers,
+  type PlaybackRpcTarget,
+  type PlaybackScheduledPayload,
+} from "./playback-rpc.js";
 
 /**
  * Default avatar-worker participant identity. Matches the Python worker's
@@ -147,6 +151,17 @@ export interface LingospeakAvatarSessionOptions {
    * dropped, like the Python generator. `0` disables the cap.
    */
   maxSegmentSeconds?: number;
+  /**
+   * Customer-playback sink: called with each accepted
+   * `lingospeak.playback_scheduled` payload from the destination
+   * worker, in wire order. `playAtMs` is the absolute epoch time to
+   * play that frame's samples, `samplesPerFrame` the slice length at
+   * `sampleRate`. When omitted the scheduled handler still registers
+   * and validates, and accepted payloads are dropped. Callback
+   * exceptions are caught, logged at warning and dropped (ordering
+   * already advanced), mirroring the Python sender.
+   */
+  onPlaybackScheduled?: (event: PlaybackScheduledPayload) => void;
 }
 
 /**
@@ -176,6 +191,14 @@ export interface LingospeakAvatarSessionOptions {
  *   `lk.playback_started` / `lk.playback_finished` handlers directly
  *   on each room. Without that, a same-process rejoin streams audio
  *   but never receives playback events.
+ * - `createAudioOutput` registers the `lingospeak.playback_scheduled`
+ *   handler on each room too, against a composite target that
+ *   forwards started and finished to the output and accepted
+ *   schedules to the `onPlaybackScheduled` option when present.
+ *   Scheduling is receive-only here: nothing in this path touches
+ *   the segment queue or the stream writer. Creating a replacement
+ *   output clears every previous output's scheduled registration,
+ *   as do `detachFromAgentSession()` and `aclose()`.
  */
 export class LingospeakAvatarSession extends AvatarSession {
   readonly #destinationIdentity: string;
@@ -186,6 +209,7 @@ export class LingospeakAvatarSession extends AvatarSession {
   readonly #maxSegmentSeconds: number;
   #segmentPushedFrames = 0;
   #presetRoom: Room | null = null;
+  readonly #onPlaybackScheduled: ((event: PlaybackScheduledPayload) => void) | null;
   #agentSession: AgentSession | null = null;
   #audioOutput: DataStreamAudioOutput | null = null;
   #started = false;
@@ -206,6 +230,7 @@ export class LingospeakAvatarSession extends AvatarSession {
     DataStreamAudioOutput,
     (event: PlaybackFinishedEvent) => void
   >();
+  readonly #scheduledClearers = new Map<DataStreamAudioOutput, () => void>();
   #senderRoom: Room | null = null;
   #senderAttached = false;
   #wiredAgentSession: AgentSession | null = null;
@@ -247,6 +272,7 @@ export class LingospeakAvatarSession extends AvatarSession {
       );
     }
     this.#maxSegmentSeconds = maxSegmentSeconds;
+    this.#onPlaybackScheduled = options.onPlaybackScheduled ?? null;
   }
 
   override get avatarIdentity(): string {
@@ -297,9 +323,18 @@ export class LingospeakAvatarSession extends AvatarSession {
       waitRemoteTrack: this.#waitRemoteTrack ?? undefined,
       waitPlaybackStart: this.#waitPlaybackStart,
     });
-    registerPlaybackRpcHandlers(
+    this.#clearScheduledOutputs();
+    const scheduledCallback: {
+      current: ((event: PlaybackScheduledPayload) => void) | null;
+    } = { current: this.#onPlaybackScheduled };
+    const target: PlaybackRpcTarget = {
+      onPlaybackStarted: (createdAt) => output.onPlaybackStarted(createdAt),
+      onPlaybackFinished: (event) => output.onPlaybackFinished(event),
+      onPlaybackScheduled: (event) => scheduledCallback.current?.(event),
+    };
+    const clearScheduled = registerPlaybackRpcHandlers(
       room,
-      output,
+      target,
       this.#destinationIdentity,
       this.#waitPlaybackStart,
       () => pushedDurationSeconds(output),
@@ -312,6 +347,10 @@ export class LingospeakAvatarSession extends AvatarSession {
         }
       },
     );
+    this.#scheduledClearers.set(output, () => {
+      scheduledCallback.current = null;
+      clearScheduled();
+    });
     const onPlaybackFinished = (event: PlaybackFinishedEvent): void => {
       if (output !== this.#audioOutput) {
         return;
@@ -670,14 +709,34 @@ export class LingospeakAvatarSession extends AvatarSession {
    * new room sends its state afresh; `setState()` throws not-started
    * again meanwhile. After `start()` only the wiring is removed;
    * manual `setState()` keeps working against the start room,
-   * mirroring the Python session.
+   * mirroring the Python session. In both modes detach also clears
+   * every created output's scheduled callback and registration
+   * (mirroring the Python sender output clearing), so schedules
+   * addressed to this session afterwards reject.
    */
   detachFromAgentSession(): void {
     this.#unwireAgentStateEvents();
+    this.#clearScheduledOutputs();
     if (this.#senderAttached) {
       this.#senderAttached = false;
       this.#senderRoom = null;
       this.#resetSenderStates();
+    }
+  }
+
+  /**
+   * Clears the scheduled callback and registration of every output
+   * this session created, mirroring the Python `_clear_sender_output`:
+   * the callback is dropped, the scheduled RPC method is
+   * unregistered, late room connects cannot re-register, and later
+   * invokes of a captured handler reject. Called on detach,
+   * `aclose()`, and when `createAudioOutput` replaces earlier outputs.
+   */
+  #clearScheduledOutputs(): void {
+    const clearers = [...this.#scheduledClearers.values()];
+    this.#scheduledClearers.clear();
+    for (const clearScheduled of clearers) {
+      clearScheduled();
     }
   }
 
@@ -1137,6 +1196,7 @@ export class LingospeakAvatarSession extends AvatarSession {
       finishedOutput.off("playbackFinished", handler);
     }
     this.#playbackFinishedHandlers.clear();
+    this.#clearScheduledOutputs();
     // Detach only if the session still points at our output; user code may
     // have replaced it, and that replacement is not ours to clear.
     if (

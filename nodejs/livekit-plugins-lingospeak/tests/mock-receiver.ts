@@ -205,6 +205,10 @@ export class FakeLocalParticipant {
   registerRpcMethod(method: string, handler: RpcHandlerLike): void {
     this.rpcHandlers.set(method, handler);
   }
+
+  unregisterRpcMethod(method: string): void {
+    this.rpcHandlers.delete(method);
+  }
 }
 
 export interface RpcCall {

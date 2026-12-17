@@ -6,21 +6,32 @@
  * room never dispatches to an earlier output).
  */
 import type { PlaybackFinishedEvent } from "@livekit/agents";
+import { RoomEvent, type Room } from "@livekit/rtc-node";
+import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
+import { RPC_PLAYBACK_SCHEDULED } from "../src/constants.js";
+import { MAX_SCHEDULE_PAYLOAD_BYTES as INDEX_MAX_SCHEDULE_PAYLOAD_BYTES } from "../src/index.js";
+import { nextTick } from "./mock-receiver.js";
 import {
   MAX_PLAYBACK_POSITION_SECONDS,
+  MAX_SCHEDULE_PAYLOAD_BYTES,
   MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH,
   createPlaybackFinishedHandler,
+  createPlaybackScheduledHandler,
   createPlaybackStartedHandler,
+  registerPlaybackRpcHandlers,
   parsePlaybackFinishedPayload,
+  parsePlaybackScheduledPayload,
   type PlaybackFinishedPayload,
   type PlaybackRpcHandler,
   type PlaybackRpcTarget,
+  type PlaybackScheduledPayload,
 } from "../src/playback-rpc.js";
 
 class RecordingTarget implements PlaybackRpcTarget {
   readonly startedAt: number[] = [];
   readonly finished: PlaybackFinishedPayload[] = [];
+  readonly scheduled: PlaybackScheduledPayload[] = [];
 
   onPlaybackStarted(createdAt: number): void {
     this.startedAt.push(createdAt);
@@ -29,6 +40,22 @@ class RecordingTarget implements PlaybackRpcTarget {
   onPlaybackFinished(options: PlaybackFinishedEvent): void {
     this.finished.push({ ...options } as PlaybackFinishedPayload);
   }
+
+  onPlaybackScheduled(event: PlaybackScheduledPayload): void {
+    this.scheduled.push({ ...event });
+  }
+}
+
+const SCHEDULED_VALID = {
+  segment_seq: 3,
+  frame_index: 7,
+  play_at_ms: 1790000000120,
+  sample_rate: 24000,
+  samples_per_frame: 960,
+};
+
+function scheduledPayload(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({ ...SCHEDULED_VALID, ...overrides });
 }
 
 const RECEIVED_MS = 1111;
@@ -524,5 +551,348 @@ describe("playback RPC handlers", () => {
     expect(first.finished).toHaveLength(1);
     expect(second.finished[0]!.playbackPosition).toBe(1.2);
     expect(first.finished[0]!.playbackPosition).toBe(1.2);
+  });
+});
+
+describe("parsePlaybackScheduledPayload", () => {
+  it("parses the exact five-key snake_case payload and stamps receipt times from local clocks", () => {
+    expect(
+      parsePlaybackScheduledPayload(
+        scheduledPayload(),
+        () => 1700000001000,
+        () => 42.5,
+      ),
+    ).toEqual({
+      playAtMs: 1790000000120,
+      segmentSeq: 3,
+      frameIndex: 7,
+      sampleRate: 24000,
+      samplesPerFrame: 960,
+      receivedAtMs: 1700000001000,
+      monotonicMs: 42.5,
+    });
+  });
+
+  it("accepts a payload of exactly 4096 bytes and rejects one byte more", () => {
+    const valid = scheduledPayload();
+    const atCap = valid + " ".repeat(MAX_SCHEDULE_PAYLOAD_BYTES - Buffer.byteLength(valid));
+    expect(Buffer.byteLength(atCap)).toBe(MAX_SCHEDULE_PAYLOAD_BYTES);
+    expect(parsePlaybackScheduledPayload(atCap, ...fixedClocks)).not.toBeNull();
+    expect(parsePlaybackScheduledPayload(`${atCap} `, ...fixedClocks)).toBeNull();
+  });
+
+  it("returns null for malformed, mistyped, out-of-bound and oversized payloads, mirroring the Python sender", () => {
+    const missing = { ...SCHEDULED_VALID } as Record<string, unknown>;
+    delete missing.play_at_ms;
+    const valid = scheduledPayload();
+    const cases: string[] = [
+      "not json",
+      "[1,2]",
+      "null",
+      "7",
+      JSON.stringify(missing),
+      scheduledPayload({ play_at_ms: true }),
+      scheduledPayload({ play_at_ms: 1.5 }),
+      scheduledPayload({ play_at_ms: -1 }),
+      scheduledPayload({ play_at_ms: 2 ** 53 }),
+      '{"segment_seq":3,"frame_index":7,"play_at_ms":1e400,"sample_rate":24000,"samples_per_frame":960}',
+      scheduledPayload({ sample_rate: 999 }),
+      scheduledPayload({ sample_rate: 384001 }),
+      scheduledPayload({ sample_rate: "24000" }),
+      scheduledPayload({ samples_per_frame: 0 }),
+      scheduledPayload({ samples_per_frame: 24001 }),
+      scheduledPayload({ segment_seq: -1 }),
+      scheduledPayload({ segment_seq: 2 ** 63 }),
+      scheduledPayload({ frame_index: -1 }),
+      scheduledPayload({ frame_index: 1.5 }),
+      scheduledPayload({ frame_index: 2 ** 63 }),
+      scheduledPayload({ extra_key: 1 }),
+      scheduledPayload({ received_at_ms: 1, monotonic_ms: 1 }),
+      JSON.stringify({
+        segmentSeq: 3,
+        frameIndex: 7,
+        playAtMs: 1790000000120,
+        sampleRate: 24000,
+        samplesPerFrame: 960,
+      }),
+      "x".repeat(5000),
+      `${valid}${" ".repeat(5000)}`,
+      "é".repeat(3000),
+      '{"segment_seq":3,"frame_index":3.0,"play_at_ms":1790000000120,"sample_rate":24000,"samples_per_frame":960}',
+      '{"segment_seq":3,"frame_index":7,"play_at_ms":1790000000120,"sample_rate":24e3,"samples_per_frame":960}',
+      '{"segment_seq":3,"frame_index":7,"play_at_ms":1790000000120.0,"sample_rate":24000,"samples_per_frame":960}',
+      '{"segment_seq":9007199254740992,"frame_index":7,"play_at_ms":1790000000120,"sample_rate":24000,"samples_per_frame":960}',
+      '{"segment_seq":9007199254740993,"frame_index":7,"play_at_ms":1790000000120,"sample_rate":24000,"samples_per_frame":960}',
+      '{"segment_seq":3,"frame_index":9007199254740993,"play_at_ms":1790000000120,"sample_rate":24000,"samples_per_frame":960}',
+      '{"segment_seq":3,"frame_index":7,"play_at_ms":9007199254740992,"sample_rate":24000,"samples_per_frame":960}',
+    ];
+    for (const payload of cases) {
+      expect(parsePlaybackScheduledPayload(payload, ...fixedClocks), payload.slice(0, 60)).toBeNull();
+    }
+    expect(parsePlaybackScheduledPayload(valid, ...fixedClocks)).not.toBeNull();
+  });
+});
+
+describe("playback scheduled handler", () => {
+  it("forwards valid payloads, rejects other callers without advancing ordering, and returns ok", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar", ...fixedClocks);
+
+    await expect(
+      handler({ callerIdentity: "someone-else", payload: scheduledPayload() }),
+    ).resolves.toBe("reject");
+    expect(target.scheduled).toEqual([]);
+
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("ok");
+    expect(target.scheduled).toEqual([
+      {
+        playAtMs: 1790000000120,
+        segmentSeq: 3,
+        frameIndex: 7,
+        sampleRate: 24000,
+        samplesPerFrame: 960,
+        receivedAtMs: RECEIVED_MS,
+        monotonicMs: MONOTONIC_MS,
+      },
+    ]);
+  });
+
+  it("rejects out-of-order schedules without state change, mirroring the Python sequence", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar");
+    const handle = (segmentSeq: number, frameIndex: number, playAtMs: number) =>
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ segment_seq: segmentSeq, frame_index: frameIndex, play_at_ms: playAtMs }),
+      });
+
+    await expect(handle(3, 7, 1000)).resolves.toBe("ok");
+    await expect(handle(3, 7, 1040)).resolves.toBe("reject");
+    await expect(handle(3, 6, 1080)).resolves.toBe("reject");
+    await expect(handle(3, 8, 999)).resolves.toBe("reject");
+    await expect(handle(2, 0, 2000)).resolves.toBe("reject");
+    await expect(handle(4, 0, 2000)).resolves.toBe("ok");
+    expect(target.scheduled.map((e) => [e.segmentSeq, e.frameIndex, e.playAtMs])).toEqual([
+      [3, 7, 1000],
+      [4, 0, 2000],
+    ]);
+  });
+
+  it("accepts a past-due schedule unchanged: a late chunk forwards for immediate playback downstream", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar", ...fixedClocks);
+
+    // The receipt clock (1111) is already past play_at_ms (1000): the
+    // schedule is forwarded with its original play time, not rejected
+    // and not clamped up to the receipt time.
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ frame_index: 7, play_at_ms: 1000 }),
+      }),
+    ).resolves.toBe("ok");
+    expect(target.scheduled).toEqual([
+      {
+        playAtMs: 1000,
+        segmentSeq: 3,
+        frameIndex: 7,
+        sampleRate: 24000,
+        samplesPerFrame: 960,
+        receivedAtMs: RECEIVED_MS,
+        monotonicMs: MONOTONIC_MS,
+      },
+    ]);
+    // An equal play time on the next frame still holds ordering
+    // (play_at_ms never decreases; equal is not a decrease), so a
+    // past-due chunk does not wedge its successors.
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ frame_index: 8, play_at_ms: 1000 }),
+      }),
+    ).resolves.toBe("ok");
+    expect(target.scheduled).toHaveLength(2);
+  });
+
+  it("rejects an exact redelivery of an accepted schedule: the callback fires exactly once", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar", ...fixedClocks);
+    const payload = scheduledPayload();
+
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload }),
+    ).resolves.toBe("ok");
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload }),
+    ).resolves.toBe("reject");
+    expect(target.scheduled).toHaveLength(1);
+  });
+
+  it("a parse reject does not advance ordering: the next valid payload is accepted", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar");
+
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ play_at_ms: 2 ** 53 }),
+
+      }),
+    ).resolves.toBe("reject");
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("ok");
+    expect(target.scheduled).toHaveLength(1);
+  });
+
+  it("a throwing callback is caught, returns ok, and still consumes the event (ordering advanced), matching Python", async () => {
+    const received: PlaybackScheduledPayload[] = [];
+    let calls = 0;
+    const target: PlaybackRpcTarget = {
+      onPlaybackStarted: () => undefined,
+      onPlaybackFinished: () => undefined,
+      onPlaybackScheduled: (event) => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("sink unavailable");
+        }
+        received.push(event);
+      },
+    };
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar");
+
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ frame_index: 7, play_at_ms: 1000 }),
+      }),
+    ).resolves.toBe("ok");
+    expect(calls).toBe(1);
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ frame_index: 8, play_at_ms: 1040 }),
+      }),
+    ).resolves.toBe("ok");
+    expect(received.map((e) => e.frameIndex)).toEqual([8]);
+  });
+
+  it("returns ok and advances ordering when the target has no onPlaybackScheduled", async () => {
+    const target: PlaybackRpcTarget = {
+      onPlaybackStarted: () => undefined,
+      onPlaybackFinished: () => undefined,
+    };
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar");
+
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("ok");
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("reject");
+  });
+
+  it("accepts the largest safe integer segment_seq (2**53 - 1) in raw text", () => {
+    const payload =
+      '{"segment_seq":9007199254740991,"frame_index":7,"play_at_ms":9007199254740991,"sample_rate":24000,"samples_per_frame":960}';
+    expect(parsePlaybackScheduledPayload(payload, ...fixedClocks)).toMatchObject({
+      segmentSeq: 9007199254740991,
+      playAtMs: 9007199254740991,
+    });
+  });
+
+  it("null invocation data rejects instead of throwing, with no state change", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar");
+
+    await expect(
+      handler(null as unknown as Parameters<typeof handler>[0]),
+    ).resolves.toBe("reject");
+    expect(target.scheduled).toEqual([]);
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("ok");
+    expect(target.scheduled).toHaveLength(1);
+  });
+
+  it("re-exports MAX_SCHEDULE_PAYLOAD_BYTES from the package entry point", () => {
+    expect(INDEX_MAX_SCHEDULE_PAYLOAD_BYTES).toBe(4096);
+    expect(INDEX_MAX_SCHEDULE_PAYLOAD_BYTES).toBe(MAX_SCHEDULE_PAYLOAD_BYTES);
+  });
+});
+
+describe("registerPlaybackRpcHandlers lifecycle", () => {
+  class FakeRegisterRoom extends EventEmitter {
+    isConnected = false;
+    readonly handlers = new Map<string, PlaybackRpcHandler>();
+    registerCalls: string[] = [];
+    readonly localParticipant = {
+      registerRpcMethod: (method: string, handler: PlaybackRpcHandler): void => {
+        this.registerCalls.push(method);
+        this.handlers.set(method, handler);
+      },
+      unregisterRpcMethod: (method: string): void => {
+        this.handlers.delete(method);
+      },
+    };
+  }
+
+  it("clearing unregisters scheduled, rejects later invokes, and blocks late-connect re-registration", async () => {
+    const target = new RecordingTarget();
+    const room = new FakeRegisterRoom();
+    const clear = registerPlaybackRpcHandlers(
+      room as unknown as Room,
+      target,
+      "lingospeak-avatar",
+      true,
+    );
+    await nextTick();
+
+    const handler = room.handlers.get(RPC_PLAYBACK_SCHEDULED);
+    expect(handler).toBeDefined();
+    await expect(
+      handler!({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("ok");
+    expect(target.scheduled).toHaveLength(1);
+
+    clear();
+    expect(room.handlers.has(RPC_PLAYBACK_SCHEDULED)).toBe(false);
+    await expect(
+      handler!({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ frame_index: 8, play_at_ms: 1790000000160 }),
+      }),
+    ).resolves.toBe("reject");
+    expect(target.scheduled).toHaveLength(1);
+
+    const callsAfterClear = room.registerCalls.length;
+    room.isConnected = true;
+    room.emit(RoomEvent.ConnectionStateChanged);
+    await nextTick();
+    expect(room.registerCalls.length).toBe(callsAfterClear);
+    expect(room.handlers.has(RPC_PLAYBACK_SCHEDULED)).toBe(false);
+  });
+
+  it("a late connect before clearing re-registers the same scheduled handler (ordering survives)", async () => {
+    const target = new RecordingTarget();
+    const room = new FakeRegisterRoom();
+    registerPlaybackRpcHandlers(room as unknown as Room, target, "lingospeak-avatar", true);
+    await nextTick();
+
+    room.isConnected = true;
+    room.emit(RoomEvent.ConnectionStateChanged);
+    await nextTick();
+
+    const handler = room.handlers.get(RPC_PLAYBACK_SCHEDULED);
+    expect(handler).toBeDefined();
+    await expect(
+      handler!({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("ok");
+    await expect(
+      handler!({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
+    ).resolves.toBe("reject");
+    expect(target.scheduled).toHaveLength(1);
   });
 });
