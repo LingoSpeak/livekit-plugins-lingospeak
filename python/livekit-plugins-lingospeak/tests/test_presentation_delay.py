@@ -664,8 +664,68 @@ def test_forward_debug_counts_only_when_debug_enabled() -> None:
     }
 
 
-def test_audio_hold_is_20_ms_from_the_offline_replay() -> None:
-    assert PRESENTATION_AUDIO_HOLD_MS == 20
+def test_audio_hold_is_zero_ms_so_it_does_not_stack_with_runtime_compensation() -> None:
+    assert PRESENTATION_AUDIO_HOLD_MS == 0
+
+
+def test_audio_hold_default_pushes_audio_as_yielded_video_two_frames_behind() -> None:
+    videos = [_video_frame(fill) for fill in (1, 2, 3)]
+    audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
+    frames = []
+    for video, audio in zip(videos, audios):
+        frames.extend([video, audio])
+    frames.append(AudioSegmentEnd(interrupted=False))
+    runner, sync, receiver = _make_runner(frames)
+
+    asyncio.run(runner._forward_video())
+
+    assert sync.pushed == [
+        audios[0],
+        audios[1],
+        videos[0],
+        audios[2],
+        videos[1],
+        videos[2],
+    ]
+    assert b"".join(bytes(frame.data) for frame in _pushed_audio(sync)) == b"".join(
+        bytes(frame.data) for frame in audios
+    )
+    assert receiver.started_notifications == 1
+    assert len(receiver.finished_notifications) == 1
+    assert abs(receiver.finished_notifications[0][0] - 0.3) < 1e-9
+
+
+def test_audio_hold_flushes_before_held_video_at_a_normal_segment_end(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
+    videos = [_video_frame(fill) for fill in (1, 2, 3)]
+    audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
+    frames = []
+    for video, audio in zip(videos, audios):
+        frames.extend([video, audio])
+    frames.append(AudioSegmentEnd(interrupted=False))
+    runner, sync, _receiver = _make_runner(frames)
+
+    asyncio.run(runner._forward_video())
+
+    pushed = sync.pushed
+    assert [type(frame) for frame in pushed] == [
+        rtc.AudioFrame,
+        rtc.AudioFrame,
+        rtc.VideoFrame,
+        rtc.AudioFrame,
+        rtc.AudioFrame,
+        rtc.VideoFrame,
+        rtc.VideoFrame,
+    ]
+    tail = pushed[-3]
+    assert isinstance(tail, rtc.AudioFrame)
+    assert bytes(tail.data) == bytes(audios[2].data)[-640:]
+    assert pushed[-2:] == videos[1:]
+    assert b"".join(bytes(frame.data) for frame in _pushed_audio(sync)) == b"".join(
+        bytes(frame.data) for frame in audios
+    )
 
 
 def test_audio_hold_zero_pushes_audio_unchanged(monkeypatch) -> None:
