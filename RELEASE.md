@@ -108,7 +108,7 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python pytest==9.2.0 pyright build==1.6.1 twine==7.0.0
 uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
 .venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
-.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
+.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
 
 # Node (nodejs/livekit-plugins-lingospeak/)
 npm install                       # exact pins in package.json
@@ -171,9 +171,11 @@ Expected: the import succeeds and prints `<VERSION>`. Any failure stops
 the release: fix forward on `main`, new version commit, restart here.
 Never edit `dist/` by hand. The optional live-SFU smoke
 (`tests/live_integration.py`, see DEVELOPMENT.md) needs
-server-minted credentials by name via Fort (`LIVEKIT_URL`,
-`LSW_LIVEKIT_AGENT_API_KEY`, `LSW_LIVEKIT_AGENT_API_SECRET`,
-`LSW_LIVEKIT_API_KEY`, `LSW_LIVEKIT_API_SECRET`); values are never printed
+server-minted credentials by name via Fort (`LIVEKIT_URL` or `--url`,
+an explicit `--env-mode local|dev`, and the dev-scoped
+`LSW_DEV_LIVEKIT_AGENT_API_KEY`, `LSW_DEV_LIVEKIT_AGENT_API_SECRET`,
+`LSW_DEV_LIVEKIT_API_KEY`, `LSW_DEV_LIVEKIT_API_SECRET`); values are
+never printed
 `[INFERENCE: RELEASES.md §5.4 describes a scaffolded smoke module behind the
 same Fort-name pattern; the concrete entry point is the README's
 `live_integration.py`]`.
@@ -191,10 +193,7 @@ node -e "import('@lingospeak/livekit-plugin-lingospeak').then(() => console.log(
 
 (Pattern from RELEASES.md §7.3 steps 2-3, paths adjusted to this
 repository's `nodejs/` layout; npm derives the tarball filename
-`lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz` from the scoped name.) Note `package.json` is currently
-`"private": true`; removing that flag is part of the npm-publish step
-below, not of the GitHub-Release step `[INFERENCE: npm refuses to publish a
-private package]`.
+`lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz` from the scoped name.)
 
 ## Step 4: helper tarball (macOS universal, from RUNTIME_COMMIT)
 
@@ -308,9 +307,8 @@ prints `<VERSION>`.
 npm publish is gated the same way: `NPM_TOKEN` must exist in Fort
 (owner-provisioned at publish time; name only, never value — RELEASES.md
 §7.3 step 5). Until then, hold at the tarball attached to the GitHub
-Release. When the token exists: remove `"private": true` from
-`package.json` in the release commit `[INFERENCE: npm refuses private
-packages]`, confirm the scoped name `@lingospeak/livekit-plugin-lingospeak`
+Release. When the token exists: confirm the scoped name
+`@lingospeak/livekit-plugin-lingospeak`
 (§7.1 preferred path; already the name in `package.json`), then publish the
 recorded tarball:
 
