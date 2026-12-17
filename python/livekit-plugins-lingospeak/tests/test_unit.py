@@ -9,8 +9,10 @@ without a Rust binary, an avatar package, or a network.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import math
+import struct
 import threading
 import time
 from array import array
@@ -30,7 +32,19 @@ from livekit.plugins.lingospeak import (
     LingospeakVideoGenerator,
     MeteringSession,
 )
-from livekit.plugins.lingospeak._engine import EngineError, EngineFrame, SubprocessEngine
+from livekit.plugins.lingospeak._engine import (
+    CMD_IDLE,
+    CMD_POKE,
+    MSG_BATCH_END,
+    MSG_FRAME,
+    EngineError,
+    EngineFrame,
+    SubprocessEngine,
+    _FRAME_HEADER,
+    _HELPER_STDERR_LOG_BUDGET,
+    _HELPER_STDERR_LOG_MAX_CHARS,
+    _HELPER_STDERR_LOG_WINDOW_S,
+)
 from livekit.plugins.lingospeak.avatar import (
     SEGMENT_END_IDLE_GRACE_FRAMES,
     _CodecAvatarRunner,
@@ -48,6 +62,10 @@ class FakeEngine:
         self.flushed = False
         self.flush_count = 0
         self.interrupts = 0
+        self.interrupt_presented: list = []
+        self.pump_presented: list = []
+        self.idle_presented: list = []
+        self.helper_version = None
         self.closes = 0
         self.closing_frames: list = []
         self._closing_pending: list = []
@@ -84,8 +102,9 @@ class FakeEngine:
         reply[1] = True
         self._current = None
 
-    def interrupt(self) -> None:
+    def interrupt(self, presented=None) -> None:
         self.interrupts += 1
+        self.interrupt_presented.append(presented)
         self.pending = array("f")
         self.flushed = False
         self._replies.clear()
@@ -101,7 +120,8 @@ class FakeEngine:
         out.extend(self.pending)
         return out
 
-    def pump_frames(self) -> list[EngineFrame]:
+    def pump_frames(self, presented=None) -> list[EngineFrame]:
+        self.pump_presented.append(presented)
         if self._closing_pending:
             batch = self._closing_pending
             self._closing_pending = []
@@ -136,7 +156,8 @@ class FakeEngine:
         self.index += 1
         return frame
 
-    def idle_frame(self) -> EngineFrame:
+    def idle_frame(self, presented=None) -> EngineFrame:
+        self.idle_presented.append(presented)
         return EngineFrame(
             bgra=bytes([255]) * (512 * 512 * 4),
             width=512,
@@ -250,6 +271,155 @@ def test_interrupt_leaves_no_stale_frames():
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_anchored_interrupt_names_the_last_yielded_serial() -> None:
+    """With a 0.2.18 helper, a clear interrupts anchored at the last frame
+    the generator actually yielded, not the newest pumped one: presentation
+    lags the pumped queue, and anchoring at the newest queued picture is
+    the diag52 pose jump."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.18"
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            videos = 0
+            while videos < 10:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    videos += 1
+            gen.clear_buffer()
+            await asyncio.sleep(0.2)
+            assert fake.interrupts >= 1
+            assert fake.interrupt_presented[-1] == 9, (
+                "the 10th yielded frame carries serial 9 in handout order"
+            )
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_anchored_helper_drops_the_kept_tail_legacy_preserves_it() -> None:
+    """The fade tail a clear would drop is preserved for legacy helpers but
+    dropped for anchored ones, whose closing frames anchor at the last
+    yielded picture instead. Legacy helpers also get the empty payload."""
+
+    async def scenario(helper_version, expect_preserved: bool) -> None:
+        fake = FakeEngine()
+        fake.helper_version = helper_version
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            silent = array("f", [0.0] * 3840)
+            await gen.push_audio(
+                rtc.AudioFrame(
+                    float_to_int16_bytes(silent), 24000, 1, len(silent)
+                )
+            )
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await asyncio.wait_for(agen.__anext__(), timeout=5)
+            gen.clear_buffer()
+            await asyncio.sleep(0.2)
+            if expect_preserved:
+                assert len(gen._closing_tail) > 0, "legacy helper keeps the tail"
+                assert fake.interrupt_presented[-1] is None
+            else:
+                assert len(gen._closing_tail) == 0, "anchored helper drops the tail"
+                assert fake.interrupt_presented[-1] == 0
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario(None, True))
+    asyncio.run(scenario("0.2.17", True))
+    asyncio.run(scenario("0.2.18", False))
+
+
+def test_idle_requests_name_the_last_yielded_serial_only_on_0_2_19() -> None:
+    """Idle draws anchor at the last yielded picture on 0.2.19+: the first
+    idle request after one speech frame names serial 0, the next names the
+    first idle frame's serial. Pokes carry the empty payload: a poke's
+    idle-fallback frame queues behind buffered speech, so it must fade
+    from the newest handed-out picture, not the last yielded one
+    (diag54). Helpers older than 0.2.19, 0.2.18 included, get the legacy
+    empty payload on both commands even though 0.2.18 already anchors
+    interrupts."""
+
+    async def scenario(helper_version, expect_anchored: bool) -> None:
+        fake = FakeEngine()
+        fake.helper_version = helper_version
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.04):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await collect_until_segment_end(agen)
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            assert len(videos) == 1
+            idles = []
+            while len(idles) < 2:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    idles.append(item)
+            assert all(bytes(i.data)[0] == 255 for i in idles)
+            if expect_anchored:
+                assert fake.idle_presented[:2] == [0, 1]
+                assert fake.pump_presented[0] is None
+                assert all(p is None for p in fake.pump_presented)
+            else:
+                assert fake.idle_presented
+                assert all(p is None for p in fake.idle_presented)
+                assert all(p is None for p in fake.pump_presented)
+                assert all(p is None for p in fake.interrupt_presented)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario("0.2.19", True))
+    asyncio.run(scenario("0.2.18", False))
+    asyncio.run(scenario("0.2.17", False))
+    asyncio.run(scenario(None, False))
+
+
+def test_poke_and_idle_carry_the_presented_serial_payload() -> None:
+    """The subprocess wire sends the presented serial as 8-byte
+    little-endian on CMD_POKE and CMD_IDLE, and the legacy empty payload
+    when no serial is given."""
+    engine = object.__new__(SubprocessEngine)
+    engine._lock = threading.Lock()
+    written: list = []
+    engine._write_message = lambda kind, payload=b"": written.append((kind, payload))  # type: ignore[method-assign]
+    engine._read_message = lambda: (MSG_BATCH_END, b"")  # type: ignore[method-assign]
+
+    assert engine.pump_frames() == []
+    assert engine.pump_frames(41) == []
+
+    bgra = bytes(16 * 16 * 4)
+    audio = array("f", [0.0] * 640)
+    payload = _FRAME_HEADER.pack(16, 16, 16000, 640, 4) + bgra + audio.tobytes()
+    messages = iter([(MSG_FRAME, payload), (MSG_BATCH_END, b"")])
+    engine._read_message = lambda: next(messages)  # type: ignore[method-assign]
+    assert engine.idle_frame(7).idle
+    messages = iter([(MSG_FRAME, payload), (MSG_BATCH_END, b"")])
+    engine._read_message = lambda: next(messages)  # type: ignore[method-assign]
+    assert engine.idle_frame().idle
+
+    assert written == [
+        (CMD_POKE, b""),
+        (CMD_POKE, struct.pack("<Q", 41)),
+        (CMD_IDLE, struct.pack("<Q", 7)),
+        (CMD_IDLE, b""),
+    ]
 
 
 def test_queue_cap_bounds_the_burst_without_dropping_speech():
@@ -423,6 +593,85 @@ def test_subprocess_engine_refuses_a_binary_that_exits_before_ready():
 
     with pytest.raises(EngineError, match="cannot start"):
         SubprocessEngine("/nonexistent/lingospeak-avatar-helper", "unused.lsavatar")
+
+
+def _make_stderr_engine(payload: bytes) -> SubprocessEngine:
+    engine = object.__new__(SubprocessEngine)
+    engine._proc = SimpleNamespace(stderr=io.BytesIO(payload))
+    engine._stderr_lines = deque(maxlen=50)
+    engine._stderr_log_window_start = time.monotonic()
+    engine._stderr_log_count = 0
+    engine._stderr_log_suppressed = 0
+    return engine
+
+
+def test_helper_stderr_lines_forward_to_plugin_log_at_info_capped(caplog) -> None:
+    """Anchor decision lines reach the plugin logger at INFO, each
+    capped, blank lines skipped, and the error tail keeps the lines."""
+    anchor = "avatar-anchor kind=interrupt serial=7 outcome=miss anchor=none"
+    long_line = "avatar-anchor kind=idle serial=1 outcome=hit " + "x" * 2000
+    payload = f"{anchor}\n{long_line}\n\n".encode()
+    engine = _make_stderr_engine(payload)
+
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        engine._drain_stderr()
+
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 2
+    assert any(anchor in message for message in infos)
+    capped = [message for message in infos if "kind=idle" in message]
+    assert len(capped) == 1
+    assert capped[0].endswith("[truncated]")
+    assert "x" * 600 not in capped[0]
+    assert (
+        len(capped[0])
+        <= len("lingospeak helper stderr: ")
+        + _HELPER_STDERR_LOG_MAX_CHARS
+        + len("…[truncated]")
+    )
+    tail = engine._stderr_tail()
+    assert anchor in tail
+    assert long_line[:60] in tail
+
+
+def test_helper_stderr_forwarding_is_rate_limited_with_summary(caplog) -> None:
+    """Over-budget lines in one window are suppressed and counted, then
+    summarized once when the next window opens; the tail is unaffected."""
+    overflow = 40
+    lines = "".join(
+        f"helper stderr line {i}\n" for i in range(_HELPER_STDERR_LOG_BUDGET + overflow)
+    )
+    engine = _make_stderr_engine(lines.encode())
+
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        engine._drain_stderr()
+
+    forwarded = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO and "helper stderr line " in r.getMessage()
+    ]
+    assert len(forwarded) == _HELPER_STDERR_LOG_BUDGET
+    assert engine._stderr_log_suppressed == overflow
+    assert f"helper stderr line {_HELPER_STDERR_LOG_BUDGET + overflow - 1}" in (
+        engine._stderr_tail()
+    )
+
+    caplog.clear()
+    engine._proc.stderr = io.BytesIO(
+        b"avatar-anchor kind=idle serial=9 outcome=hit anchor=9\n"
+    )
+    engine._stderr_log_window_start -= _HELPER_STDERR_LOG_WINDOW_S + 1
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        engine._drain_stderr()
+
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any(f"suppressed {overflow} lines" in message for message in messages)
+    assert any(
+        "avatar-anchor kind=idle serial=9 outcome=hit anchor=9" in message
+        for message in messages
+    )
+    assert engine._stderr_log_suppressed == 0
 
 
 import inspect
@@ -992,13 +1241,14 @@ def test_warmup_frames_after_interrupt_are_not_enqueued() -> None:
             self.release_pump = threading.Event()
             self._blocked = False
 
-        def pump_frames(self):  # type: ignore[override]
+        def pump_frames(self, presented=None):  # type: ignore[override]
             if not self._blocked:
                 self._blocked = True
                 self.pump_started.set()
                 self.release_pump.wait(timeout=5)
+                self.pump_presented.append(presented)
                 return [self._frame(array("f", [0.3] * 640), ends=False)]
-            return super().pump_frames()
+            return super().pump_frames(presented)
 
     async def scenario() -> None:
         fake = BlockingWarmupEngine()
@@ -1042,10 +1292,11 @@ class GatedPumpEngine(FakeEngine):
         super().__init__()
         self.released = False
 
-    def pump_frames(self) -> list[EngineFrame]:  # type: ignore[override]
+    def pump_frames(self, presented=None) -> list[EngineFrame]:  # type: ignore[override]
         if not self.released:
+            self.pump_presented.append(presented)
             return []
-        return super().pump_frames()
+        return super().pump_frames(presented)
 
 
 class EndsReplyEngine(FakeEngine):
@@ -1055,7 +1306,8 @@ class EndsReplyEngine(FakeEngine):
         super().__init__()
         self._sent_ends = False
 
-    def pump_frames(self) -> list[EngineFrame]:  # type: ignore[override]
+    def pump_frames(self, presented=None) -> list[EngineFrame]:  # type: ignore[override]
+        self.pump_presented.append(presented)
         if self._sent_ends or not self._replies or not self._replies[0][0]:
             return []
         piece = self._replies[0][0].popleft()
@@ -1483,8 +1735,8 @@ class SlowPumpEngine(FakeEngine):
         self.seconds_per_frame = seconds_per_frame
         self.big_pump_started = threading.Event()
 
-    def pump_frames(self):  # type: ignore[override]
-        frames = super().pump_frames()
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        frames = super().pump_frames(presented)
         if len(frames) >= 40:
             self.big_pump_started.set()
         if frames:
@@ -1664,3 +1916,199 @@ def test_downstream_suspension_resume_drops_no_speech_and_never_bursts_past_cap(
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+class _RacingPokeEngine(FakeEngine):
+    """Queues speech into the generator during the first idle draw.
+
+    Simulates a background top-up poke whose batch lands while a direct
+    idle draw is in flight on the engine executor: the speech frames are
+    handed out (tagged) before the idle frame, so yield order must keep
+    them ahead of the idle frame.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_idle = None
+
+    def idle_frame(self, presented=None) -> EngineFrame:  # type: ignore[override]
+        hook, self.on_idle = self.on_idle, None
+        frame = super().idle_frame(presented)
+        if hook is not None:
+            hook()
+        return frame
+
+
+def test_direct_idle_never_overtakes_queued_speech() -> None:
+    async def scenario() -> None:
+        fake = _RacingPokeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+
+        def queue_speech() -> None:
+            frames = [
+                EngineFrame(
+                    bgra=bytes([7]) * (512 * 512 * 4),
+                    width=512,
+                    height=512,
+                    audio_rate=16000,
+                    audio=array("f", [0.3] * 640),
+                    is_speech=True,
+                )
+                for _ in range(2)
+            ]
+            gen._queue_pumped(frames)
+
+        fake.on_idle = queue_speech
+        try:
+            items = [
+                await asyncio.wait_for(agen.__anext__(), timeout=5) for _ in range(6)
+            ]
+            tags = [
+                bytes(i.data)[0]
+                for i in items
+                if isinstance(i, rtc.VideoFrame)
+            ]
+            assert tags[:3] == [7, 7, 255]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class _LatePumpEngine(FakeEngine):
+    """Pump stays empty for the first `empty_pumps` calls, then draws normally."""
+
+    def __init__(self, empty_pumps: int) -> None:
+        super().__init__()
+        self.empty_pumps = empty_pumps
+        self.pump_calls = 0
+
+    def pump_frames(self, presented=None) -> list[EngineFrame]:  # type: ignore[override]
+        self.pump_calls += 1
+        if self.pump_calls <= self.empty_pumps:
+            self.pump_presented.append(presented)
+            return []
+        return super().pump_frames(presented)
+
+
+def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
+    async def scenario() -> None:
+        from livekit.plugins.lingospeak import avatar as avatar_module
+
+        fake = _LatePumpEngine(empty_pumps=3)
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            # Eight 40 ms chunks fed ahead of any yield: at least the
+            # engine lookahead, so drawable frames are merely in flight.
+            for frame in tone_frames(24000, 0.32):
+                await gen.push_audio(frame)
+            assert gen._fed_ahead() >= avatar_module.ENGINE_LOOKAHEAD_FRAMES
+            assert gen._producer_segment is not None
+            assert not gen._producer_segment.flushed
+            audio = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            video = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(audio, rtc.AudioFrame)
+            assert isinstance(video, rtc.VideoFrame)
+            assert bytes(video.data)[0] != 255
+            assert gen.stats["idle_frames"] == 0
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
+    async def scenario() -> None:
+        from livekit.plugins.lingospeak import avatar as avatar_module
+
+        fake = _LatePumpEngine(empty_pumps=10**9)
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.32):
+                await gen.push_audio(frame)
+            first = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(first, rtc.VideoFrame)
+            assert bytes(first.data)[0] == 255
+            # Warmup pump + inline pumps: retries happened, bounded by the
+            # wait cap, which stays under the 5-identical-pair frozen floor.
+            # One further pump may come from the background top-up poke the
+            # queued idle frame triggers before it yields.
+            bound = avatar_module.MIDSEGMENT_PUMP_WAIT_MAX_FRAMES
+            assert bound < 5
+            assert 3 <= fake.pump_calls <= 3 + bound
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_frame_yield_info_log_present_and_rate_limited(caplog) -> None:
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    speech = SimpleNamespace(
+        _lingospeak_serial=3, idle=False, is_speech=True, ends_reply=False
+    )
+    tail = SimpleNamespace(
+        _lingospeak_serial=4, idle=False, is_speech=False, ends_reply=True
+    )
+    idle_fallback = SimpleNamespace(
+        _lingospeak_serial=5, idle=True, is_speech=False, ends_reply=False
+    )
+    direct_idle = SimpleNamespace(
+        _lingospeak_serial=6,
+        idle=True,
+        is_speech=False,
+        ends_reply=False,
+        _lingospeak_direct_idle=True,
+    )
+
+    async def scenario() -> None:
+        fake = TailEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.2):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await collect_until_segment_end(agen)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+        return gen
+
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        gen = asyncio.run(scenario())
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any("kind=speech" in m and "serial=" in m for m in messages)
+    assert any("kind=tail" in m for m in messages)
+    assert any("producer=" in m for m in messages)
+    assert gen._yield_kind(speech) == "speech"
+    assert gen._yield_kind(tail) == "tail"
+    assert gen._yield_kind(idle_fallback) == "idle-fallback"
+    assert gen._yield_kind(direct_idle) == "direct-idle"
+
+    caplog.clear()
+    gen._yield_log_window_start = time.monotonic()
+    gen._yield_log_count = 0
+    gen._yield_log_suppressed = 0
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        for _ in range(avatar_module._YIELD_LOG_BUDGET * 3):
+            gen._log_frame_yield("speech", speech)
+        lines = [
+            r.getMessage()
+            for r in caplog.records
+            if "frame yield kind=" in r.getMessage()
+        ]
+        assert len(lines) == avatar_module._YIELD_LOG_BUDGET
+        gen._yield_log_window_start = time.monotonic() - (
+            avatar_module._YIELD_LOG_WINDOW_S + 1
+        )
+        gen._log_frame_yield("speech", speech)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("suppressed" in m for m in messages)
