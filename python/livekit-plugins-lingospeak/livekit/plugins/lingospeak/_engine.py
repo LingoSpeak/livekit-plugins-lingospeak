@@ -35,6 +35,25 @@ CMD_SHUTDOWN = 11
 
 log = logging.getLogger("livekit.plugins.lingospeak")
 
+# Helper stderr forwarding bounds. The drain thread forwards each helper
+# stderr line to this logger at INFO so helper decision lines (the
+# avatar-anchor outcomes) reach the host process log that supervisors
+# retain beside captures. Forwarding is capped per line and rate
+# limited per window; overflow lines are counted and summarized once
+# when the next window opens. Only decoded text is ever forwarded:
+# stdout frame payload bytes never enter this path. The bounded
+# stderr deque still feeds error tails exactly as before.
+_HELPER_STDERR_LOG_MAX_CHARS = 512
+_HELPER_STDERR_LOG_BUDGET = 60
+_HELPER_STDERR_LOG_WINDOW_S = 10.0
+
+
+def _cap_helper_stderr_line(text: str) -> str:
+    if len(text) <= _HELPER_STDERR_LOG_MAX_CHARS:
+        return text
+    return text[:_HELPER_STDERR_LOG_MAX_CHARS] + "…[truncated]"
+
+
 MIN_HELPER_VERSION_FOR_STATE = (0, 2, 8)
 MIN_HELPER_VERSION_FOR_STATE_TEXT = "0.2.8"
 
@@ -176,6 +195,9 @@ class SubprocessEngine:
         self._state_supported = False
         self._warned_legacy_state = False
         self._stderr_lines: deque[str] = deque(maxlen=50)
+        self._stderr_log_window_start = time.monotonic()
+        self._stderr_log_count = 0
+        self._stderr_log_suppressed = 0
         args = [str(binary), "--package", str(package)]
         if encoder_resource is not None:
             args += ["--encoder-resource", str(encoder_resource)]
@@ -226,7 +248,29 @@ class SubprocessEngine:
     def _drain_stderr(self) -> None:
         assert self._proc.stderr is not None
         for line in self._proc.stderr:
-            self._stderr_lines.append(line.decode("utf-8", "replace").strip())
+            text = line.decode("utf-8", "replace").strip()
+            self._stderr_lines.append(text)
+            if text:
+                self._log_helper_stderr_line(text)
+
+    def _log_helper_stderr_line(self, text: str) -> None:
+        now = time.monotonic()
+        if now - self._stderr_log_window_start >= _HELPER_STDERR_LOG_WINDOW_S:
+            if self._stderr_log_suppressed:
+                log.info(
+                    "lingospeak helper stderr: suppressed %d lines in the "
+                    "previous %.0fs rate window",
+                    self._stderr_log_suppressed,
+                    _HELPER_STDERR_LOG_WINDOW_S,
+                )
+            self._stderr_log_window_start = now
+            self._stderr_log_count = 0
+            self._stderr_log_suppressed = 0
+        if self._stderr_log_count >= _HELPER_STDERR_LOG_BUDGET:
+            self._stderr_log_suppressed += 1
+            return
+        self._stderr_log_count += 1
+        log.info("lingospeak helper stderr: %s", _cap_helper_stderr_line(text))
 
     def _stderr_tail(self) -> str:
         return "\n".join(list(self._stderr_lines)[-5:])
