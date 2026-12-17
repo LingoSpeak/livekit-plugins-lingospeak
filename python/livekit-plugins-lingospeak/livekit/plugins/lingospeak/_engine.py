@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import select
 import struct
 import subprocess
@@ -118,6 +119,13 @@ class EngineError(RuntimeError):
     """The helper reported an engine failure, or died while a command was in flight."""
 
 
+class _IoTimeout(EngineError):
+    """An io deadline expired. The message names the phase and the actual bound."""
+
+
+DEFAULT_IO_TIMEOUT = 10.0
+
+
 @dataclass
 class EngineFrame:
     """One frame drawn by the engine: BGRA picture plus its 40 ms of aligned reply audio."""
@@ -146,6 +154,9 @@ class Engine(Protocol):
     def idle_frame(self, presented: int | None = None) -> EngineFrame: ...
 
     def set_state(self, state_code: int) -> None: ...
+
+    @property
+    def broken(self) -> bool: ...
 
     def close(self) -> None: ...
 
@@ -181,6 +192,9 @@ class SubprocessEngine:
     executor thread), and each call is a short pipe write or one bounded batch read.
     """
 
+    _broken: bool = False
+    _io_timeout: float = DEFAULT_IO_TIMEOUT
+
     def __init__(
         self,
         binary: str | Path,
@@ -188,9 +202,12 @@ class SubprocessEngine:
         encoder_resource: str | Path | None = None,
         *,
         startup_timeout: float = 60.0,
+        io_timeout: float = DEFAULT_IO_TIMEOUT,
     ) -> None:
         self._lock = threading.Lock()
         self._closed = False
+        self._io_timeout = io_timeout
+        self._broken = False
         self.helper_version: str | None = None
         self._state_supported = False
         self._warned_legacy_state = False
@@ -207,6 +224,7 @@ class SubprocessEngine:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=0,
             )
         except OSError as e:
             raise EngineError(f"cannot start the helper binary {binary}: {e}") from e
@@ -238,7 +256,13 @@ class SubprocessEngine:
             if readable:
                 break
         try:
-            kind, payload = self._read_message()
+            kind, payload = self._read_message(
+                deadline,
+                "waiting for the startup ready message from the helper",
+                timeout,
+            )
+        except _IoTimeout:
+            raise
         except EngineError as e:
             raise EngineError(f"the helper exited before ready: {e}") from e
         if kind != MSG_READY:
@@ -275,18 +299,30 @@ class SubprocessEngine:
     def _stderr_tail(self) -> str:
         return "\n".join(list(self._stderr_lines)[-5:])
 
-    def _read_message(self) -> tuple[int, bytes]:
-        kind, length = _HEADER.unpack(self._read_exact(_HEADER.size))
-        return kind, self._read_exact(length) if length else b""
+    def _read_message(self, deadline: float, phase: str, bound: float) -> tuple[int, bytes]:
+        kind, length = _HEADER.unpack(self._read_exact(_HEADER.size, deadline, phase, bound))
+        return kind, self._read_exact(length, deadline, phase, bound) if length else b""
 
-    def _read_exact(self, count: int) -> bytes:
+    def _timeout_error(self, phase: str, bound: float) -> _IoTimeout:
+        self._broken = True
+        return _IoTimeout(f"the helper timed out after {bound:g}s {phase}")
+
+    def _read_exact(self, count: int, deadline: float, phase: str, bound: float) -> bytes:
         assert self._proc.stdout is not None
+        fd = self._proc.stdout.fileno()
         buffer = bytearray(count)
         view = memoryview(buffer)
         filled = 0
         while filled < count:
-            chunk = self._proc.stdout.read(count - filled)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise self._timeout_error(phase, bound)
+            readable, _, _ = select.select([fd], [], [], remaining)
+            if not readable:
+                raise self._timeout_error(phase, bound)
+            chunk = os.read(fd, count - filled)
             if not chunk:
+                self._broken = True
                 tail = self._stderr_tail()
                 suffix = f": {tail}" if tail else ""
                 raise EngineError(f"the helper exited unexpectedly (EOF){suffix}")
@@ -294,19 +330,45 @@ class SubprocessEngine:
             filled += len(chunk)
         return bytes(buffer)
 
-    def _write_message(self, kind: int, payload: bytes = b"") -> None:
+    def _write_message(
+        self, kind: int, payload: bytes = b"", deadline: float | None = None
+    ) -> float:
         if self._closed:
             raise EngineError("the engine is closed")
+        if self._broken:
+            raise EngineError("the helper is broken after a timed-out or failed io operation")
         if self._proc.poll() is not None:
+            self._broken = True
             tail = self._stderr_tail()
             suffix = f": {tail}" if tail else ""
             raise EngineError(f"the helper is not running (exit {self._proc.returncode}){suffix}")
         assert self._proc.stdin is not None
+        fd = self._proc.stdin.fileno()
+        view = memoryview(_HEADER.pack(kind, len(payload)) + payload)
+        if deadline is None:
+            deadline = time.monotonic() + self._io_timeout
         try:
-            self._proc.stdin.write(_HEADER.pack(kind, len(payload)) + payload)
-            self._proc.stdin.flush()
+            while view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise self._timeout_error(
+                        "waiting to write to the helper", self._io_timeout
+                    )
+                _, writable, _ = select.select([], [fd], [], remaining)
+                if not writable:
+                    raise self._timeout_error(
+                        "waiting to write to the helper", self._io_timeout
+                    )
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write to the helper")
+                view = view[written:]
+        except EngineError:
+            raise
         except (BrokenPipeError, OSError) as e:
+            self._broken = True
             raise EngineError(f"writing to the helper failed: {e}") from e
+        return deadline
 
     def feed(self, samples: array, sample_rate: int) -> None:
         """Feeds mono float32 samples at their own rate to the current reply."""
@@ -345,18 +407,30 @@ class SubprocessEngine:
         """
         payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            self._write_message(CMD_POKE, payload)
+            # One deadline covers the poke write plus the batch read, so a slow
+            # write cannot buy a second io_timeout window for the read.
+            deadline = time.monotonic() + self._io_timeout
+            self._write_message(CMD_POKE, payload, deadline=deadline)
             frames: list[EngineFrame] = []
             error: str | None = None
             while True:
-                kind, payload = self._read_message()
+                kind, payload = self._read_message(
+                    deadline,
+                    "waiting for a response from the helper",
+                    self._io_timeout,
+                )
                 if kind == MSG_BATCH_END:
                     break
                 if kind == MSG_FRAME:
-                    frames.append(_parse_frame(payload))
+                    try:
+                        frames.append(_parse_frame(payload))
+                    except EngineError:
+                        self._broken = True
+                        raise
                 elif kind == MSG_ENGINE_ERROR:
                     error = payload.decode("utf-8", "replace")
                 else:
+                    self._broken = True
                     raise EngineError(f"the helper sent an unexpected message (kind {kind})")
             if error is not None:
                 raise EngineError(error)
@@ -371,24 +445,40 @@ class SubprocessEngine:
         """
         payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            self._write_message(CMD_IDLE, payload)
+            # One deadline covers the idle write plus the batch read (see pump_frames).
+            deadline = time.monotonic() + self._io_timeout
+            self._write_message(CMD_IDLE, payload, deadline=deadline)
             frame: EngineFrame | None = None
             error: str | None = None
             while True:
-                kind, payload = self._read_message()
+                kind, payload = self._read_message(
+                    deadline,
+                    "waiting for a response from the helper",
+                    self._io_timeout,
+                )
                 if kind == MSG_BATCH_END:
                     break
                 if kind == MSG_FRAME:
-                    frame = _parse_frame(payload)
+                    try:
+                        frame = _parse_frame(payload)
+                    except EngineError:
+                        self._broken = True
+                        raise
                 elif kind == MSG_ENGINE_ERROR:
                     error = payload.decode("utf-8", "replace")
                 else:
+                    self._broken = True
                     raise EngineError(f"the helper sent an unexpected message (kind {kind})")
             if error is not None:
                 raise EngineError(error)
             if frame is None:
                 raise EngineError("the helper sent no idle frame")
             return frame
+
+    @property
+    def broken(self) -> bool:
+        """True once a failed io operation has desynchronized the helper stream."""
+        return self._broken
 
     def set_state(self, state_code: int) -> None:
         """Sends the avatar state as one u8 byte, unless the helper is legacy.
@@ -416,31 +506,52 @@ class SubprocessEngine:
             self._write_message(CMD_STATE, bytes([state_code]))
 
     def close(self) -> None:
-        """Shuts the helper down deterministically. Safe to call more than once."""
+        """Shuts the helper down deterministically. Safe to call more than once.
+
+        A live helper is always terminated, even when the engine is broken: the
+        shutdown write is skipped then because the stream is desynchronized, but
+        the terminate and kill fallback still run. The wait ladder is bounded by
+        the 1 s shutdown select, a 5 s graceful wait, a 3 s terminate wait, a 3 s
+        kill wait, and the 2 s stderr join in the finally block (8 s worst case
+        for a broken engine, which skips the shutdown write and graceful wait).
+        """
         if self._closed:
             return
         self._closed = True
         proc = self._proc
         try:
-            if proc.poll() is None:
+            if proc.poll() is None and not self._broken:
                 try:
                     assert proc.stdin is not None
-                    if self._state_supported:
-                        proc.stdin.write(_HEADER.pack(CMD_SHUTDOWN, 0))
-                    else:
-                        proc.stdin.write(_HEADER.pack(CMD_STATE, 0))
-                    proc.stdin.flush()
-                except (BrokenPipeError, OSError):
+                    fd = proc.stdin.fileno()
+                    _, writable, _ = select.select([], [fd], [], 1.0)
+                    if writable:
+                        if self._state_supported:
+                            os.write(fd, _HEADER.pack(CMD_SHUTDOWN, 0))
+                        else:
+                            os.write(fd, _HEADER.pack(CMD_STATE, 0))
+                except (BrokenPipeError, OSError, ValueError):
                     pass
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                try:
                     proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
                     try:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=3)
+                        pass
         finally:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:

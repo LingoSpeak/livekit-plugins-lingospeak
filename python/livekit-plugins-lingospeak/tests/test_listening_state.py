@@ -100,32 +100,36 @@ def test_helper_command_numbers_free_six_for_state() -> None:
 
 
 def test_subprocess_engine_sends_state_command_bytes() -> None:
-    class FakeStdin:
-        def __init__(self) -> None:
-            self.data = bytearray()
+    import os
 
-        def write(self, chunk: bytes) -> None:
-            self.data.extend(chunk)
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
 
-        def flush(self) -> None:
-            pass
+        class FakeStdin:
+            def fileno(self) -> int:
+                return write_fd
 
-    stdin = FakeStdin()
-    engine = object.__new__(SubprocessEngine)
-    engine._lock = threading.Lock()
-    engine._closed = False
-    engine._state_supported = True
-    engine._warned_legacy_state = False
-    engine.helper_version = "0.2.10"
-    engine._proc = SimpleNamespace(stdin=stdin, poll=lambda: None)
+        stdin = FakeStdin()
+        engine = object.__new__(SubprocessEngine)
+        engine._lock = threading.Lock()
+        engine._closed = False
+        engine._broken = False
+        engine._io_timeout = 10.0
+        engine._state_supported = True
+        engine._warned_legacy_state = False
+        engine.helper_version = "0.2.10"
+        engine._proc = SimpleNamespace(stdin=stdin, poll=lambda: None)
 
-    for name, code in STATE_CODES.items():
-        stdin.data.clear()
-        engine.set_state(code)
-        assert bytes(stdin.data) == _HEADER.pack(CMD_STATE, 1) + bytes([code]), name
+        for name, code in STATE_CODES.items():
+            engine.set_state(code)
+            assert os.read(read_fd, 4096) == _HEADER.pack(CMD_STATE, 1) + bytes([code]), name
 
-    with pytest.raises(ValueError, match="unknown avatar state code"):
-        engine.set_state(3)
+        with pytest.raises(ValueError, match="unknown avatar state code"):
+            engine.set_state(3)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
 
 
 def test_generator_set_state_sends_codes_and_rejects_unknown() -> None:
