@@ -40,23 +40,28 @@ Run every check locally before pushing or merging:
 
 ```sh
 # Python (from the repository root; see RELEASE.md for the release gates)
+python3 scripts/sync_version.py --check
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python pytest build twine
 uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
-.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
+.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
 
 # Node (in nodejs/livekit-plugins-lingospeak/)
 npm install
 npm run typecheck
 npm test
 npm run build
+npm pack --dry-run
 ```
 
-Prerequisites: Python 3.12 and uv; Node >= 22 and npm. The Python
-suite above is the release-gate unit suite (`RELEASE.md`). The wider
-tests under `python/livekit-plugins-lingospeak/tests/` also run under
-the same venv, and the unit
-suite also runs ephemerally with
-`uv run --with pytest pytest tests/test_unit.py` from
-`python/livekit-plugins-lingospeak/`. The live-integration tests skip
-themselves unless their environment variables are set.
+Prerequisites: Python 3.12 and uv; Node >= 22 and npm. The
+`uv venv` creation is for a fresh checkout: skip it when `.venv`
+already exists (re-running it fails). The Python command runs the
+whole `tests/` suite, including the version-sync tests and the
+live-integration guard tests (offline), plus the real-SFU two-agent
+test, which skips itself when no `livekit-server` binary is present
+(set `LIVEKIT_SERVER_BIN` or put one on `PATH` to run it); cases that
+need a companion renderer program or avatar package likewise skip
+when their environment variables are unset. The manual live script
+`tests/live_integration.py` is not collected by pytest and is not
+part of the gate; see the Python package README.

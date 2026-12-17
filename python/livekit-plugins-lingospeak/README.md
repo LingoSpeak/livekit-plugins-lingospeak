@@ -352,8 +352,12 @@ See the Install section above for how to install it and select it.
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python pytest build twine
 uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
-python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
+.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
 ```
+
+The pytest command runs the whole `tests/` suite; the real-SFU and
+companion-program cases skip themselves when their binary or
+environment is absent.
 
 Live integration against a real SFU is manual (it needs server-minted
 credentials in the environment and deletes its own rooms afterwards):
@@ -361,7 +365,8 @@ credentials in the environment and deletes its own rooms afterwards):
 ```sh
 LINGOSPEAK_AVATAR_PACKAGE=/path/to/avatar-package.lsavatar \
 LINGOSPEAK_HELPER_BIN=/path/to/lingospeak-avatar-helper \
-  .venv/bin/python python/livekit-plugins-lingospeak/tests/live_integration.py
+  .venv/bin/python python/livekit-plugins-lingospeak/tests/live_integration.py \
+  --env-mode local --url ws://127.0.0.1:7880
 ```
 
 Pass `--jsonl PATH` to also write one v2 envelope JSON line per scenario
@@ -369,10 +374,17 @@ result (run/scenario/helper/avatar digests plus the subscriber's last video
 frame sequence and monotonic timestamp); `--run-id` overrides the derived
 run id. Results still print as JSON on stdout.
 
-Required environment for the live script: `LIVEKIT_URL` (or pass `--url`),
-`LSW_LIVEKIT_AGENT_API_KEY` and `LSW_LIVEKIT_AGENT_API_SECRET` to mint the worker,
-agent and subscriber tokens in-process, plus `LSW_LIVEKIT_API_KEY` and
-`LSW_LIVEKIT_API_SECRET` for the room-delete API call. Values are never printed.
+Required for the live script: an explicit `--env-mode local|dev` (or
+`LINGOSPEAK_ENV_MODE`; there is no default mode and no production
+mode) and `--url`/`LIVEKIT_URL` (loopback hosts only in local mode;
+the allowlisted dev SFU host in dev mode). Credentials arrive by name
+via Fort in the dev-scoped names `LSW_DEV_LIVEKIT_AGENT_API_KEY` and
+`LSW_DEV_LIVEKIT_AGENT_API_SECRET` to mint the worker, agent and
+subscriber tokens in-process, plus `LSW_DEV_LIVEKIT_API_KEY` and
+`LSW_DEV_LIVEKIT_API_SECRET` for the room-delete API call; any
+production-scoped `LSW_LIVEKIT_*` name present in the environment is
+refused as mixed credentials. Values are never printed, and a
+missing mode or URL is refused before any network or credential use.
 
 Real-SFU two-agent test (`tests/test_real_sfu_two_agent.py`): starts a local
 prebuilt `livekit-server` binary on 127.0.0.1 with a per-run throwaway key
@@ -389,22 +401,11 @@ livekit-server --version   # or set LIVEKIT_SERVER_BIN=/path/to/livekit-server
 ```
 
 Locally the server uses a free port block inside 21400-21499. Pin the
-signalling port with `LIVEKIT_SERVER_PORT` (for example `7880` in CI). To
-run the test in CI, put a prebuilt server binary on `PATH` (or set
-`LIVEKIT_SERVER_BIN`), install the package as above, and run the same
-pytest command. A GitHub Actions step for a Linux runner:
-
-```yaml
-- name: Install the LiveKit server binary
-  run: |
-    curl -fsSLO https://github.com/livekit/livekit/releases/download/v1.14.0/livekit_1.14.0_linux_amd64.tar.gz
-    tar -xzf livekit_1.14.0_linux_amd64.tar.gz livekit-server
-    sudo install -m 0755 livekit-server /usr/local/bin/livekit-server
-- name: Real-SFU two-agent test
-  env:
-    LIVEKIT_SERVER_PORT: "7880"
-  run: .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_real_sfu_two_agent.py -v
-```
+signalling port with `LIVEKIT_SERVER_PORT` (for example `7880`).
+This repository has no CI and no GitHub Actions workflow: put a
+prebuilt server binary on `PATH` (or set `LIVEKIT_SERVER_BIN`),
+install the package as above, and run the same pytest command
+locally.
 
 ## License
 
