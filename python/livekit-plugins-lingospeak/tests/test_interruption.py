@@ -438,22 +438,41 @@ def test_closing_drain_is_capped_at_five_frames() -> None:
 
 
 def test_queued_frames_yield_while_a_topup_poke_is_blocked() -> None:
+    """Queued frames present while the background poke is still blocked.
+
+    Choreography is ordered by events, not by polling deadlines. All
+    audio is fed and flushed before iteration starts, so the warmup
+    pump (the first) deterministically queues the whole batch. The
+    next pump is the background top-up poke: the queue is non-empty
+    and below the top-up threshold, and the single-thread engine
+    executor serializes pump calls, so no other pump can intervene.
+    That poke signals `poke_entered` and blocks. The segment end must
+    then arrive while the poke task is still in flight and the poke
+    has not been released: queued frames never awaited it.
+    """
+
     class BlockingEngine(FakeEngine):
-        def __init__(self) -> None:
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
             super().__init__()
+            self._loop = loop
+            self.pump_calls = 0
             self.release = threading.Event()
-            self.armed = False
+            self.poke_entered = asyncio.Event()
 
         def pump_frames(self, presented=None):  # type: ignore[override]
-            if self.armed:
-                self.release.wait(timeout=10)
+            self.pump_calls += 1
+            if self.pump_calls == 2:
+                self._loop.call_soon_threadsafe(self.poke_entered.set)
+                # Released by the test's finally on every path out.
+                self.release.wait()
             return super().pump_frames(presented)
 
     async def scenario() -> None:
-        fake = BlockingEngine()
-        gen = make_generator(fake, fps=25.0)
+        fake = BlockingEngine(asyncio.get_running_loop())
+        gen = make_generator(fake)
         agen = gen.__aiter__()
         items: list = []
+        task: asyncio.Task | None = None
 
         async def collect() -> None:
             async for item in agen:
@@ -461,35 +480,33 @@ def test_queued_frames_yield_while_a_topup_poke_is_blocked() -> None:
                 if isinstance(item, AudioSegmentEnd):
                     return
 
-        task = asyncio.create_task(collect())
         try:
-            for frame in tone_frames(16000, 0.2):
+            for frame in tone_frames(16000, 0.4):
                 await gen.push_audio(frame)
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-
-            async def videos() -> list:
-                return [
-                    item
-                    for item in items
-                    if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
-                ]
-
-            deadline = time.monotonic() + 5
-            while len(await videos()) < 2:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.001)
-            fake.armed = True
-            deadline = time.monotonic() + 5
-            while len(await videos()) < 5:
-                assert time.monotonic() < deadline, "queued frames starved behind a blocked poke"
-                await asyncio.sleep(0.001)
-            fake.release.set()
-            fake.armed = False
+            task = asyncio.create_task(collect())
+            # The wait_for timeouts are hang guards only; ordering below
+            # comes from the events, never from elapsed time.
+            await asyncio.wait_for(fake.poke_entered.wait(), timeout=5)
             await asyncio.wait_for(task, timeout=5)
+            # The segment end arrived while the poke was still blocked:
+            # it was never released, and its task is still in flight.
+            assert not fake.release.is_set()
+            topup = gen._topup_task
+            assert topup is not None and not topup.done()
+            videos = [
+                item
+                for item in items
+                if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+            ]
+            assert [bytes(video.data)[0] for video in videos] == list(range(10))
+            end = items[-1]
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is False
         finally:
             fake.release.set()
-            fake.armed = False
-            task.cancel()
+            if task is not None:
+                task.cancel()
             await gen.aclose()
 
     asyncio.run(scenario())
