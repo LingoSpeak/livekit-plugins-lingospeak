@@ -237,6 +237,30 @@ describe("avatar-only boundary (Node)", () => {
     expect(violations).toEqual([]);
   });
 
+  it("declared dependencies match product src imports exactly", () => {
+    const manifest = JSON.parse(
+      readFileSync(join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/package.json"), "utf8"),
+    ) as { dependencies?: Record<string, string> };
+    const declared = Object.keys(manifest.dependencies ?? {}).sort();
+    const imported = new Set<string>();
+    for (const file of productFiles()) {
+      const text = readFileSync(file, "utf8");
+      for (const match of text.matchAll(IMPORT_PATTERN)) {
+        const specifier = match[1] ?? match[2] ?? "";
+        if (
+          specifier.startsWith("node:") ||
+          specifier.startsWith("./") ||
+          specifier.startsWith("../") ||
+          specifier.startsWith("/")
+        ) {
+          continue;
+        }
+        imported.add(packageName(specifier));
+      }
+    }
+    expect(declared).toEqual([...imported].sort());
+  });
+
   it("provider lists are pinned", () => {
     for (const name of Object.keys(FORBIDDEN_PACKAGES)) {
       expect(forbiddenDependencyReason(name), name).not.toBeNull();
@@ -292,7 +316,6 @@ describe("forbiddenReason classifier cases", () => {
     const allowed = [
       "@livekit/agents",
       "@livekit/rtc-node",
-      "livekit-client",
       "node:fs",
       "node:events",
       "./constants.js",

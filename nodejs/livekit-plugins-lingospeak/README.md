@@ -148,9 +148,8 @@ npm pack --dry-run
 
 The tarball allowlist is `dist`, `README.md` and `LICENSE` only (plus
 `package.json`, which npm always includes). No `node_modules` and no model
-assets ship in the tarball. `livekit-client` is pinned as a dependency but is
-not imported by the sender: in Node Agents 1.11.0 the `Room` type comes from
-`@livekit/rtc-node`, and `livekit-client` remains the browser-side package.
+assets ship in the tarball. In Node Agents 1.11.0 the `Room` type comes from
+`@livekit/rtc-node`.
 
 ## License
 
