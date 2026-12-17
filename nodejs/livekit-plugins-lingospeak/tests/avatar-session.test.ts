@@ -15,7 +15,8 @@ import {
   DEFAULT_DESTINATION_IDENTITY,
   LingospeakAvatarSession,
 } from "../src/avatar-session.js";
-import { FakeRoom, nextTick } from "./mock-receiver.js";
+import { RPC_PLAYBACK_FINISHED } from "../src/constants.js";
+import { FakeRoom, concatChunks, nextTick } from "./mock-receiver.js";
 
 initializeLogger({ pretty: false, level: "silent" });
 
@@ -229,9 +230,13 @@ describe("LingospeakAvatarSession", () => {
           events.push(`finished:${ev.playbackPosition}:${ev.interrupted}`),
       );
 
-      await output!.captureFrame(
-        new AudioFrame(new Int16Array(480).fill(5), 48000, 1, 480),
-      );
+      // 21 x 40 ms frames = 0.84 s pushed, so the 0.8 s finished
+      // position below is inside the pushed-duration bound.
+      for (let i = 0; i < 21; i++) {
+        await output!.captureFrame(
+          new AudioFrame(new Int16Array(1920).fill(5), 48000, 1, 1920),
+        );
+      }
       output!.flush();
       await nextTick();
 
@@ -248,5 +253,639 @@ describe("LingospeakAvatarSession", () => {
 
       await session.aclose();
     }
+  });
+
+  it("clear() before start() throws /not started/ and lastHeardMs starts at 0", () => {
+    const session = new LingospeakAvatarSession();
+    expect(session.lastHeardMs).toBe(0);
+    expect(() => session.clear()).toThrow(/not started/);
+  });
+
+  it("idle clear() twice sends no RPCs and does not throw", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.clear();
+    await session.clear();
+
+    expect(room.rpcCalls).toEqual([]);
+    expect(session.lastHeardMs).toBe(0);
+    await session.aclose();
+  });
+
+  it("open-segment clear() sends one lk.clear_buffer, heard ms arrives via playbackFinished, next segment arrives intact", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+    const events: Array<{ type: string; playbackPosition?: number; interrupted?: boolean }> = [];
+    output.on("playbackStarted", () => events.push({ type: "started" }));
+    output.on(
+      "playbackFinished",
+      (ev: { playbackPosition: number; interrupted: boolean }) =>
+        events.push({
+          type: "finished",
+          playbackPosition: ev.playbackPosition,
+          interrupted: ev.interrupted,
+        }),
+    );
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    await session.clear();
+    expect(session.lastHeardMs).toBe(0);
+    expect(room.receiver.openWriter).toBeNull();
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+    expect(room.receiver.segments).toHaveLength(0);
+    expect(events).toEqual([]);
+
+    await expect(room.receiver.notifyPlaybackStarted()).resolves.toBe("ok");
+    await expect(room.receiver.notifyPlaybackFinished(0.12, true)).resolves.toBe("ok");
+    expect(events).toEqual([
+      { type: "started" },
+      { type: "finished", playbackPosition: 0.12, interrupted: true },
+    ]);
+    expect(session.lastHeardMs).toBe(120);
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+
+    await expect(room.receiver.notifyPlaybackStarted()).resolves.toBe("ok");
+    await expect(room.receiver.notifyPlaybackFinished(0.4, false)).resolves.toBe("ok");
+    expect(session.lastHeardMs).toBe(400);
+    await session.aclose();
+  });
+
+  it("clear() after flushSegment interrupts the flushed segment without leaking into the next (G1)", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(room.rpcCalls).toEqual([]);
+
+    await session.clear();
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+
+    await expect(room.receiver.notifyPlaybackFinished(0.12, true)).resolves.toBe("ok");
+    expect(session.lastHeardMs).toBe(120);
+
+    const fresh = new Int16Array(1600).fill(9);
+    await session.pushPcm(fresh, 8000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(2);
+    expect(concatChunks(room.receiver.segments[1]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+
+    await expect(room.receiver.notifyPlaybackFinished(0.2, false)).resolves.toBe("ok");
+    expect(session.lastHeardMs).toBe(200);
+
+    await session.clear();
+    expect(room.rpcCalls).toHaveLength(1);
+    await session.aclose();
+  });
+
+  it("forwards playback events on the session itself (G2)", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    const seen: Array<{ type: string; playbackPosition?: number; interrupted?: boolean }> = [];
+    const emitter = session as unknown as EventEmitter;
+    emitter.on("playbackStarted", () => seen.push({ type: "started" }));
+    emitter.on(
+      "playbackFinished",
+      (ev: { playbackPosition: number; interrupted: boolean }) =>
+        seen.push({
+          type: "finished",
+          playbackPosition: ev.playbackPosition,
+          interrupted: ev.interrupted,
+        }),
+    );
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await session.flushSegment();
+    await expect(room.receiver.notifyPlaybackStarted()).resolves.toBe("ok");
+    await expect(room.receiver.notifyPlaybackFinished(0.4, false)).resolves.toBe("ok");
+
+    expect(seen[0]).toEqual({ type: "started" });
+    expect(seen[1]).toMatchObject({ type: "finished", interrupted: false });
+    expect(seen[1]!.playbackPosition).toBeCloseTo(0.4);
+    expect(session.lastHeardMs).toBe(400);
+    await session.aclose();
+  });
+
+  it("clear() before any started notification emits no playbackFinished by itself and leaves lastHeardMs unchanged", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const finished: unknown[] = [];
+    session.audioOutput!.on("playbackFinished", (ev: unknown) => finished.push(ev));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+    await session.clear();
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(finished).toEqual([]);
+    expect(session.lastHeardMs).toBe(0);
+    await session.aclose();
+  });
+
+  it("await clear() resolves after the discarded writer closes, so a direct captureFrame opens a fresh segment", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+    await session.clear();
+    expect(room.receiver.openWriter).toBeNull();
+    expect(room.receiver.segments).toHaveLength(0);
+
+    const fresh = new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640);
+    await session.audioOutput!.captureFrame(fresh);
+    session.audioOutput!.flush();
+    await nextTick();
+
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.data.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("clear() waits for the first writer close and never calls close() a second time", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const writer = room.receiver.openWriter!;
+    const originalClose = writer.close.bind(writer);
+    let closeCalls = 0;
+    const { promise: gate, resolve: releaseClose } =
+      Promise.withResolvers<void>();
+    writer.close = async () => {
+      closeCalls += 1;
+      if (closeCalls > 1) {
+        throw new Error("second close rejected fast");
+      }
+      await gate;
+      await originalClose();
+    };
+
+    let cleared = false;
+    const clearing = session.clear().then(() => {
+      cleared = true;
+    });
+    await nextTick();
+    expect(cleared).toBe(false);
+    releaseClose();
+    await clearing;
+
+    expect(cleared).toBe(true);
+    expect(closeCalls).toBe(1);
+    expect(room.receiver.openWriter).toBeNull();
+
+    const fresh = new Int16Array(640).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("clear() with only a held carry byte drops the carry and sends no RPC", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Uint8Array([0x01]), 16000);
+    await session.clear();
+    expect(room.rpcCalls).toEqual([]);
+
+    await session.pushPcm(new Uint8Array([0x02, 0x03, 0x04]), 16000);
+    await session.flushSegment();
+    await nextTick();
+
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array([0x02, 0x03]),
+    );
+    await session.aclose();
+  });
+
+  it("a late interrupted finish for a cleared segment does not clobber the next segment", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await session.clear();
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+
+    await expect(room.receiver.notifyPlaybackFinished(0.12, true)).resolves.toBe("ok");
+    expect(session.lastHeardMs).toBe(120);
+
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("clear() racing an in-flight first framework frame waits for it, then interrupts", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const originalStreamBytes =
+      room.localParticipant.streamBytes.bind(room.localParticipant);
+    room.localParticipant.streamBytes = async (opts) => {
+      await gate;
+      return originalStreamBytes(opts);
+    };
+
+    const capturing = output.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(7), 16000, 1, 640),
+    );
+    const clearing = session.clear();
+    await nextTick();
+    expect(room.rpcCalls).toEqual([]);
+
+    release();
+    await capturing;
+    await clearing;
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+    expect(room.receiver.segments).toHaveLength(0);
+    await session.aclose();
+  });
+
+  it("clear() racing an in-flight mid-segment framework frame waits for it, then interrupts", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const writer = room.receiver.openWriter!;
+    const originalWrite = writer.write.bind(writer);
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    writer.write = async (chunk) => {
+      await gate;
+      return originalWrite(chunk);
+    };
+
+    const capturing = output.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+    );
+    const clearing = session.clear();
+    await nextTick();
+    expect(room.rpcCalls).toEqual([]);
+
+    release();
+    await capturing;
+    await clearing;
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+    expect(room.receiver.segments).toHaveLength(0);
+    await session.aclose();
+  });
+
+  it("playbackFinished on a standalone createAudioOutput output does not update lastHeardMs", async () => {
+    const room = new FakeRoom();
+    const session = new LingospeakAvatarSession();
+    const output = session.createAudioOutput(asRoom(room));
+    const finished: unknown[] = [];
+    output.on("playbackFinished", (ev: unknown) => finished.push(ev));
+
+    await output.captureFrame(
+      new AudioFrame(new Int16Array(480).fill(5), 48000, 1, 480),
+    );
+    output.flush();
+    await nextTick();
+
+    await expect(room.receiver.notifyPlaybackFinished(0.01, false)).resolves.toBe("ok");
+    expect(finished).toHaveLength(1);
+    expect(session.lastHeardMs).toBe(0);
+  });
+
+  it("clear() still flushes and preserves the error when clearBuffer throws synchronously", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    const pushed = new Int16Array(6400).fill(7);
+    await session.pushPcm(pushed, 16000);
+    await nextTick();
+
+    output.clearBuffer = () => {
+      throw new Error("sync clear boom");
+    };
+    await expect(session.clear()).rejects.toThrow("sync clear boom");
+
+    expect(room.rpcCalls).toEqual([]);
+    expect(room.receiver.openWriter).toBeNull();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(pushed.buffer),
+    );
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(2);
+    expect(concatChunks(room.receiver.segments[1]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("a negative pushedDuration is ignored and the global clamp applies", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const positions: number[] = [];
+    session.audioOutput!.on(
+      "playbackFinished",
+      (ev: { playbackPosition: number }) => positions.push(ev.playbackPosition),
+    );
+
+    await session.pushPcm(new Int16Array(640).fill(7), 16000);
+    await session.flushSegment();
+    await nextTick();
+
+    const holder = session.audioOutput! as unknown as Record<string, unknown>;
+    holder.pushedDuration = -1;
+
+    await expect(room.receiver.notifyPlaybackFinished(99, false)).resolves.toBe("ok");
+    expect(positions).toEqual([99]);
+    expect(session.lastHeardMs).toBe(99000);
+    await session.aclose();
+  });
+
+  it("a bound-rejected finish still advances the segment counter, so the next interrupted finish resets", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await session.flushSegment();
+    await nextTick();
+
+    await expect(room.receiver.notifyPlaybackFinished(99, false)).resolves.toBe("reject");
+
+    await session.pushPcm(new Int16Array(6400).fill(9), 16000);
+    await expect(room.receiver.notifyPlaybackFinished(0.12, true)).resolves.toBe("ok");
+    expect(session.lastHeardMs).toBe(120);
+
+    await session.clear();
+    expect(room.rpcCalls).toEqual([]);
+    await session.aclose();
+  });
+
+  it("two bound-rejected finishes for one segment do not over-increment the ordinal counter", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await session.flushSegment();
+    await nextTick();
+
+    await expect(room.receiver.notifyPlaybackFinished(99, false)).resolves.toBe("reject");
+    await expect(room.receiver.notifyPlaybackFinished(99, false)).resolves.toBe("reject");
+
+    await session.pushPcm(new Int16Array(6400).fill(9), 16000);
+    await expect(room.receiver.notifyPlaybackFinished(0.12, true)).resolves.toBe("ok");
+    expect(session.lastHeardMs).toBe(120);
+
+    await session.clear();
+    expect(room.rpcCalls).toEqual([]);
+    await session.aclose();
+  });
+
+  it("clear() is not blocked by an in-flight capture on a standalone output", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const standalone = session.createAudioOutput(asRoom(room));
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const originalStreamBytes =
+      room.localParticipant.streamBytes.bind(room.localParticipant);
+    room.localParticipant.streamBytes = async (opts) => {
+      await gate;
+      return originalStreamBytes(opts);
+    };
+
+    const capturing = standalone.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+    );
+    await session.clear();
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+
+    release();
+    await capturing;
+    standalone.flush();
+    await nextTick();
+    await session.aclose();
+  });
+
+  it("clear() times out when a session-output capture never settles", { timeout: 20_000 }, async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const writer = room.receiver.openWriter!;
+    const originalWrite = writer.write.bind(writer);
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    writer.write = async (chunk) => {
+      await gate;
+      return originalWrite(chunk);
+    };
+
+    const capturing = output.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+    );
+    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+
+    release();
+    await capturing;
+    await session.aclose();
+  });
+
+  it("a framework capture completing during the gated writer close does not reopen tracking", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const writer = room.receiver.openWriter!;
+    const originalClose = writer.close.bind(writer);
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    writer.close = async () => {
+      await gate;
+      await originalClose();
+    };
+
+    const clearing = session.clear();
+    await nextTick();
+    await output.captureFrame(
+      new AudioFrame(new Int16Array(441).fill(3), 44100, 1, 441),
+    );
+
+    release();
+    await clearing;
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("a finished event at 0.04 after one pushed frame sets lastHeardMs to 40", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(640).fill(7), 16000);
+    await expect(room.receiver.notifyPlaybackFinished(0.04, true)).resolves.toBe("ok");
+    expect(session.lastHeardMs).toBe(40);
+    await session.aclose();
+  });
+
+  it("playbackFinished positions are bounded by the pushed duration (2.0 s captured)", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const positions: number[] = [];
+    session.audioOutput!.on(
+      "playbackFinished",
+      (ev: { playbackPosition: number }) => positions.push(ev.playbackPosition),
+    );
+
+    await session.pushPcm(new Int16Array(96000).fill(7), 48000);
+    await session.flushSegment();
+    await nextTick();
+
+    await expect(room.receiver.notifyPlaybackFinished(1.5, false)).resolves.toBe("ok");
+    expect(positions).toEqual([1.5]);
+
+    await session.pushPcm(new Int16Array(96000).fill(8), 48000);
+    await session.flushSegment();
+    await nextTick();
+
+    await expect(room.receiver.notifyPlaybackFinished(2.04, false)).resolves.toBe("ok");
+    expect(positions[0]).toBe(1.5);
+    expect(positions[1]).toBeCloseTo(2.0, 10);
+
+    for (const [method, payload, caller] of [
+      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: 99.0, interrupted: false }), undefined],
+      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: -1.0, interrupted: false }), undefined],
+      [RPC_PLAYBACK_FINISHED, '{"playback_position":NaN,"interrupted":false}', undefined],
+      [RPC_PLAYBACK_FINISHED, '{"playback_position":Infinity,"interrupted":false}', undefined],
+      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: 1.0, interrupted: 1 }), undefined],
+      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: 1.0, interrupted: "yes" }), undefined],
+      [RPC_PLAYBACK_FINISHED, "not json", undefined],
+      [RPC_PLAYBACK_FINISHED, "[1.5,false]", undefined],
+      [
+        RPC_PLAYBACK_FINISHED,
+        JSON.stringify({ playback_position: 1.0, interrupted: false }),
+        "someone-else",
+      ],
+    ] as const) {
+      await expect(
+        room.receiver.invokeSenderRpc(method, payload, caller),
+      ).resolves.toBe("reject");
+    }
+    expect(positions).toHaveLength(2);
+    expect(positions[0]).toBe(1.5);
+    expect(positions[1]).toBeCloseTo(2.0, 10);
+    await session.aclose();
   });
 });

@@ -159,6 +159,67 @@ describe("parsePlaybackFinishedPayload", () => {
     );
   });
 
+  it("with a pushed-duration bound, clamps within 1.0 s of slack and rejects beyond it", () => {
+    const opts = { maxPositionSeconds: 2.0 };
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({ playback_position: 1.5, interrupted: false }),
+        ...fixedClocks,
+        opts,
+      ),
+    ).toMatchObject({ playbackPosition: 1.5 });
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({ playback_position: 2.04, interrupted: false }),
+        ...fixedClocks,
+        opts,
+      ),
+    ).toMatchObject({ playbackPosition: 2.0 });
+    expect(
+      parsePlaybackFinishedPayload(
+        JSON.stringify({ playback_position: 3.0, interrupted: false }),
+        ...fixedClocks,
+        opts,
+      ),
+    ).toMatchObject({ playbackPosition: 2.0 });
+    for (const position of [3.5, 99.0, -1.0]) {
+      expect(
+        parsePlaybackFinishedPayload(
+          JSON.stringify({ playback_position: position, interrupted: false }),
+          ...fixedClocks,
+          opts,
+        ),
+      ).toBeNull();
+    }
+    expect(parsePlaybackFinishedPayload("{}", ...fixedClocks, opts)).toMatchObject({
+      playbackPosition: 0,
+    });
+  });
+
+  it("without a bound (or with a non-finite one) keeps the global clamp", () => {
+    for (const opts of [
+      undefined,
+      {},
+      { maxPositionSeconds: Number.NaN },
+      { maxPositionSeconds: -1 },
+    ]) {
+      expect(
+        parsePlaybackFinishedPayload(
+          JSON.stringify({ playback_position: -3, interrupted: false }),
+          ...fixedClocks,
+          opts,
+        ),
+      ).toMatchObject({ playbackPosition: 0 });
+      expect(
+        parsePlaybackFinishedPayload(
+          JSON.stringify({ playback_position: 1e9, interrupted: false }),
+          ...fixedClocks,
+          opts,
+        ),
+      ).toMatchObject({ playbackPosition: MAX_PLAYBACK_POSITION_SECONDS });
+    }
+  });
+
   it("ignores worker-stamped wire timestamps, always using local clocks", () => {
     for (const stamps of [
       { received_at_ms: 999000, monotonic_ms: 888000 },
@@ -334,6 +395,110 @@ describe("playback RPC handlers", () => {
 
     expect(result).toBe("reject");
     expect(target.startedAt).toEqual([]);
+  });
+
+  it("finished handler with a bound rejects out-of-range positions without emitting", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackFinishedHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+      () => 2.0,
+    );
+
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: JSON.stringify({ playback_position: 1.5, interrupted: false }),
+      }),
+    ).resolves.toBe("ok");
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: JSON.stringify({ playback_position: 2.04, interrupted: true }),
+      }),
+    ).resolves.toBe("ok");
+    expect(target.finished.map((f) => f.playbackPosition)).toEqual([1.5, 2.0]);
+
+    for (const [callerIdentity, payload] of [
+      ["lingospeak-avatar", JSON.stringify({ playback_position: 99.0, interrupted: false })],
+      ["lingospeak-avatar", JSON.stringify({ playback_position: -1.0, interrupted: false })],
+      ["lingospeak-avatar", '{"playback_position":NaN,"interrupted":false}'],
+      ["lingospeak-avatar", '{"playback_position":Infinity,"interrupted":false}'],
+      ["lingospeak-avatar", JSON.stringify({ playback_position: 1.0, interrupted: 1 })],
+      ["lingospeak-avatar", JSON.stringify({ playback_position: 1.0, interrupted: "yes" })],
+      ["lingospeak-avatar", "not json"],
+      ["lingospeak-avatar", "[1.5,false]"],
+      [
+        "someone-else",
+        JSON.stringify({ playback_position: 1.0, interrupted: false }),
+      ],
+    ] as const) {
+      await expect(handler({ callerIdentity, payload })).resolves.toBe("reject");
+    }
+    expect(target.finished).toHaveLength(2);
+  });
+
+  it("finished handler reads the bound at receipt time", async () => {
+    const target = new RecordingTarget();
+    let bound: number | undefined = 2.0;
+    const handler = createPlaybackFinishedHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+      () => bound,
+    );
+    const five = JSON.stringify({ playback_position: 5, interrupted: false });
+
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: five }),
+    ).resolves.toBe("reject");
+    bound = 10;
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: five }),
+    ).resolves.toBe("ok");
+    bound = undefined;
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: JSON.stringify({ playback_position: 1e9, interrupted: false }),
+      }),
+    ).resolves.toBe("ok");
+    expect(target.finished.map((f) => f.playbackPosition)).toEqual([
+      5,
+      MAX_PLAYBACK_POSITION_SECONDS,
+    ]);
+  });
+
+  it("finished handler counts destination-caller parse rejects only", async () => {
+    const target = new RecordingTarget();
+    let rejected = 0;
+    const handler = createPlaybackFinishedHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+      undefined,
+      () => {
+        rejected += 1;
+      },
+    );
+    const valid = JSON.stringify({ playback_position: 0.8, interrupted: false });
+
+    await expect(
+      handler({ callerIdentity: "someone-else", payload: valid }),
+    ).resolves.toBe("reject");
+    expect(rejected).toBe(0);
+
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: "not json" }),
+    ).resolves.toBe("reject");
+    expect(rejected).toBe(1);
+
+    await expect(
+      handler({ callerIdentity: "lingospeak-avatar", payload: valid }),
+    ).resolves.toBe("ok");
+    expect(rejected).toBe(1);
+    expect(target.finished).toHaveLength(1);
   });
 
   it("rebinding: each room's handler forwards only to its own output", async () => {
