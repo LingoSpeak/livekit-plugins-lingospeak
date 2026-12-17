@@ -25,6 +25,7 @@ from livekit.plugins.lingospeak import (
     AUDIO_STREAM_TOPIC,
     RPC_CLEAR_BUFFER,
     RPC_PLAYBACK_FINISHED,
+    RPC_PLAYBACK_SCHEDULED,
     RPC_PLAYBACK_STARTED,
     AvatarWorker,
     LingospeakAvatarConfig,
@@ -151,6 +152,7 @@ def test_frozen_names_match_the_pinned_framework_contract() -> None:
     assert RPC_CLEAR_BUFFER == framework.RPC_CLEAR_BUFFER == "lk.clear_buffer"
     assert RPC_PLAYBACK_STARTED == framework.RPC_PLAYBACK_STARTED == "lk.playback_started"
     assert RPC_PLAYBACK_FINISHED == framework.RPC_PLAYBACK_FINISHED == "lk.playback_finished"
+    assert RPC_PLAYBACK_SCHEDULED == "lingospeak.playback_scheduled"
     assert AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE == "sample_rate"
     assert AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE == "num_channels"
 
