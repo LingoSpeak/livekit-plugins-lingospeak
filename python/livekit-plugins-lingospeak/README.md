@@ -222,6 +222,24 @@ Runnable versions of every sample on the
 [Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)
 live in [`examples/`](https://github.com/LingoSpeak/livekit-plugins-lingospeak/tree/main/python/livekit-plugins-lingospeak/examples).
 
+### Customer playback (you play the voice)
+
+Set `publish_audio=False` on `LingospeakAvatarConfig` when you play the
+voice yourself. The avatar then publishes video only and never publishes
+or captures its `avatar_audio` track, so the voice cannot play twice from
+the avatar participant. In this mode the generator, `AvatarSession`, and
+`AvatarWorker` emit a `playback_scheduled` event per yielded speech
+frame. Each event carries `play_at_ms` (absolute epoch milliseconds): the
+frame's presented-audio time minus `play_at_lead_ms` (200 ms by default),
+where presented-audio time is the yield time plus the same 20 ms
+presentation hold applied to published audio, so your audio stays in sync
+with the held video exactly as published audio does. Plus `segment_seq`,
+`frame_index`, `sample_rate`, and `samples_per_frame` to
+slice your own audio buffer by. A `play_at_ms` already in the past means
+play that chunk immediately. Hosted billing refuses the combination of
+`publish_audio=False` with hosted billing, because hosted time is billed
+from played speech, which the worker cannot observe in this mode.
+
 ## Standalone-worker audio wire contract
 
 A sender that is not using the Agents path streams one reply segment at a
