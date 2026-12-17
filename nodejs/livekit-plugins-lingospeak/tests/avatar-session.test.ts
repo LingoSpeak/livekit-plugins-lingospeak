@@ -831,6 +831,289 @@ describe("LingospeakAvatarSession", () => {
     await session.aclose();
   });
 
+  it("pushPcm capture that never settles times out and interrupts the segment (PR19 parity)", { timeout: 20_000 }, async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const writer = room.receiver.openWriter!;
+    const originalWrite = writer.write.bind(writer);
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    writer.write = async (chunk) => {
+      await gate;
+      return originalWrite(chunk);
+    };
+
+    const pushing = session.pushPcm(new Int16Array(12800).fill(9), 16000);
+    await expect(pushing).rejects.toThrow(/timed out/);
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+
+    release();
+    await nextTick();
+    await session.aclose();
+  });
+
+  it("clear() interrupts the segment even when an in-flight capture never settles (PR87/PR19 parity)", { timeout: 20_000 }, async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const writer = room.receiver.openWriter!;
+    const originalWrite = writer.write.bind(writer);
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    writer.write = async (chunk) => {
+      await gate;
+      return originalWrite(chunk);
+    };
+
+    const capturing = output.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+    );
+    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+
+    release();
+    await capturing;
+    await session.aclose();
+  });
+
+  it("a capture completing after a timed-out clear does not reopen segment tracking (PR84 epoch parity)", { timeout: 20_000 }, async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await nextTick();
+
+    const writer = room.receiver.openWriter!;
+    const originalWrite = writer.write.bind(writer);
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    writer.write = async (chunk) => {
+      await gate;
+      return originalWrite(chunk);
+    };
+
+    const capturing = output.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+    );
+    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+
+    release();
+    await capturing;
+    await expect(room.receiver.notifyPlaybackFinished(0.4, true)).resolves.toBe("ok");
+    await session.clear();
+    expect(room.rpcCalls).toHaveLength(1);
+    await session.aclose();
+  });
+
+  it("clear() during a wedged first-frame capture rejects and the next push is clean (review 6374262526)", { timeout: 20_000 }, async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    // Wedge the very first capture before its first write: the SDK
+    // capture awaits streamBytes, so no segment tracking has opened
+    // yet when clear() runs. No writer exists at clear time, so the
+    // interrupt lands when the abandoned capture settles stale and
+    // its late-created stream must be discarded worker-side, never
+    // delivered as a completed segment.
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const originalStreamBytes =
+      room.localParticipant.streamBytes.bind(room.localParticipant);
+    room.localParticipant.streamBytes = async (opts) => {
+      await gate;
+      return originalStreamBytes(opts);
+    };
+
+    const capturing = output.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(3), 16000, 1, 640),
+    );
+    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+    expect(room.rpcCalls).toEqual([]);
+
+    release();
+    await capturing;
+    for (let i = 0; i < 5; i++) {
+      await nextTick();
+    }
+    expect(room.receiver.openWriter).toBeNull();
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("an abandoned pre-write pushPcm capture never orphans a wire stream (review 6374262526)", { timeout: 30_000 }, async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    // Wedge the capture before its first write (at streamBytes, not
+    // at writer.write): after the timeout interrupts, the abandoned
+    // SDK capture resumes and would reopen the discarded segment on
+    // the wire unless the stale settle closes the orphan writer.
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const originalStreamBytes =
+      room.localParticipant.streamBytes.bind(room.localParticipant);
+    room.localParticipant.streamBytes = async (opts) => {
+      await gate;
+      return originalStreamBytes(opts);
+    };
+
+    const pushing = session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    await expect(pushing).rejects.toThrow(/timed out/);
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+
+    release();
+    for (let i = 0; i < 5; i++) {
+      await nextTick();
+    }
+    expect(room.receiver.openWriter).toBeNull();
+
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("clear() during a first frame wedged at the write interrupts the live wire stream (review 6374479527)", { timeout: 20_000 }, async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+    const output = session.audioOutput!;
+
+    // Wedge the very first capture at writer.write: the SDK writer —
+    // a worker-visible stream — already exists before clear() runs,
+    // even though no segment tracking has opened. clear() must send
+    // lk.clear_buffer for that stream, not just surface its timeout.
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const originalStreamBytes =
+      room.localParticipant.streamBytes.bind(room.localParticipant);
+    room.localParticipant.streamBytes = async (opts) => {
+      const writer = await originalStreamBytes(opts);
+      const originalWrite = writer.write.bind(writer);
+      writer.write = async (chunk) => {
+        await gate;
+        return originalWrite(chunk);
+      };
+      return writer;
+    };
+
+    const capturing = output.captureFrame(
+      new AudioFrame(new Int16Array(640).fill(3), 16000, 1, 640),
+    );
+    for (let i = 0; i < 20 && room.receiver.openWriter === null; i++) {
+      await nextTick();
+    }
+    expect(room.receiver.openWriter).not.toBeNull();
+    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+    expect(room.rpcCalls).toEqual([
+      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+    ]);
+    expect(room.receiver.clearedOpenSegments).toBe(1);
+
+    release();
+    await capturing;
+    for (let i = 0; i < 5; i++) {
+      await nextTick();
+    }
+    expect(room.receiver.openWriter).toBeNull();
+
+    const fresh = new Int16Array(6400).fill(9);
+    await session.pushPcm(fresh, 16000);
+    await session.flushSegment();
+    await nextTick();
+    expect(room.receiver.segments).toHaveLength(1);
+    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+      new Uint8Array(fresh.buffer),
+    );
+    await session.aclose();
+  });
+
+  it("aclose() waits for queued sender work instead of resolving under it (PR63 parity)", async () => {
+    const room = new FakeRoom();
+    const agent = new FakeAgentSession();
+    const session = new LingospeakAvatarSession();
+    await session.start(asAgentSession(agent), asRoom(room));
+
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    const originalStreamBytes =
+      room.localParticipant.streamBytes.bind(room.localParticipant);
+    room.localParticipant.streamBytes = async (opts) => {
+      await gate;
+      return originalStreamBytes(opts);
+    };
+
+    const pushing = session.pushPcm(new Int16Array(6400).fill(7), 16000);
+    let acloseSettled = false;
+    const closing = session.aclose().then(() => {
+      acloseSettled = true;
+    });
+    await nextTick();
+    await nextTick();
+    try {
+      expect(acloseSettled).toBe(false);
+    } finally {
+      release();
+    }
+
+    await pushing;
+    await closing;
+    expect(acloseSettled).toBe(true);
+    expect(room.receiver.openWriter).not.toBeNull();
+    expect(concatChunks(room.receiver.openWriter!.chunks)).toEqual(
+      new Uint8Array(new Int16Array(6400).fill(7).buffer),
+    );
+    await session.aclose();
+  });
+
   it("a framework capture completing during the gated writer close does not reopen tracking", async () => {
     const room = new FakeRoom();
     const agent = new FakeAgentSession();
