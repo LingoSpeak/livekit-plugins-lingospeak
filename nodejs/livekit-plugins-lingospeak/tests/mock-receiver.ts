@@ -26,6 +26,7 @@ import {
   RPC_CLEAR_BUFFER,
   RPC_PLAYBACK_FINISHED,
   RPC_PLAYBACK_STARTED,
+  RPC_SET_STATE,
 } from "../src/constants.js";
 
 export interface RpcInvocationDataLike {
@@ -179,6 +180,7 @@ export class FakeLocalParticipant {
   readonly identity = "agent-under-test";
   readonly rpcHandlers = new Map<string, RpcHandlerLike>();
   readonly trackPublications = new Map<string, { kind: TrackKind }>();
+  readonly rpcResponseTimeouts: (number | undefined)[] = [];
 
   constructor(private readonly room: FakeRoom) {}
 
@@ -190,8 +192,14 @@ export class FakeLocalParticipant {
     destinationIdentity: string;
     method: string;
     payload: string;
+    responseTimeout?: number;
   }): Promise<string> {
-    return this.room.routeRpc(req);
+    this.rpcResponseTimeouts.push(req.responseTimeout);
+    return this.room.routeRpc({
+      destinationIdentity: req.destinationIdentity,
+      method: req.method,
+      payload: req.payload,
+    });
   }
 
   registerRpcMethod(method: string, handler: RpcHandlerLike): void {
@@ -214,6 +222,10 @@ export class FakeRoom extends EventEmitter {
   readonly rpcCalls: RpcCall[] = [];
   /** When true, `lk.clear_buffer` RPCs reject (sender-side failure path). */
   failClearBuffer = false;
+  /** Number of upcoming `lingospeak.set_state` RPCs that reject. */
+  failSetState = 0;
+  /** Number of upcoming `lingospeak.set_state` RPCs answered `"reject"`. */
+  rejectSetState = 0;
 
   constructor(receiverIdentity = "lingospeak-avatar") {
     super();
@@ -234,6 +246,22 @@ export class FakeRoom extends EventEmitter {
   /** Route a sender `performRpc` the way the room would deliver it. */
   routeRpc(req: RpcCall): Promise<string> {
     this.rpcCalls.push({ ...req });
+    if (req.method === RPC_SET_STATE) {
+      if (req.destinationIdentity !== this.receiver.identity) {
+        return Promise.reject(
+          new Error(`participant ${req.destinationIdentity} not found`),
+        );
+      }
+      if (this.failSetState > 0) {
+        this.failSetState -= 1;
+        return Promise.reject(new Error("mock set_state RPC failure"));
+      }
+      if (this.rejectSetState > 0) {
+        this.rejectSetState -= 1;
+        return Promise.resolve("reject");
+      }
+      return Promise.resolve("ok");
+    }
     if (req.method !== RPC_CLEAR_BUFFER) {
       return Promise.reject(new Error(`unsupported RPC method ${req.method}`));
     }
