@@ -206,11 +206,13 @@ FRAME_SECONDS = 0.04
 PRESENTATION_VIDEO_DELAY_FRAMES = 2
 # Audio frames are held back this many milliseconds in the runner before
 # they are pushed beside their video, shifting presented audio later
-# against the held video. The offline clip_lead replay on the six
-# retained captures (issue 69 counted3 root cause) measured +20 ms
-# moving every negative lead 20 ms toward zero with SyncNet still at
-# zero frames on every arm, so the hold is 960 samples at 48 kHz.
-PRESENTATION_AUDIO_HOLD_MS = 20
+# against the held video. The hold is zero while the helper carries its
+# own 20 ms sample-granular mouth-lead compensation: the generation-only
+# replay on the six retained captures centres the presented lead near
+# zero with that compensation alone (worst margin 17 ms to the 40 ms
+# bound), and a positive hold here would stack a second full 20 ms
+# shift on top. Raise it only together with a matching helper retune.
+PRESENTATION_AUDIO_HOLD_MS = 0
 ENGINE_ERROR_BUDGET = 3
 OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
