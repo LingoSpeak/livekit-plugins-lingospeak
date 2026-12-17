@@ -359,6 +359,33 @@ export function parsePlaybackScheduledPayload(
   return { playAtMs, segmentSeq, frameIndex, sampleRate, samplesPerFrame, receivedAtMs, monotonicMs };
 }
 
+/**
+ * Ordering and seal state shared by the finished and scheduled
+ * handlers one sender output registers on a room. Mirrors the Python
+ * sender (`avatar.py` `_handle_playback_finished` /
+ * `_handle_playback_scheduled`): an accepted interrupted finish seals
+ * the last accepted schedule segment, and a later schedule for the
+ * sealed segment (or an older one) rejects without advancing state,
+ * while the next segment's first accepted schedule clears the seal.
+ * A normal finish never seals, matching the Python sender where the
+ * scheduled tail of a finished segment still plays.
+ */
+export interface PlaybackScheduleOrderingState {
+  lastSegmentSeq: number | null;
+  lastFrameIndex: number | null;
+  lastPlayAtMs: number | null;
+  sealedSegmentSeq: number | null;
+}
+
+export function createPlaybackScheduleOrderingState(): PlaybackScheduleOrderingState {
+  return {
+    lastSegmentSeq: null,
+    lastFrameIndex: null,
+    lastPlayAtMs: null,
+    sealedSegmentSeq: null,
+  };
+}
+
 export function createPlaybackFinishedHandler(
   target: PlaybackRpcTarget,
   destinationIdentity: string,
@@ -366,6 +393,7 @@ export function createPlaybackFinishedHandler(
   monotonicNow: () => number = () => performance.now(),
   maxPositionSeconds?: () => number | undefined,
   onDestinationReject?: () => void,
+  scheduleState?: PlaybackScheduleOrderingState,
 ): PlaybackRpcHandler {
   let lastMonotonicMs = -Infinity;
   return async (data) => {
@@ -383,6 +411,13 @@ export function createPlaybackFinishedHandler(
       parsed.monotonicMs = lastMonotonicMs;
     } else {
       lastMonotonicMs = parsed.monotonicMs;
+    }
+    if (
+      parsed.interrupted &&
+      scheduleState !== undefined &&
+      scheduleState.lastSegmentSeq !== null
+    ) {
+      scheduleState.sealedSegmentSeq = scheduleState.lastSegmentSeq;
     }
     target.onPlaybackFinished(parsed);
     return "ok";
@@ -405,10 +440,14 @@ export function createPlaybackStartedHandler(
 
 /**
  * Creates the `lingospeak.playback_scheduled` handler for one target.
- * Ordering state lives in this closure: `segment_seq` never
+ * Ordering state lives in `scheduleState` (one shared with the
+ * finished handler when registered through
+ * `registerPlaybackRpcHandlers`, so an accepted interrupted finish
+ * can seal the current segment): `segment_seq` never
  * decreases, `frame_index` strictly increases within a segment, and
  * `play_at_ms` never decreases (mirroring the Python sender). A
- * caller mismatch, a parse failure and an ordering violation all
+ * caller mismatch, a parse failure, a sealed-segment schedule and
+ * an ordering violation all
  * return `"reject"` without advancing that state, so a dropped or
  * forged frame cannot wedge the following real ones. An accepted
  * payload advances the state first, then calls
@@ -424,10 +463,8 @@ export function createPlaybackScheduledHandler(
   destinationIdentity: string,
   now: () => number = Date.now,
   monotonicNow: () => number = () => performance.now(),
+  scheduleState: PlaybackScheduleOrderingState = createPlaybackScheduleOrderingState(),
 ): PlaybackRpcHandler {
-  let lastSegmentSeq: number | null = null;
-  let lastFrameIndex: number | null = null;
-  let lastPlayAtMs: number | null = null;
   return async (data) => {
     if (data?.callerIdentity !== destinationIdentity) {
       return "reject";
@@ -436,24 +473,34 @@ export function createPlaybackScheduledHandler(
     if (parsed === null) {
       return "reject";
     }
-    if (lastSegmentSeq !== null) {
-      if (parsed.segmentSeq < lastSegmentSeq) {
+    if (
+      scheduleState.sealedSegmentSeq !== null &&
+      parsed.segmentSeq <= scheduleState.sealedSegmentSeq
+    ) {
+      return "reject";
+    }
+    if (scheduleState.lastSegmentSeq !== null) {
+      if (parsed.segmentSeq < scheduleState.lastSegmentSeq) {
         return "reject";
       }
       if (
-        parsed.segmentSeq === lastSegmentSeq &&
-        lastFrameIndex !== null &&
-        parsed.frameIndex <= lastFrameIndex
+        parsed.segmentSeq === scheduleState.lastSegmentSeq &&
+        scheduleState.lastFrameIndex !== null &&
+        parsed.frameIndex <= scheduleState.lastFrameIndex
       ) {
         return "reject";
       }
-      if (lastPlayAtMs !== null && parsed.playAtMs < lastPlayAtMs) {
+      if (
+        scheduleState.lastPlayAtMs !== null &&
+        parsed.playAtMs < scheduleState.lastPlayAtMs
+      ) {
         return "reject";
       }
     }
-    lastSegmentSeq = parsed.segmentSeq;
-    lastFrameIndex = parsed.frameIndex;
-    lastPlayAtMs = parsed.playAtMs;
+    scheduleState.lastSegmentSeq = parsed.segmentSeq;
+    scheduleState.lastFrameIndex = parsed.frameIndex;
+    scheduleState.lastPlayAtMs = parsed.playAtMs;
+    scheduleState.sealedSegmentSeq = null;
     try {
       target.onPlaybackScheduled?.(parsed);
     } catch (err) {
@@ -499,6 +546,7 @@ export function registerPlaybackRpcHandlers(
   maxPositionSeconds?: () => number | undefined,
   onDestinationReject?: () => void,
 ): () => void {
+  const scheduleState = createPlaybackScheduleOrderingState();
   const finished = createPlaybackFinishedHandler(
     target,
     destinationIdentity,
@@ -506,6 +554,7 @@ export function registerPlaybackRpcHandlers(
     undefined,
     maxPositionSeconds,
     onDestinationReject,
+    scheduleState,
   );
   const started = waitPlaybackStart
     ? createPlaybackStartedHandler(target, destinationIdentity)
@@ -516,6 +565,7 @@ export function registerPlaybackRpcHandlers(
     destinationIdentity,
     undefined,
     undefined,
+    scheduleState,
   );
   const scheduled: PlaybackRpcHandler = async (data) =>
     cleared ? "reject" : scheduledInner(data);

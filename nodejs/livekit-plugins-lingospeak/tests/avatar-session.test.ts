@@ -1294,6 +1294,40 @@ describe("LingospeakAvatarSession", () => {
     await session.aclose();
   });
 
+  it("an interrupted finish seals the segment against late schedules at session level (Python test_interrupted_finish_seals_segment_against_late_schedule)", async () => {
+    const room = new FakeRoom();
+    const received: PlaybackScheduledPayload[] = [];
+    const session = new LingospeakAvatarSession({
+      onPlaybackScheduled: (event) => received.push(event),
+    });
+    session.createAudioOutput(asRoom(room));
+    await nextTick();
+
+    const schedule = (segmentSeq: number, frameIndex: number, playAtMs: number) =>
+      room.receiver.invokeSenderRpc(
+        RPC_PLAYBACK_SCHEDULED,
+        JSON.stringify({
+          segment_seq: segmentSeq,
+          frame_index: frameIndex,
+          play_at_ms: playAtMs,
+          sample_rate: 24000,
+          samples_per_frame: 960,
+        }),
+      );
+
+    await expect(schedule(3, 7, 1000)).resolves.toBe("ok");
+    await expect(room.receiver.notifyPlaybackFinished(0.28, true)).resolves.toBe("ok");
+    // Late schedule for the interrupted segment: rejected, and the
+    // customer sink never sees it.
+    await expect(schedule(3, 8, 1040)).resolves.toBe("reject");
+    await expect(schedule(4, 0, 1080)).resolves.toBe("ok");
+    expect(received.map((e) => [e.segmentSeq, e.frameIndex, e.playAtMs])).toEqual([
+      [3, 7, 1000],
+      [4, 0, 1080],
+    ]);
+    await session.aclose();
+  });
+
   it("without onPlaybackScheduled the scheduled handler still registers and returns ok", async () => {
     const room = new FakeRoom();
     const session = new LingospeakAvatarSession();
