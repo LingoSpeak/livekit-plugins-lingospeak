@@ -16,6 +16,8 @@
  * dataclass (`livekit/agents/voice/io.py` in 1.9.2).
  */
 export const AUDIO_STREAM_TOPIC = "lk.audio_stream" as const;
+export const AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate" as const;
+export const AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE = "num_channels" as const;
 export const RPC_CLEAR_BUFFER = "lk.clear_buffer" as const;
 export const RPC_PLAYBACK_STARTED = "lk.playback_started" as const;
 export const RPC_PLAYBACK_FINISHED = "lk.playback_finished" as const;

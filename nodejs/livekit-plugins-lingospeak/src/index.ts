@@ -1,4 +1,6 @@
 export {
+  AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE,
+  AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE,
   AUDIO_STREAM_TOPIC,
   RPC_CLEAR_BUFFER,
   RPC_PLAYBACK_FINISHED,
@@ -8,6 +10,7 @@ export {
   DEFAULT_DESTINATION_IDENTITY,
   LingospeakAvatarSession,
   type LingospeakAvatarSessionOptions,
+  type PushPcmOptions,
 } from "./avatar-session.js";
 
 /** Alias mirroring the Python package (`AvatarSession = LingospeakAvatarSession` in `livekit.plugins.lingospeak`). */
