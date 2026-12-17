@@ -15,7 +15,10 @@
  * `synchronized_transcript`) per the Python `PlaybackFinishedEvent`
  * dataclass (`livekit/agents/voice/io.py` in 1.9.2). Avatar listening
  * state travels the other way: the bound sender calls
- * `lingospeak.set_state` with the plain state name as payload.
+ * `lingospeak.set_state` with the plain state name as payload. In
+ * customer playback mode the worker sends the bound sender one
+ * `lingospeak.playback_scheduled` RPC per speech frame, carrying the
+ * frame's absolute `play_at_ms` epoch time on the lip timeline.
  */
 export const AUDIO_STREAM_TOPIC = "lk.audio_stream" as const;
 export const AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate" as const;
@@ -24,6 +27,7 @@ export const RPC_CLEAR_BUFFER = "lk.clear_buffer" as const;
 export const RPC_PLAYBACK_STARTED = "lk.playback_started" as const;
 export const RPC_PLAYBACK_FINISHED = "lk.playback_finished" as const;
 export const RPC_SET_STATE = "lingospeak.set_state" as const;
+export const RPC_PLAYBACK_SCHEDULED = "lingospeak.playback_scheduled" as const;
 
 /** Avatar listening state sent by `lingospeak.set_state`. */
 export type AvatarState = "idle" | "listening" | "thinking";
