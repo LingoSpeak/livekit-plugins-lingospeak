@@ -220,25 +220,64 @@ than fed without bound.
 
 Runnable versions of every sample on the
 [Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)
-live in [`examples/`](https://github.com/LingoSpeak/livekit-plugins-lingospeak/tree/main/python/livekit-plugins-lingospeak/examples).
+live in [`examples/`](https://github.com/LingoSpeak/livekit-plugins-lingospeak/tree/main/python/livekit-plugins-lingospeak/examples)
+in this package.
 
 ### Customer playback (you play the voice)
 
 Set `publish_audio=False` on `LingospeakAvatarConfig` when you play the
 voice yourself. The avatar then publishes video only and never publishes
 or captures its `avatar_audio` track, so the voice cannot play twice from
-the avatar participant. In this mode the generator, `AvatarSession`, and
-`AvatarWorker` emit a `playback_scheduled` event per yielded speech
-frame. Each event carries `play_at_ms` (absolute epoch milliseconds): the
-frame's presented-audio time minus `play_at_lead_ms` (200 ms by default),
-where presented-audio time is the yield time plus the same 20 ms
-presentation hold applied to published audio, so your audio stays in sync
-with the held video exactly as published audio does. Plus `segment_seq`,
-`frame_index`, `sample_rate`, and `samples_per_frame` to
-slice your own audio buffer by. A `play_at_ms` already in the past means
-play that chunk immediately. Hosted billing refuses the combination of
-`publish_audio=False` with hosted billing, because hosted time is billed
-from played speech, which the worker cannot observe in this mode.
+the avatar participant. Double playback is impossible by construction on
+the avatar side: with publication and capture both closed, no copy of
+the voice ever leaves the avatar participant, whatever the customer
+sends it. That covers the avatar participant only. Playing the same
+speech twice through your own side is still possible, so use exactly one
+scheduled sink: your own player, driven by the schedule. The default
+`AgentSession` audio output has no per-chunk timing input and is not a
+supported sink in this mode. Do not also play the same speech through
+another output, track, or device.
+
+In this mode the generator, `AvatarSession`, and `AvatarWorker` emit a
+`playback_scheduled` event per yielded speech frame. Each event carries
+`play_at_ms` (absolute epoch milliseconds): the frame's presented-audio
+time minus `play_at_lead_ms` (200 ms by default), where presented-audio
+time is the yield time plus the same 20 ms presentation hold applied to
+published audio, so your audio stays in sync with the held video exactly
+as published audio does. Plus `segment_seq`, `frame_index`,
+`sample_rate`, and `samples_per_frame` to slice your own audio buffer
+by. Hand each slice to your player at its own `play_at_ms`. A
+`play_at_ms` already in the past means play that chunk immediately:
+never drop a chunk for lateness and never bunch catch-up chunks
+together, because every chunk targets its own absolute time. When a
+segment is interrupted, `playback_finished` carries
+`interrupted=True`: drop every unplayed chunk of that segment and stop
+your sink. On a clean finish, play the remaining scheduled tail, then
+finish.
+
+Runnable examples live in
+[`examples/customer_playback.py`](examples/customer_playback.py):
+
+- `speak_pcm_scheduled(avatar, chunks, sample_rate, play, stop=...)` for
+  `push_pcm` users. It pushes float mono PCM at one constant rate, cuts
+  each scheduled slice from the buffered samples by `samples_per_frame`,
+  and calls your non-blocking `play(slice, sample_rate, play_at_ms)`.
+  `play` owns delaying the slice in your player until `play_at_ms`.
+- `CustomerPlaybackAudioOutput(inner, play, sample_rate=..., stop=...)`
+  for Agents users. It wraps the session audio output, forwards every
+  frame to it byte for byte, buffers the int16 samples, and plays
+  scheduled slices itself. Wire its `on_playback_scheduled` to the
+  session's `playback_scheduled` event as the primary route: the
+  session re-emits every accepted schedule there in both in-process and
+  sender modes. In sender mode only, the inner output's `on_play_at`
+  is an alternative route that bypasses the session event. Never wire
+  both routes, and do not assign `on_play_at` in avatar-session mode,
+  where the inner output receives no schedules, so that route is dead
+  and also overwrites the session forwarding callback.
+
+Hosted billing refuses the combination of `publish_audio=False` with
+hosted billing, because hosted time is billed from played speech, which
+the worker cannot observe in this mode.
 
 ## Standalone-worker audio wire contract
 
@@ -268,6 +307,15 @@ time to the avatar worker participant. The frozen contract (also in the
   methods (`register_rpc_method`) before streaming, or these notifications
   fail in the receiver and are retried.
   cleared.
+- Customer playback: in `publish_audio=False` mode the worker sends one
+  `lingospeak.playback_scheduled` RPC per speech frame to the bound
+  sender only. The payload carries `segment_seq`, `frame_index`,
+  `play_at_ms`, `sample_rate`, and `samples_per_frame`. Python senders
+  receive each accepted schedule through the validated sender output's
+  `on_play_at` callback and through the session's `playback_scheduled`
+  event. Schedules from any other participant are rejected, and a lost
+  schedule shows up as a `frame_index` gap that the next absolute
+  `play_at_ms` resyncs.
 - Listening state: `set_state("idle" | "listening" | "thinking")` on the
   generator, `AvatarSession`, or `AvatarWorker`, or the
   `lingospeak.set_state` RPC from the bound sender only (plain state name
@@ -282,7 +330,8 @@ time to the avatar worker participant. The frozen contract (also in the
 The contract names are exported from the package
 (`AUDIO_STREAM_TOPIC`, `AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE`,
 `AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE`, `RPC_CLEAR_BUFFER`,
-`RPC_PLAYBACK_STARTED`, `RPC_PLAYBACK_FINISHED`, `RPC_SET_STATE`).
+`RPC_PLAYBACK_STARTED`, `RPC_PLAYBACK_FINISHED`, `RPC_SET_STATE`,
+`RPC_PLAYBACK_SCHEDULED`).
 
 ## Behavior
 
