@@ -254,6 +254,129 @@ def test_interrupt_after_flush_presents_pumped_fade_tail() -> None:
     asyncio.run(scenario())
 
 
+def test_interrupt_does_not_preserve_tail_without_ends_reply_or_speech_tail() -> None:
+    """Only a non-speech run ending the reply is preserved as fade tail.
+
+    A trailing non-speech run whose last frame does not end the reply
+    is dropped with the stale queue, and a trailing speech frame is
+    never kept as the fade tail even when it ends the reply. In both
+    cases the interrupted segment end is followed straight by the
+    pure rest picture.
+    """
+
+    async def wait_queued(gen, expected: int) -> None:
+        deadline = time.monotonic() + 5
+        while len(gen._queue) + len(gen._pending) < expected:
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.001)
+
+    async def scenario(*, flush: bool, silence_frames: int) -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(16000, 0.4):
+                await gen.push_audio(frame)
+            silence = rtc.AudioFrame(bytes(2 * 640), 16000, 1, 640)
+            for _ in range(silence_frames):
+                await gen.push_audio(silence)
+            if flush:
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            videos = []
+            while len(videos) < 3:
+                item = await next_item(agen)
+                if isinstance(item, rtc.VideoFrame):
+                    videos.append(item)
+            await wait_queued(gen, 10 + silence_frames - 3)
+            assert gen.clear() == 120
+            await wait_for_engine_interrupt(fake)
+
+            end = await next_item(agen)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+
+            # Nothing was preserved: the next presented frame is the
+            # pure rest picture, ahead of it no tail or stale speech
+            # frame, and no audio follows the interrupt.
+            idle = await next_item(agen)
+            assert isinstance(idle, rtc.VideoFrame)
+            assert bytes(idle.data)[0] == 255
+            assert gen.stats["audio_frames_yielded"] == 3
+        finally:
+            await gen.aclose()
+
+    # Trailing non-speech frames (tags 10, 11, 12) whose last frame
+    # does not end the reply: not a fade tail, dropped with the queue.
+    asyncio.run(scenario(flush=False, silence_frames=3))
+    # Trailing speech frame (tag 9) ending the reply: a speech frame
+    # is never kept as the fade tail.
+    asyncio.run(scenario(flush=True, silence_frames=0))
+
+
+def test_interrupt_after_flush_defers_tail_frames_beyond_drain_cap_in_order() -> None:
+    """A preserved tail longer than the drain cap defers in order.
+
+    The drain presents at most five of the preserved tail frames. The
+    overflow is marked idle and requeued, so it still presents
+    video-only, in its original order, ahead of fresh idle frames,
+    with no audio and no new playback start.
+    """
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        events: list = []
+        gen.on("playback_started", lambda ev: events.append(("started", ev)))
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(16000, 0.4):
+                await gen.push_audio(frame)
+            silence = rtc.AudioFrame(bytes(2 * 640), 16000, 1, 640)
+            for _ in range(7):
+                await gen.push_audio(silence)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            videos = []
+            while len(videos) < 3:
+                item = await next_item(agen)
+                if isinstance(item, rtc.VideoFrame):
+                    videos.append(item)
+            deadline = time.monotonic() + 5
+            while len(gen._queue) + len(gen._pending) < 14:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            assert gen.clear() == 120
+            starts_before = len(events)
+            await wait_for_engine_interrupt(fake)
+
+            end = await next_item(agen)
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is True
+
+            drained = []
+            for _ in range(5):
+                item = await next_item(agen)
+                assert isinstance(item, rtc.VideoFrame)
+                drained.append(bytes(item.data)[0])
+            assert drained == [10, 11, 12, 13, 14]
+
+            deferred = []
+            for _ in range(2):
+                item = await next_item(agen)
+                assert isinstance(item, rtc.VideoFrame)
+                deferred.append(bytes(item.data)[0])
+            assert deferred == [15, 16]
+            assert gen.stats["audio_frames_yielded"] == 3
+            assert len(events) == starts_before
+
+            idle = await next_item(agen)
+            assert isinstance(idle, rtc.VideoFrame)
+            assert bytes(idle.data)[0] == 255
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_closing_drain_is_capped_at_five_frames() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
@@ -315,22 +438,41 @@ def test_closing_drain_is_capped_at_five_frames() -> None:
 
 
 def test_queued_frames_yield_while_a_topup_poke_is_blocked() -> None:
-    class BlockingEngine(FakeEngine):
-        def __init__(self) -> None:
-            super().__init__()
-            self.release = threading.Event()
-            self.armed = False
+    """Queued frames present while the background poke is still blocked.
 
-        def pump_frames(self):  # type: ignore[override]
-            if self.armed:
-                self.release.wait(timeout=10)
-            return super().pump_frames()
+    Choreography is ordered by events, not by polling deadlines. All
+    audio is fed and flushed before iteration starts, so the warmup
+    pump (the first) deterministically queues the whole batch. The
+    next pump is the background top-up poke: the queue is non-empty
+    and below the top-up threshold, and the single-thread engine
+    executor serializes pump calls, so no other pump can intervene.
+    That poke signals `poke_entered` and blocks. The segment end must
+    then arrive while the poke task is still in flight and the poke
+    has not been released: queued frames never awaited it.
+    """
+
+    class BlockingEngine(FakeEngine):
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            super().__init__()
+            self._loop = loop
+            self.pump_calls = 0
+            self.release = threading.Event()
+            self.poke_entered = asyncio.Event()
+
+        def pump_frames(self, presented=None):  # type: ignore[override]
+            self.pump_calls += 1
+            if self.pump_calls == 2:
+                self._loop.call_soon_threadsafe(self.poke_entered.set)
+                # Released by the test's finally on every path out.
+                self.release.wait()
+            return super().pump_frames(presented)
 
     async def scenario() -> None:
-        fake = BlockingEngine()
-        gen = make_generator(fake, fps=25.0)
+        fake = BlockingEngine(asyncio.get_running_loop())
+        gen = make_generator(fake)
         agen = gen.__aiter__()
         items: list = []
+        task: asyncio.Task | None = None
 
         async def collect() -> None:
             async for item in agen:
@@ -338,35 +480,33 @@ def test_queued_frames_yield_while_a_topup_poke_is_blocked() -> None:
                 if isinstance(item, AudioSegmentEnd):
                     return
 
-        task = asyncio.create_task(collect())
         try:
-            for frame in tone_frames(16000, 0.2):
+            for frame in tone_frames(16000, 0.4):
                 await gen.push_audio(frame)
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-
-            async def videos() -> list:
-                return [
-                    item
-                    for item in items
-                    if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
-                ]
-
-            deadline = time.monotonic() + 5
-            while len(await videos()) < 2:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.001)
-            fake.armed = True
-            deadline = time.monotonic() + 5
-            while len(await videos()) < 5:
-                assert time.monotonic() < deadline, "queued frames starved behind a blocked poke"
-                await asyncio.sleep(0.001)
-            fake.release.set()
-            fake.armed = False
+            task = asyncio.create_task(collect())
+            # The wait_for timeouts are hang guards only; ordering below
+            # comes from the events, never from elapsed time.
+            await asyncio.wait_for(fake.poke_entered.wait(), timeout=5)
             await asyncio.wait_for(task, timeout=5)
+            # The segment end arrived while the poke was still blocked:
+            # it was never released, and its task is still in flight.
+            assert not fake.release.is_set()
+            topup = gen._topup_task
+            assert topup is not None and not topup.done()
+            videos = [
+                item
+                for item in items
+                if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+            ]
+            assert [bytes(video.data)[0] for video in videos] == list(range(10))
+            end = items[-1]
+            assert isinstance(end, AudioSegmentEnd)
+            assert end.interrupted is False
         finally:
             fake.release.set()
-            fake.armed = False
-            task.cancel()
+            if task is not None:
+                task.cancel()
             await gen.aclose()
 
     asyncio.run(scenario())
@@ -384,10 +524,10 @@ def test_background_poke_failures_surface_as_fatal_engine_errors() -> None:
             super().__init__()
             self.armed = False
 
-        def pump_frames(self):  # type: ignore[override]
+        def pump_frames(self, presented=None):  # type: ignore[override]
             if self.armed:
                 raise RuntimeError("poke exploded")
-            return super().pump_frames()
+            return super().pump_frames(presented)
 
     async def scenario() -> None:
         fake = FailingEngine()
@@ -463,9 +603,9 @@ def test_abandoned_agen_close_does_not_cancel_an_inflight_topup_poke() -> None:
             self.entered = threading.Event()
             self.release = threading.Event()
 
-        def pump_frames(self):  # type: ignore[override]
+        def pump_frames(self, presented=None):  # type: ignore[override]
             self.calls += 1
-            frames = super().pump_frames()
+            frames = super().pump_frames(presented)
             if (
                 self.hold_from_call is not None
                 and self.calls >= self.hold_from_call

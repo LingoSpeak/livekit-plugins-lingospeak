@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import sys
 import threading
 from array import array
@@ -25,11 +26,13 @@ from livekit.plugins.lingospeak import (
 from livekit.plugins.lingospeak._engine import (
     CMD_SHUTDOWN,
     CMD_STATE,
+    MIN_HELPER_VERSION_FOR_STATE,
     STATE_IDLE,
     STATE_LISTENING,
     STATE_THINKING,
     SubprocessEngine,
     _HEADER,
+    _parse_version_tuple,
 )
 from livekit.plugins.lingospeak.avatar import (
     _BoundedDataStreamAudioReceiver,
@@ -68,14 +71,15 @@ class FakeAgentSession:
         self._handlers: dict[str, list] = {}
 
     def on(self, event: str, callback):
-        handlers = self._handlers.setdefault(event, [])
-        handlers.append(callback)
+        # Real AgentSession contract (livekit-agents 1.9.2): on()
+        # returns the callback itself; off() unregisters it.
+        self._handlers.setdefault(event, []).append(callback)
+        return callback
 
-        def unsubscribe() -> None:
-            if callback in handlers:
-                handlers.remove(callback)
-
-        return unsubscribe
+    def off(self, event: str, callback) -> None:
+        handlers = self._handlers.get(event, [])
+        if callback in handlers:
+            handlers.remove(callback)
 
     def emit_user_state(self, new_state: str) -> None:
         old = self.user_state
@@ -330,6 +334,35 @@ def test_datastream_sender_wires_agent_state_to_set_state_rpc() -> None:
     asyncio.run(scenario())
 
 
+def test_detach_unregisters_handlers_from_real_agent_session() -> None:
+    from livekit.agents.voice.agent_session import AgentSession
+
+    async def scenario() -> None:
+        agent_session = AgentSession()
+        room = FakeSenderRoom()
+        avatar = LingospeakAvatarSession(
+            LingospeakAvatarConfig(avatar_package="unused")
+        )
+        avatar.attach_to_agent_session(agent_session, room)
+        for event in ("user_state_changed", "agent_state_changed"):
+            assert len(agent_session._events.get(event, {})) == 1
+        agent_session.emit(
+            "user_state_changed", SimpleNamespace(new_state="speaking")
+        )
+        assert avatar._user_state == "speaking"
+
+        avatar.detach_from_agent_session()
+        for event in ("user_state_changed", "agent_state_changed"):
+            assert agent_session._events.get(event, {}) == {}
+        agent_session.emit(
+            "user_state_changed", SimpleNamespace(new_state="listening")
+        )
+        assert avatar._user_state == "speaking"
+        avatar.detach_from_agent_session()
+
+    asyncio.run(scenario())
+
+
 def test_session_and_worker_set_state_require_start() -> None:
     session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
     with pytest.raises(RuntimeError, match="not started"):
@@ -504,23 +537,105 @@ def test_caps_without_state_stays_legacy(tmp_path) -> None:
     assert _received(tmp_path) == [(6, 0, "")]
 
 
+def required_helper_version() -> tuple[int, int, int]:
+    """Minimum helper version the real-helper tests require.
+
+    Single source inside this repo: MIN_HELPER_VERSION_FOR_STATE from
+    _engine, the minimum the plugin itself requires for state.
+    LINGOSPEAK_HELPER_VERSION may raise that floor, never lower it;
+    when set it must parse as MAJOR.MINOR.PATCH, otherwise this fails
+    loudly instead of falling through to the floor.
+    """
+    env = os.environ.get("LINGOSPEAK_HELPER_VERSION")
+    if env is None:
+        return MIN_HELPER_VERSION_FOR_STATE
+    parsed = _parse_version_tuple(env)
+    assert parsed is not None, (
+        f"LINGOSPEAK_HELPER_VERSION={env!r} is not a helper version "
+        "(expected MAJOR.MINOR.PATCH)"
+    )
+    return max(parsed, MIN_HELPER_VERSION_FOR_STATE)
+
+
+def assert_helper_at_least_required_version(reported: str | None) -> None:
+    """Gate a real helper on the required version: at least the floor must pass.
+
+    A newer helper therefore runs these tests instead of failing an
+    equality check against a previous version; an older or unreported
+    version fails. This never skips: callers reach it only when a real
+    helper is present.
+    """
+    required = required_helper_version()
+    parsed = _parse_version_tuple(reported)
+    assert parsed is not None and parsed >= required, (
+        f"helper version {reported!r} is below the required helper "
+        f"{'.'.join(str(part) for part in required)}"
+    )
+
+
+def test_required_helper_version_env_unparsable_fails_loudly(monkeypatch) -> None:
+    # A set-but-unparsable env pin fails; it never falls through to the floor.
+    for bad in ("garbage", "0.2", ""):
+        monkeypatch.setenv("LINGOSPEAK_HELPER_VERSION", bad)
+        with pytest.raises(AssertionError, match="LINGOSPEAK_HELPER_VERSION"):
+            required_helper_version()
+        with pytest.raises(AssertionError):
+            assert_helper_at_least_required_version("9.9.9")
+
+
+def test_required_helper_version_lower_equal_higher(monkeypatch) -> None:
+    monkeypatch.setenv("LINGOSPEAK_HELPER_VERSION", "9.8.7")
+    assert required_helper_version() == (9, 8, 7)
+    # Lower than the required version fails.
+    with pytest.raises(AssertionError):
+        assert_helper_at_least_required_version("9.8.6")
+    # Equal to, and higher than, the required version pass.
+    assert_helper_at_least_required_version("9.8.7")
+    assert_helper_at_least_required_version("9.8.8")
+    assert_helper_at_least_required_version("10.0.0")
+    # Missing and unparsable reported versions fail.
+    for reported in (None, "garbage"):
+        with pytest.raises(AssertionError):
+            assert_helper_at_least_required_version(reported)
+
+
+def test_required_helper_version_defaults_to_engine_minimum(monkeypatch) -> None:
+    monkeypatch.delenv("LINGOSPEAK_HELPER_VERSION", raising=False)
+    assert required_helper_version() == MIN_HELPER_VERSION_FOR_STATE
+    floor = ".".join(str(part) for part in MIN_HELPER_VERSION_FOR_STATE)
+    assert_helper_at_least_required_version(floor)
+    above = ".".join(
+        str(part)
+        for part in (
+            MIN_HELPER_VERSION_FOR_STATE[0],
+            MIN_HELPER_VERSION_FOR_STATE[1],
+            MIN_HELPER_VERSION_FOR_STATE[2] + 1,
+        )
+    )
+    assert_helper_at_least_required_version(above)
+
+
+def test_required_helper_version_env_never_lowers_floor(monkeypatch) -> None:
+    monkeypatch.setenv("LINGOSPEAK_HELPER_VERSION", "0.0.1")
+    assert required_helper_version() == MIN_HELPER_VERSION_FOR_STATE
+
+
 def test_real_helper_ready_bytes_enable_state() -> None:
-    """Against a real runtime >= 0.2.13 helper artifact, when provided.
+    """Against a real helper artifact, when provided.
 
     Set LINGOSPEAK_HELPER_BIN to the downloaded helper binary and
     LINGOSPEAK_AVATAR_PACKAGE to a real avatar package; skipped
-    otherwise (CI has neither). The 0.2.13 helper reports
-    {"v":"0.2.13","caps":["state"]} in its ready payload.
+    otherwise (CI has neither). When a helper is present this never
+    skips on version: it asserts the reported version is at least
+    required_helper_version() (see assert_helper_at_least_required_version).
     """
-    import os
-
     binary = os.environ.get("LINGOSPEAK_HELPER_BIN")
     package = os.environ.get("LINGOSPEAK_AVATAR_PACKAGE")
     if not binary or not package:
         pytest.skip("LINGOSPEAK_HELPER_BIN / LINGOSPEAK_AVATAR_PACKAGE not set")
     engine = SubprocessEngine(binary, package, startup_timeout=60)
     try:
-        assert engine.helper_version == "0.2.13"
+        assert_helper_at_least_required_version(engine.helper_version)
         assert engine._state_supported
         engine.set_state(STATE_LISTENING)
     finally:
