@@ -1,8 +1,8 @@
 """LingoSpeak avatar plugin for LiveKit Agents.
 
 Exports the avatar session and runner surface for the Agents framework: a
-`VideoGenerator` that feeds the Rust FeatherTalk engine (as a managed helper
-subprocess) from streamed TTS audio and yields synchronized video and audio
+`VideoGenerator` that feeds the companion renderer program (as a managed
+helper subprocess) from streamed TTS audio and yields synchronized video and audio
 frames, an `AvatarSession` that joins the agent's room as its own worker
 participant, and a standalone `AvatarWorker` for deployments that run the avatar
 apart from the agent. See `avatar.py` for the data flow and credential rules.

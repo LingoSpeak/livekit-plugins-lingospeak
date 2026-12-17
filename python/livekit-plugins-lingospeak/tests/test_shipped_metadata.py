@@ -77,6 +77,18 @@ def test_shipped_readme_has_no_internal_or_stale_detail() -> None:
         assert not re.search(rf"\b{word}\b", lowered), f"shipped README uses {word!r}"
 
 
+def test_shipped_python_sources_name_no_internal_technology() -> None:
+    # The wheel ships the livekit/ sources verbatim, so their public
+    # descriptions must stay technology-neutral like the README: no
+    # internal model or implementation names in shipped code text.
+    shipped = sorted((PACKAGE_ROOT / "livekit").rglob("*.py"))
+    assert shipped, "no shipped python sources found"
+    for path in shipped:
+        text = path.read_text(encoding="utf-8")
+        assert "feathertalk" not in text.lower(), f"{path.name} names an internal model"
+        assert not re.search(r"\brust\b", text, re.IGNORECASE), f"{path.name} names an internal implementation"
+
+
 def test_internal_instructions_survive_in_development_md() -> None:
     text = DEVELOPMENT_MD.read_text(encoding="utf-8")
     assert "LSW_LIVEKIT_AGENT_API_KEY" in text

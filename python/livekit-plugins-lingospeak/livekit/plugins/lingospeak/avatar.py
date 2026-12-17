@@ -704,10 +704,10 @@ class LingospeakVideoGenerator(
         Literal["playback_started", "playback_finished", "playback_scheduled"]
     ],
 ):
-    """FeatherTalk frames for one avatar, driven by the Agents audio contract.
+    """Avatar frames for one avatar, driven by the Agents audio contract.
 
-    `push_audio` feeds the engine in 40 ms chunks on one serialized executor thread (the
-    helper owns the only other thread that touches the engine). The async iterator pumps
+    `push_audio` feeds the renderer in 40 ms chunks on one serialized executor thread (the
+    helper owns the only other thread that touches it). The async iterator pumps
     that same executor, paces yielded frames at the configured video rate, yields idle
     frames while no reply is open, and ends each segment right after its last frame.
     """

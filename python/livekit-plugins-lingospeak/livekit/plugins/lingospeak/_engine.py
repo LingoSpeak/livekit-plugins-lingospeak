@@ -190,7 +190,7 @@ def _parse_frame(payload: bytes) -> EngineFrame:
 class SubprocessEngine:
     """Owns one helper process. Every operation is serialized on one lock.
 
-    The helper is the only thread that touches the Rust engine, which is exactly the
+    The helper is the only thread that touches the renderer, which is exactly the
     confinement the cooperative engine wants: the Python side may call feed, flush,
     interrupt and pump from different threads (the generator serializes them onto one
     executor thread), and each call is a short pipe write or one bounded batch read.
