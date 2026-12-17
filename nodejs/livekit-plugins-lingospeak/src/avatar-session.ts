@@ -41,6 +41,17 @@ interface StreamWriterLike {
 
 const WRITER_CLEAR_TIMEOUT_MS = 5000;
 
+/**
+ * Bound for one frame capture inside `pushPcm()`, mirroring the Python
+ * generator's bounded engine feed (PR19): aligned with the Python
+ * default io timeout (10 s) because a legitimate first capture also
+ * carries the SDK start wait, which can be slow without being wedged.
+ * A wedged capture must fail into the push error path (reset +
+ * interrupt) instead of stalling the sender queue, and with it every
+ * queued flush/clear, forever.
+ */
+const CAPTURE_TIMEOUT_MS = 10_000;
+
 function readStreamWriter(output: DataStreamAudioOutput): StreamWriterLike | undefined {
   // SDK 1.11.0 keeps the writer in a private-by-convention field that
   // flush() clears asynchronously; reading it is the only way to wait
@@ -185,6 +196,10 @@ export class LingospeakAvatarSession extends AvatarSession {
   #segmentOrdinal = 0;
   #finishedSegmentOrdinal = 0;
   #inflightCaptures = 0;
+  // Bumped by every segment-tracking reset, mirroring the Python
+  // generator's epoch: a capture that settles after a reset belongs to
+  // the discarded segment and must not reopen tracking for it.
+  #segmentEpoch = 0;
   #queue: Promise<void> = Promise.resolve();
   #lastHeardMs = 0;
   readonly #playbackFinishedHandlers = new Map<
@@ -323,6 +338,7 @@ export class LingospeakAvatarSession extends AvatarSession {
       validateSampleRate(frame.sampleRate, "sampleRate", 1000);
       this.#requireBoundSender(this.#presetRoom);
       const counted = output === this.#audioOutput;
+      const captureEpoch = this.#segmentEpoch;
       if (counted) {
         const wasOpen = this.#segmentOpen;
         if (
@@ -349,11 +365,41 @@ export class LingospeakAvatarSession extends AvatarSession {
       }
       try {
         await captureFrame(frame);
-        if (counted) {
+        if (counted && captureEpoch === this.#segmentEpoch) {
           this.#segmentRate = frame.sampleRate;
           this.#segmentChannels = frame.channels;
           this.#markSegmentOpen();
           this.#segmentPushedFrames += frame.samplesPerChannel;
+        } else if (
+          counted &&
+          captureEpoch !== this.#segmentEpoch &&
+          !this.#segmentOpen &&
+          readStreamWriter(output) !== undefined
+        ) {
+          // Stale settle: this capture belonged to a segment a reset
+          // already discarded (epoch guard above), but the SDK capture
+          // may have (re)created the stream writer and written the
+          // discarded frame after that reset flushed — an orphan wire
+          // stream no tracked segment owns. Python PR19 marks the
+          // engine broken on timeout so no late write can land; the
+          // sender equivalent is to discard the orphan stream
+          // worker-side (`lk.clear_buffer` — closing alone would end
+          // the stream as a normally completed segment and deliver
+          // the discarded frame) and close the writer here,
+          // synchronously ahead of any new capture marking a segment
+          // open (skipped when one has). Best effort: the close wait
+          // is bounded, and a wedged close surfaces on the next
+          // push/flush writer wait instead.
+          try {
+            output.clearBuffer();
+          } catch {
+            // Best effort discard; the close below still bounds the orphan.
+          }
+          try {
+            await this.#flushAndAwaitClose(output);
+          } catch {
+            // Best effort orphan close; see above.
+          }
         }
       } finally {
         if (counted) {
@@ -418,7 +464,15 @@ export class LingospeakAvatarSession extends AvatarSession {
    * no open or flushed-pending segment it sends no RPC, but held
    * partial-frame bytes are still dropped.
    * In-flight framework captures settle before the open check, so a
-   * clear racing a first frame still interrupts that segment. Throws
+   * clear racing a first frame still interrupts that segment. If a
+   * capture never settles within the bound, the segment is interrupted
+   * anyway and the promise then rejects with the settle timeout, like
+   * the Python generator's wedged-feed interrupt (PR19/PR87). With no
+   * tracked segment open (a wedged first frame) but a writer present,
+   * the interrupt still goes on the wire (`lk.clear_buffer`) before
+   * the flush; a capture abandoned before its first write sends
+   * `clearBuffer` when it settles stale, so its late-created stream
+   * is discarded worker-side rather than delivered. Throws
    * synchronously before `start()`. Serialized with `pushPcm()` /
    * `flushSegment()` on one queue.
    */
@@ -430,16 +484,54 @@ export class LingospeakAvatarSession extends AvatarSession {
   }
 
   async #clearSegmentNow(): Promise<void> {
-    await this.#waitForCapturesToSettle();
+    let settleError: unknown;
+    let didSettleFail = false;
+    try {
+      await this.#waitForCapturesToSettle();
+    } catch (error) {
+      // A capture that never settles must not save the segment: the
+      // Python interrupt paths (PR19 feed failure, PR87 clear) drop to
+      // the interrupted end without waiting for in-flight work. Land
+      // the interrupt below, then surface the timeout.
+      settleError = error;
+      didSettleFail = true;
+    }
     const wasOpen = this.#segmentOpen;
     const flushedPending =
       this.#finishedSegmentOrdinal < this.#segmentOrdinal;
     this.#resetSegmentTracking();
-    if (!wasOpen && !flushedPending) {
-      return;
-    }
     const output = this.#audioOutput;
+    if (!wasOpen && !flushedPending) {
+      if (!didSettleFail) {
+        return;
+      }
+      // No tracked segment was open (a wedged first frame never
+      // opened tracking), but a present writer means a worker-visible
+      // stream already exists (the capture wedged at the write, after
+      // stream creation): interrupt it on the wire before flushing,
+      // mirroring the open-segment path, so the discarded audio never
+      // plays. A capture wedged before its first write has no writer
+      // yet; its stale settle sends the clearBuffer when the stream
+      // lands. The settle timeout must not be swallowed either way.
+      if (output !== null && readStreamWriter(output) !== undefined) {
+        try {
+          output.clearBuffer();
+        } catch {
+          // The settle timeout below is the error this path surfaces;
+          // the flush still runs.
+        }
+        try {
+          await this.#flushAndAwaitClose(output);
+        } catch {
+          // The settle timeout below is the error this path surfaces.
+        }
+      }
+      throw settleError;
+    }
     if (output === null) {
+      if (didSettleFail) {
+        throw settleError;
+      }
       return;
     }
     let thrown: unknown;
@@ -450,9 +542,30 @@ export class LingospeakAvatarSession extends AvatarSession {
       thrown = error;
       didThrow = true;
     }
-    await this.#flushAndAwaitClose(output);
+    let flushError: unknown;
+    let didFlushFail = false;
+    try {
+      await this.#flushAndAwaitClose(output);
+    } catch (error) {
+      flushError = error;
+      didFlushFail = true;
+    }
+    // Error precedence when several steps fail: the settle timeout
+    // first, then the synchronous clearBuffer throw, then the
+    // flush/close failure, chained as the cause of whichever error
+    // surfaces. A lone flush failure still throws.
+    if (didSettleFail) {
+      throw settleError instanceof Error && didFlushFail
+        ? new Error(settleError.message, { cause: flushError })
+        : settleError;
+    }
     if (didThrow) {
-      throw thrown;
+      throw thrown instanceof Error && didFlushFail
+        ? new Error(thrown.message, { cause: flushError })
+        : thrown;
+    }
+    if (didFlushFail) {
+      throw flushError;
     }
   }
 
@@ -785,12 +898,20 @@ export class LingospeakAvatarSession extends AvatarSession {
         await this.#awaitWriterCleared(output);
       } catch (error) {
         this.#pcmBuffer.restoreCarry(carryBefore);
+        // The writer that never cleared may be an orphan an abandoned
+        // capture opened: try to close it before surfacing so it does
+        // not persist across later pushes.
+        try {
+          await this.#flushAndAwaitClose(output);
+        } catch {
+          // The original writer-clear error is the one to surface.
+        }
         throw error;
       }
     }
     try {
       for (const frame of chunkToFrames(usable, rate, numChannels)) {
-        await output.captureFrame(frame);
+        await this.#captureFrameWithTimeout(output, frame);
       }
     } catch (error) {
       this.#resetSegmentTracking();
@@ -894,6 +1015,7 @@ export class LingospeakAvatarSession extends AvatarSession {
   }
 
   #resetSegmentTracking(): void {
+    this.#segmentEpoch += 1;
     this.#pcmBuffer.reset();
     this.#segmentRate = null;
     this.#segmentChannels = null;
@@ -960,7 +1082,51 @@ export class LingospeakAvatarSession extends AvatarSession {
     }
   }
 
+  /**
+   * Waits for one `pushPcm()` frame capture, bounded by
+   * `CAPTURE_TIMEOUT_MS`. On timeout the underlying capture is
+   * abandoned to settle in the background (its late marking is
+   * epoch-guarded in the capture wrapper) and the caller runs its
+   * existing reset + interrupt error path.
+   */
+  async #captureFrameWithTimeout(
+    output: DataStreamAudioOutput,
+    frame: Parameters<DataStreamAudioOutput["captureFrame"]>[0],
+  ): Promise<void> {
+    const timedOut = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      timedOut.reject(
+        new Error(
+          `timed out after ${CAPTURE_TIMEOUT_MS} ms waiting for a frame capture to settle during pushPcm()`,
+        ),
+      );
+    }, CAPTURE_TIMEOUT_MS);
+    try {
+      await Promise.race([output.captureFrame(frame), timedOut.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   override async aclose(): Promise<void> {
+    // Queued sender work drains first, mirroring the Python generator
+    // `aclose()` cancelling and awaiting its background top-up task
+    // (PR63 era): work queued before this call — and work queued
+    // while that work drains, so the tail is re-read until it stops
+    // moving — settles before teardown, instead of running against
+    // the torn-down session after `aclose()` resolves. Every queued
+    // operation is bounded (capture, writer-clear and settle waits),
+    // so the loop settles. The in-flight sender-state drain RPC is
+    // not awaited: it is generation-guarded, bounded by its RPC
+    // timeout, and exits its loop once the room is dropped below.
+    let tail = this.#queue;
+    for (;;) {
+      await tail;
+      if (this.#queue === tail) {
+        break;
+      }
+      tail = this.#queue;
+    }
     this.#started = false;
     this.#unwireAgentStateEvents();
     this.#senderAttached = false;
