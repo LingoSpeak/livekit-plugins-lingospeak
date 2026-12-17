@@ -15,7 +15,7 @@ The test skips cleanly when no `livekit-server` binary is present (set
 generated per run for the throwaway local server and are asserted absent
 from every participant's metadata and attributes. Ports default to a free
 block inside 21400-21499; set `LIVEKIT_SERVER_PORT` to pin the signalling
-port (CI). See the Development section of the package README.
+port (CI). See DEVELOPMENT.md beside the package README.
 """
 
 from __future__ import annotations
