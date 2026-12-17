@@ -11,10 +11,13 @@ import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it } from "vitest";
 import { LingospeakAvatarSession } from "../src/avatar-session.js";
 import {
+  AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE,
+  AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE,
   AUDIO_STREAM_TOPIC,
   RPC_CLEAR_BUFFER,
   RPC_PLAYBACK_FINISHED,
   RPC_PLAYBACK_STARTED,
+  RPC_SET_STATE,
 } from "../src/constants.js";
 import { FakeRoom, concatChunks, nextTick } from "./mock-receiver.js";
 
@@ -84,6 +87,9 @@ describe("wire constants", () => {
     expect(RPC_CLEAR_BUFFER).toBe("lk.clear_buffer");
     expect(RPC_PLAYBACK_STARTED).toBe("lk.playback_started");
     expect(RPC_PLAYBACK_FINISHED).toBe("lk.playback_finished");
+    expect(RPC_SET_STATE).toBe("lingospeak.set_state");
+    expect(AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE).toBe("sample_rate");
+    expect(AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE).toBe("num_channels");
   });
 });
 

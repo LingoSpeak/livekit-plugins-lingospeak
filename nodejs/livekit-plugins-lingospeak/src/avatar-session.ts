@@ -1,8 +1,17 @@
-import { AvatarSession, DataStreamAudioOutput } from "@livekit/agents";
+import {
+  AgentSessionEventTypes,
+  AvatarSession,
+  DataStreamAudioOutput,
+  log,
+} from "@livekit/agents";
 import type {
   AgentSession,
+  AgentState,
+  AgentStateChangedEvent,
   PlaybackFinishedEvent,
   PlaybackStartedEvent,
+  UserState,
+  UserStateChangedEvent,
 } from "@livekit/agents";
 import { TrackKind } from "@livekit/rtc-node";
 import type { Room } from "@livekit/rtc-node";
@@ -13,6 +22,7 @@ import {
   validateSampleRate,
   type PcmSamples,
 } from "./pcm.js";
+import { RPC_SET_STATE, type AvatarState } from "./constants.js";
 import { registerPlaybackRpcHandlers } from "./playback-rpc.js";
 
 /**
@@ -58,6 +68,20 @@ function snapshotPcmSamples(samples: PcmSamples): PcmSamples {
 export interface PushPcmOptions {
   /** Interleaved channel count: 1 (default) or 2. Channels stay on the wire. */
   numChannels?: number;
+}
+
+function logSetStateFailure(
+  state: AvatarState,
+  destinationIdentity: string,
+  detail: string,
+): void {
+  try {
+    log().debug(
+      `lingospeak datastream set_state ${state} to ${destinationIdentity} ${detail}; retries on the next state change`,
+    );
+  } catch {
+    // No logger initialized in this process; the retry still happens.
+  }
 }
 
 function pushedDurationSeconds(
@@ -167,6 +191,24 @@ export class LingospeakAvatarSession extends AvatarSession {
     DataStreamAudioOutput,
     (event: PlaybackFinishedEvent) => void
   >();
+  #senderRoom: Room | null = null;
+  #senderAttached = false;
+  #wiredAgentSession: AgentSession | null = null;
+  #userState: UserState = "listening";
+  #agentState: AgentState = "initializing";
+  #desiredState: AvatarState = "idle";
+  #sentState: AvatarState = "idle";
+  #senderDrainRunning = false;
+  #senderGeneration = 0;
+  #desiredStateVersion = 0;
+  readonly #onUserStateChanged = (event: UserStateChangedEvent): void => {
+    this.#userState = event.newState;
+    this.#applyWiredState();
+  };
+  readonly #onAgentStateChanged = (event: AgentStateChangedEvent): void => {
+    this.#agentState = event.newState;
+    this.#applyWiredState();
+  };
 
   constructor(options: LingospeakAvatarSessionOptions = {}) {
     super();
@@ -448,6 +490,215 @@ export class LingospeakAvatarSession extends AvatarSession {
     }
   }
 
+  /**
+   * Sets the avatar listening state, sent to the worker by the
+   * `lingospeak.set_state` RPC addressed to the destination identity,
+   * only on change from the last acknowledged state. A failed send
+   * (error or a `"reject"` response) is debug-logged, keeps the state
+   * unsent, and retries on the next `setState()` or wired state
+   * change; nothing is thrown back into the AgentSession. The RPC
+   * goes out immediately even while speech is in progress: deferring
+   * `listening` during speech is the worker's job, not the sender's.
+   * Throws synchronously for an unknown state, and before `start()`
+   * or `attachToAgentSession()`. Mirrors the Python sender mode.
+   */
+  setState(state: AvatarState): void {
+    if (this.#senderRoom === null) {
+      throw new Error(
+        "LingospeakAvatarSession is not started: call start() before " +
+          "setState, or attachToAgentSession() in datastream sender mode",
+      );
+    }
+    if (state !== "idle" && state !== "listening" && state !== "thinking") {
+      throw new Error(
+        `unknown avatar state ${JSON.stringify(state)}: expected one of ` +
+          `'idle', 'listening', 'thinking'`,
+      );
+    }
+    this.#queueSenderState(state);
+  }
+
+  /**
+   * Wires this datastream sender to an AgentSession's state events
+   * without `start()`, for deployments that create the audio output
+   * with `createAudioOutput(room)` themselves while the worker runs
+   * apart from the agent. User and agent state events map exactly as
+   * in `start()` (user speaking means listening, agent thinking
+   * means thinking, otherwise idle) and are sent by
+   * `lingospeak.set_state` RPC, only on change. Throws if this
+   * session was already `start()`ed (its events are wired) or is
+   * already attached; symmetrically, `start()` throws
+   * already-attached while an attach is live. Mirrors the Python
+   * `attach_to_agent_session`.
+   */
+  attachToAgentSession(agentSession: AgentSession, room: Room): void {
+    if (this.#started) {
+      throw new Error(
+        "LingospeakAvatarSession was already started: its agent state " +
+          "events are wired, attachToAgentSession is for datastream " +
+          "sender mode only",
+      );
+    }
+    if (this.#senderAttached) {
+      throw new Error(
+        "LingospeakAvatarSession is already attached to an agent " +
+          "session in datastream sender mode",
+      );
+    }
+    this.#senderRoom = room;
+    this.#senderAttached = true;
+    this.#wireAgentStateEvents(agentSession);
+  }
+
+  /**
+   * Unwires the AgentSession state events. In datastream sender mode
+   * (`attachToAgentSession()`) it also drops the sender room and
+   * resets the desired/sent state to idle, so a later attach to a
+   * new room sends its state afresh; `setState()` throws not-started
+   * again meanwhile. After `start()` only the wiring is removed;
+   * manual `setState()` keeps working against the start room,
+   * mirroring the Python session.
+   */
+  detachFromAgentSession(): void {
+    this.#unwireAgentStateEvents();
+    if (this.#senderAttached) {
+      this.#senderAttached = false;
+      this.#senderRoom = null;
+      this.#resetSenderStates();
+    }
+  }
+
+  #resetSenderStates(): void {
+    this.#desiredState = "idle";
+    this.#sentState = "idle";
+    this.#senderGeneration += 1;
+  }
+
+  #queueSenderState(state: AvatarState): void {
+    this.#desiredState = state;
+    this.#desiredStateVersion += 1;
+    this.#ensureSenderDrain();
+  }
+
+  #ensureSenderDrain(): void {
+    if (this.#senderDrainRunning) {
+      return;
+    }
+    if (this.#senderRoom === null || this.#desiredState === this.#sentState) {
+      return;
+    }
+    this.#senderDrainRunning = true;
+    void this.#drainSenderState();
+  }
+
+  async #drainSenderState(): Promise<void> {
+    let attemptedVersion = this.#desiredStateVersion;
+    let attemptedGeneration = this.#senderGeneration;
+    try {
+      while (
+        this.#senderRoom !== null &&
+        this.#desiredState !== this.#sentState
+      ) {
+        const state = this.#desiredState;
+        const room = this.#senderRoom;
+        attemptedVersion = this.#desiredStateVersion;
+        attemptedGeneration = this.#senderGeneration;
+        let result: string;
+        try {
+          const localParticipant = room.localParticipant;
+          if (localParticipant === undefined) {
+            throw new Error("room has no local participant");
+          }
+          result = await localParticipant.performRpc({
+            destinationIdentity: this.#destinationIdentity,
+            method: RPC_SET_STATE,
+            payload: state,
+            responseTimeout: 5000,
+          });
+        } catch (error) {
+          logSetStateFailure(
+            state,
+            this.#destinationIdentity,
+            `failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          break;
+        }
+        if (result !== "ok") {
+          logSetStateFailure(state, this.#destinationIdentity, "rejected");
+          break;
+        }
+        if (this.#senderGeneration === attemptedGeneration) {
+          this.#sentState = state;
+        }
+      }
+    } finally {
+      this.#senderDrainRunning = false;
+      if (
+        this.#senderRoom !== null &&
+        this.#desiredState !== this.#sentState &&
+        (this.#desiredStateVersion !== attemptedVersion ||
+          this.#senderGeneration !== attemptedGeneration)
+      ) {
+        this.#ensureSenderDrain();
+      }
+    }
+  }
+
+  #desiredWiredState(): AvatarState {
+    if (this.#userState === "speaking") {
+      return "listening";
+    }
+    if (this.#agentState === "thinking") {
+      return "thinking";
+    }
+    return "idle";
+  }
+
+  #applyWiredState(): void {
+    if (this.#senderRoom !== null) {
+      this.#queueSenderState(this.#desiredWiredState());
+    }
+  }
+
+  #wireAgentStateEvents(agentSession: AgentSession): void {
+    this.#wiredAgentSession = agentSession;
+    this.#userState = agentSession.userState || "listening";
+    this.#agentState = agentSession.agentState || "initializing";
+    agentSession.on(
+      AgentSessionEventTypes.UserStateChanged,
+      this.#onUserStateChanged,
+    );
+    agentSession.on(
+      AgentSessionEventTypes.AgentStateChanged,
+      this.#onAgentStateChanged,
+    );
+    this.#applyWiredState();
+  }
+
+  #unwireAgentStateEvents(): void {
+    const agentSession = this.#wiredAgentSession;
+    if (agentSession === null) {
+      return;
+    }
+    this.#wiredAgentSession = null;
+    try {
+      agentSession.off(
+        AgentSessionEventTypes.UserStateChanged,
+        this.#onUserStateChanged,
+      );
+    } catch {
+      // Listener removal is best-effort, mirroring the Python unwire.
+    }
+    try {
+      agentSession.off(
+        AgentSessionEventTypes.AgentStateChanged,
+        this.#onAgentStateChanged,
+      );
+    } catch {
+      // Listener removal is best-effort, mirroring the Python unwire.
+    }
+  }
+
   #enqueue(operation: () => Promise<void>): Promise<void> {
     const run = this.#queue.then(operation);
     this.#queue = run.then(
@@ -682,14 +933,28 @@ export class LingospeakAvatarSession extends AvatarSession {
     if (this.#started) {
       throw new Error("LingospeakAvatarSession.start() may only be called once");
     }
+    if (this.#senderAttached) {
+      throw new Error(
+        "LingospeakAvatarSession is already attached to an agent " +
+          "session in datastream sender mode: call " +
+          "detachFromAgentSession() or aclose() before start()",
+      );
+    }
     await super.start(agentSession, room);
     try {
       const audioOutput = this.createAudioOutput(room);
       agentSession.output.audio = audioOutput;
       this.#agentSession = agentSession;
       this.#audioOutput = audioOutput;
+      this.#senderRoom = room;
+      this.#wireAgentStateEvents(agentSession);
       this.#started = true;
     } catch (error) {
+      this.#unwireAgentStateEvents();
+      this.#senderAttached = false;
+      this.#senderRoom = null;
+      this.#resetSenderStates();
+      this.#started = false;
       await this._rollbackStart();
       throw error;
     }
@@ -697,6 +962,10 @@ export class LingospeakAvatarSession extends AvatarSession {
 
   override async aclose(): Promise<void> {
     this.#started = false;
+    this.#unwireAgentStateEvents();
+    this.#senderAttached = false;
+    this.#senderRoom = null;
+    this.#resetSenderStates();
     this.#resetSegmentTracking();
     for (const [finishedOutput, handler] of this.#playbackFinishedHandlers) {
       finishedOutput.off("playbackFinished", handler);
