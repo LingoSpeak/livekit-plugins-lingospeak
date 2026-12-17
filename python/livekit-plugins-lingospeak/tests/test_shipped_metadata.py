@@ -22,6 +22,8 @@ SHIPPED_README = PACKAGE_ROOT / "README.md"
 DEVELOPMENT_MD = PACKAGE_ROOT / "DEVELOPMENT.md"
 PYPROJECT = PACKAGE_ROOT / "pyproject.toml"
 CONSTRAINTS = PACKAGE_ROOT / "constraints.txt"
+REQUIREMENTS_DEV = PACKAGE_ROOT / "requirements-dev.txt"
+CONSTRAINTS_DEV = PACKAGE_ROOT / "constraints-dev.txt"
 
 EXACT_PIN_RE = re.compile(r"^([A-Za-z0-9._-]+)==((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$")
 CONSTRAINT_LINE_RE = re.compile(
@@ -50,9 +52,9 @@ def _pyproject() -> dict:
     return tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
 
 
-def _constraints() -> dict[str, str]:
+def _constraints(path: Path = CONSTRAINTS) -> dict[str, str]:
     pins: dict[str, str] = {}
-    for line in CONSTRAINTS.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -147,3 +149,28 @@ def test_constraints_pin_the_full_transitive_tree() -> None:
     }
     for name, version in spot_transitive_pins.items():
         assert pins.get(name) == version, f"transitive pin {name} missing or stale in constraints"
+
+
+def test_dev_constraints_pin_the_test_tooling_tree() -> None:
+    # The dev/test environment must not resolve whatever is newest:
+    # requirements-dev.txt exact-pins each tool, and constraints-dev.txt
+    # pins the tooling's full transitive tree at the same versions.
+    # Both files are repository-only (the sdist allowlist above excludes
+    # them) and never constrain end-user installs.
+    tools: dict[str, str] = {}
+    for line in REQUIREMENTS_DEV.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = EXACT_PIN_RE.match(stripped)
+        assert match, f"unexact-pinned dev requirement: {line!r}"
+        name = match.group(1).lower().replace("_", "-")
+        assert name not in tools, f"duplicate dev requirement: {name}"
+        tools[name] = match.group(2)
+    assert set(tools) == {"pytest", "pyright", "build", "twine"}
+    pins = _constraints(CONSTRAINTS_DEV)
+    for name, version in tools.items():
+        assert pins.get(name) == version, f"{name} missing or differs in dev constraints"
+    # Spot transitives a floating resolution would silently move.
+    for name in ("iniconfig", "packaging", "pluggy", "pyproject-hooks"):
+        assert name in pins, f"tooling transitive {name} missing from dev constraints"

@@ -10,7 +10,7 @@ From the repository root:
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python pytest==9.2.0 pyright build==1.6.1 twine==7.0.0
+uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints-dev.txt -r python/livekit-plugins-lingospeak/requirements-dev.txt
 uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
 .venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
@@ -18,14 +18,20 @@ uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/co
 
 `constraints.txt` pins every transitive dependency of the two direct
 dependencies declared in `pyproject.toml`, so the plugin install in
-test, audit and release environments resolves to the same tree. The
-tooling above is exact-pinned but installed without the constraints
-file, so tooling-only transitive dependencies can still float.
-Regenerate it after changing the direct pins:
+test, audit and release environments resolves to the same tree.
+`requirements-dev.txt` exact-pins the test tooling (`pytest`,
+`pyright`, `build`, `twine`) and `constraints-dev.txt` pins every
+transitive dependency of that tooling, compiled against
+`constraints.txt` so packages shared with the plugin tree keep the
+plugin-tree versions. Both constraints files govern this
+repository's own environments only: end-user installs resolve from
+`pyproject.toml` alone, and neither file is shipped. Regenerate
+them after changing the direct pins or the tooling pins:
 
 ```sh
 cd python/livekit-plugins-lingospeak
 uv pip compile pyproject.toml --universal -o constraints.txt
+uv pip compile requirements-dev.txt --universal --python-version 3.11 -c constraints.txt -o constraints-dev.txt
 ```
 
 ## Live integration script

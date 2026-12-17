@@ -35,11 +35,15 @@ This repository uses no GitHub Actions and never had a CI workflow.
 Run every check locally before pushing or merging:
 
 ```sh
-# Python (from the repository root; see RELEASE.md for the release gates)
+# Python (from the repository root; see RELEASE.md for the release gates;
+# requirements-dev.txt + constraints-dev.txt pin the test tooling and
+# its transitive versions for this repository's own environments only,
+# never end-user installs)
 python3 scripts/sync_version.py --check
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python pytest==9.2.0 build==1.6.1 twine==7.0.0
+uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints-dev.txt -r python/livekit-plugins-lingospeak/requirements-dev.txt
 uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
+.venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
 
 # Node (in nodejs/livekit-plugins-lingospeak/)
