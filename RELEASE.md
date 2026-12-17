@@ -61,6 +61,30 @@ on the same minor line, the fix commit's `PATCH` bump becomes the release
 **Never reuse a tag.** Tags are never moved, deleted, or re-tagged with
 different content. `v0.1.0` in particular must never be reused.
 
+## Dependency pinning
+
+Direct Python dependencies are exact-pinned in `pyproject.toml`, the build
+backend is exact-pinned there as well (`hatchling==...`), and every
+transitive version is pinned in
+`python/livekit-plugins-lingospeak/constraints.txt` (not shipped). The
+plugin install in the preflight, test and audit environments resolves
+with `-c constraints.txt`, so the plugin tree under test is the pinned
+tree. Tooling (`pytest`, `build`, `twine`) is exact-pinned separately and
+installed without the constraints file, so tooling-only transitive
+dependencies can still float; they are not part of the audited plugin
+tree. The Step 2 build venv likewise installs only exact-pinned
+`build`/`twine`; the wheel build itself uses the backend pinned in
+`pyproject.toml` in its isolated environment. Regenerate the constraints
+after changing a direct pin, from `python/livekit-plugins-lingospeak/`:
+
+```sh
+uv pip compile pyproject.toml --universal -o constraints.txt
+```
+
+End-user installs still resolve from the direct pins alone; the
+constraints file governs this repository's own environments only. The
+Node tree is pinned the same way by `package-lock.json` (`npm ci`).
+
 ## Preflight
 
 ```sh
@@ -78,10 +102,11 @@ README Development sections):
 ```sh
 python3 scripts/sync_version.py --check   # Node versions must agree with version.py
 
-# Python (from the repository root, per python README "Development")
+# Python (from the repository root, per DEVELOPMENT.md beside the
+# Python README; constraints pin the plugin tree, tooling is exact-pinned)
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python pytest pyright build twine
-uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
+uv pip install --python .venv/bin/python pytest==9.2.0 pyright build==1.6.1 twine==7.0.0
+uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
 .venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
 
@@ -115,7 +140,7 @@ Per RELEASES.md §5.3, with `uv` venvs as in the Python README:
 ```sh
 BUILD_VENV="$(mktemp -d)/venv"
 uv venv --python 3.12 "$BUILD_VENV"
-uv pip install --python "$BUILD_VENV/bin/python" build twine
+uv pip install --python "$BUILD_VENV/bin/python" build==1.6.1 twine==7.0.0
 cd python/livekit-plugins-lingospeak
 "$BUILD_VENV/bin/python" -m build --outdir dist   # wheel + sdist; version dynamic from version.py via hatch
 "$BUILD_VENV/bin/twine" check dist/*
@@ -145,7 +170,7 @@ uv pip install --python "$VERIFY_VENV/bin/python" python/livekit-plugins-lingosp
 Expected: the import succeeds and prints `<VERSION>`. Any failure stops
 the release: fix forward on `main`, new version commit, restart here.
 Never edit `dist/` by hand. The optional live-SFU smoke
-(`tests/live_integration.py`, Python README Development) needs
+(`tests/live_integration.py`, see DEVELOPMENT.md) needs
 server-minted credentials by name via Fort (`LIVEKIT_URL`,
 `LSW_LIVEKIT_AGENT_API_KEY`, `LSW_LIVEKIT_AGENT_API_SECRET`,
 `LSW_LIVEKIT_API_KEY`, `LSW_LIVEKIT_API_SECRET`); values are never printed

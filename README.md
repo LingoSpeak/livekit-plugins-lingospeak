@@ -15,12 +15,9 @@ byte-stream wire contract, interruption, playback events, and latency
 rules, with runnable samples in
 [`python/livekit-plugins-lingospeak/examples`](python/livekit-plugins-lingospeak/examples).
 
-The Python package is on PyPI (latest published build 0.1.3):
+The Python package is on PyPI:
 `pip install livekit-plugins-lingospeak` — see the Install section of the
 [Python package README](python/livekit-plugins-lingospeak/README.md#install).
-The raw PCM, interruption and playback-event APIs need version 0.1.15 or
-later, which is unreleased at the time of writing and ships in the next
-plugins release.
 
 The Node sender package lives in
 [`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak). It
@@ -41,8 +38,8 @@ Run every check locally before pushing or merging:
 ```sh
 # Python (from the repository root; see RELEASE.md for the release gates)
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python pytest build twine
-uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
+uv pip install --python .venv/bin/python pytest==9.2.0 build==1.6.1 twine==7.0.0
+uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
 
 # Node (in nodejs/livekit-plugins-lingospeak/)

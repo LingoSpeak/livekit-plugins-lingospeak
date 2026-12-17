@@ -5,8 +5,7 @@ audio to the avatar and get a lip-synced talking avatar participant out, with
 synchronized video and speech audio tracks.
 
 Status: published to npm as
-[`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak)
-(version `0.1.3`).
+[`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak).
 
 ## Install
 
