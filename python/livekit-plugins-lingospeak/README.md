@@ -350,8 +350,9 @@ See the Install section above for how to install it and select it.
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python pytest build twine
+uv pip install --python .venv/bin/python pytest pyright build twine
 uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
+.venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
 python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
 ```
 

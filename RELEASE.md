@@ -80,8 +80,9 @@ python3 scripts/sync_version.py --check   # Node versions must agree with versio
 
 # Python (from the repository root, per python README "Development")
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python pytest build twine
+uv pip install --python .venv/bin/python pytest pyright build twine
 uv pip install --python .venv/bin/python -e python/livekit-plugins-lingospeak
+.venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/test_unit.py
 
 # Node (nodejs/livekit-plugins-lingospeak/)

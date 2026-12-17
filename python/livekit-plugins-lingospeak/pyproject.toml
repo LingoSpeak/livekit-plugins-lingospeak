@@ -28,6 +28,10 @@ dependencies = [
 Homepage = "https://docs.lingospeak.ai"
 Repository = "https://github.com/LingoSpeak/livekit-plugins-lingospeak"
 
+[tool.pyright]
+include = ["livekit/plugins/lingospeak"]
+pythonVersion = "3.11"
+
 [tool.hatch.version]
 path = "livekit/plugins/lingospeak/version.py"
 

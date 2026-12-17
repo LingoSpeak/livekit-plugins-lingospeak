@@ -1726,7 +1726,7 @@ class LingospeakVideoGenerator(
             # last audible chunk, or a closing frame. Tagging it lets the
             # runner tell these apart from stale speech when a clear
             # lands after this generator already yielded them.
-            video._lingospeak_fade_tail = True
+            setattr(video, "_lingospeak_fade_tail", True)
         return video
 
     def _to_audio_frame(self, frame) -> rtc.AudioFrame | None:
