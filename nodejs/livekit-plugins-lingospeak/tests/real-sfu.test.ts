@@ -82,6 +82,28 @@ function resolveServerBinary(env: NodeJS.ProcessEnv): string | null {
 
 const SERVER_BINARY = resolveServerBinary(process.env);
 
+/**
+ * Loopback-only server invocation for the throwaway local server.
+ * Mirrors `_server_command` in the Python real-SFU harness.
+ *
+ * `--bind` restricts the signalling listener, `--node-ip` restricts the
+ * advertised IPv4 ICE candidates, and the IPv6 node IP env var restricts
+ * the advertised IPv6 candidates. Without these the server advertises a
+ * candidate per host interface address (LAN IPv4, ULA IPv6) and binds a
+ * UDP socket per candidate per transport, which exhausts the four-port
+ * range from `allocatePorts` once a host has more than one address:
+ * later participants can be left with no `udp4` candidate and time out.
+ */
+function serverCommand(
+  configPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { args: string[]; env: NodeJS.ProcessEnv } {
+  return {
+    args: ["--bind", "127.0.0.1", "--node-ip", "127.0.0.1", "--config", configPath],
+    env: { ...env, LIVEKIT_RTC_NODE_IP_IPV6: "::1" },
+  };
+}
+
 function portFree(port: number, tcp: boolean): Promise<boolean> {
   return new Promise((resolvePort) => {
     let settled = false;
@@ -396,6 +418,13 @@ async function stopProcess(child: ChildProcess, name: string): Promise<void> {
 }
 
 describe("real-SFU harness units", () => {
+  it("the server command is loopback only", () => {
+    const { args, env } = serverCommand("/tmp/livekit.yaml", {});
+    expect(args[args.indexOf("--bind") + 1]).toBe("127.0.0.1");
+    expect(args[args.indexOf("--node-ip") + 1]).toBe("127.0.0.1");
+    expect(env.LIVEKIT_RTC_NODE_IP_IPV6).toBe("::1");
+  });
+
   it("reports a missing server binary instead of inventing one", () => {
     expect(
       resolveServerBinary({ LIVEKIT_SERVER_BIN: "/nonexistent/livekit-server" }),
@@ -481,9 +510,11 @@ describe.skipIf(SERVER_BINARY === null)(
       );
       const logPath = join(tmpDir, "livekit-server.log");
       const logFd = openSync(logPath, "w");
-      server = spawn(SERVER_BINARY!, ["--bind", "127.0.0.1", "--config", configPath], {
+      const { args: serverArgs, env: serverEnv } = serverCommand(configPath);
+      server = spawn(SERVER_BINARY!, serverArgs, {
         stdio: ["ignore", logFd, logFd],
         detached: true,
+        env: serverEnv,
       });
       closeSync(logFd);
       const url = `ws://127.0.0.1:${ports.wsPort}`;
