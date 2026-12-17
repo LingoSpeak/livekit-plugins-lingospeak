@@ -2360,7 +2360,8 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._started = False
         self._user_state: str = "listening"
         self._agent_state: str = "initializing"
-        self._agent_unsubscribers: list = []
+        self._agent_wired_handlers: list = []
+        self._wired_agent_session = None
         self._sender_room: rtc.Room | None = None
         self._sender_desired_state: AvatarState = "idle"
         self._sender_sent_state: AvatarState = "idle"
@@ -2528,22 +2529,26 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             self._agent_state = ev.new_state
             self._apply_wired_state()
 
+        self._wired_agent_session = agent_session
         for event, callback in (
             ("user_state_changed", _on_user_state_changed),
             ("agent_state_changed", _on_agent_state_changed),
         ):
-            unsubscribe = agent_session.on(event, callback)
-            if callable(unsubscribe):
-                self._agent_unsubscribers.append(unsubscribe)
+            agent_session.on(event, callback)
+            self._agent_wired_handlers.append((event, callback))
         self._apply_wired_state()
 
     def _unwire_agent_state_events(self) -> None:
-        for unsubscribe in self._agent_unsubscribers:
+        wired_session, self._wired_agent_session = self._wired_agent_session, None
+        handlers, self._agent_wired_handlers = self._agent_wired_handlers, []
+        off = getattr(wired_session, "off", None)
+        if not callable(off):
+            return
+        for event, callback in handlers:
             try:
-                unsubscribe()
+                off(event, callback)
             except Exception:
                 pass
-        self._agent_unsubscribers = []
 
     @property
     def provider(self) -> str:
