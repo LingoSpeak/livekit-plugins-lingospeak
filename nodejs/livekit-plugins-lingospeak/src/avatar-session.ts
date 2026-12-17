@@ -2,6 +2,13 @@ import { AvatarSession, DataStreamAudioOutput } from "@livekit/agents";
 import type { AgentSession } from "@livekit/agents";
 import { TrackKind } from "@livekit/rtc-node";
 import type { Room } from "@livekit/rtc-node";
+import {
+  chunkToFrames,
+  PcmSegmentBuffer,
+  validateNumChannels,
+  validateSampleRate,
+  type PcmSamples,
+} from "./pcm.js";
 import { registerPlaybackRpcHandlers } from "./playback-rpc.js";
 
 /**
@@ -13,6 +20,41 @@ import { registerPlaybackRpcHandlers } from "./playback-rpc.js";
  * deployment's worker identity.
  */
 export const DEFAULT_DESTINATION_IDENTITY = "lingospeak-avatar";
+
+interface StreamWriterLike {
+  close(): Promise<void>;
+}
+
+const WRITER_CLEAR_TIMEOUT_MS = 5000;
+
+function readStreamWriter(output: DataStreamAudioOutput): StreamWriterLike | undefined {
+  // SDK 1.11.0 keeps the writer in a private-by-convention field that
+  // flush() clears asynchronously; reading it is the only way to wait
+  // for that clearing. A renamed field reads as undefined and the
+  // caller degrades to plain flush() behaviour.
+  const holder = output as unknown as { streamWriter?: StreamWriterLike };
+  return holder.streamWriter;
+}
+
+function snapshotPcmSamples(samples: PcmSamples): PcmSamples {
+  if (Buffer.isBuffer(samples)) {
+    return Uint8Array.from(samples);
+  }
+  if (
+    samples instanceof Int16Array ||
+    samples instanceof Float32Array ||
+    samples instanceof Float64Array ||
+    samples instanceof Uint8Array
+  ) {
+    return samples.slice();
+  }
+  return samples;
+}
+
+export interface PushPcmOptions {
+  /** Interleaved channel count: 1 (default) or 2. Channels stay on the wire. */
+  numChannels?: number;
+}
 
 export interface LingospeakAvatarSessionOptions {
   /** Remote avatar worker participant identity. Default: `lingospeak-avatar`. */
@@ -37,6 +79,25 @@ export interface LingospeakAvatarSessionOptions {
    * soon as the participant joins.
    */
   waitRemoteTrack?: TrackKind | null;
+  /**
+   * Preset sender identity. Audio is always sent from the room's local
+   * participant, so a preset that differs from
+   * `room.localParticipant.identity` is rejected once that identity is
+   * known: at output build or `start()` on a connected room, and at the
+   * first send otherwise. A room that has not connected yet has no
+   * local identity to compare against, so the check defers instead of
+   * false-rejecting, mirroring the Python sender binding check whose
+   * agent identity is known before connect. Omit to bind structurally
+   * to the local participant.
+   */
+  senderIdentity?: string;
+  /**
+   * Longest accepted segment in seconds (default 120, mirroring Python
+   * `max_segment_seconds`). A push or captured frame that would take
+   * the open segment past the cap interrupts that segment and is
+   * dropped, like the Python generator. `0` disables the cap.
+   */
+  maxSegmentSeconds?: number;
 }
 
 /**
@@ -72,17 +133,41 @@ export class LingospeakAvatarSession extends AvatarSession {
   readonly #sampleRate: number | undefined;
   readonly #waitPlaybackStart: boolean;
   readonly #waitRemoteTrack: TrackKind | null;
+  readonly #senderIdentity: string | undefined;
+  readonly #maxSegmentSeconds: number;
+  #segmentPushedFrames = 0;
+  #presetRoom: Room | null = null;
   #agentSession: AgentSession | null = null;
   #audioOutput: DataStreamAudioOutput | null = null;
   #started = false;
+  #pcmBuffer = new PcmSegmentBuffer();
+  #segmentRate: number | null = null;
+  #segmentChannels: number | null = null;
+  #segmentOpen = false;
+  #queue: Promise<void> = Promise.resolve();
 
   constructor(options: LingospeakAvatarSessionOptions = {}) {
     super();
     this.#destinationIdentity =
       options.destinationIdentity ?? DEFAULT_DESTINATION_IDENTITY;
-    this.#sampleRate = options.sampleRate;
+    this.#sampleRate =
+      options.sampleRate === undefined
+        ? undefined
+        : validateSampleRate(options.sampleRate);
     this.#waitPlaybackStart = options.waitPlaybackStart ?? true;
     this.#waitRemoteTrack = options.waitRemoteTrack ?? TrackKind.KIND_VIDEO;
+    this.#senderIdentity = options.senderIdentity;
+    const maxSegmentSeconds = options.maxSegmentSeconds ?? 120;
+    if (
+      typeof maxSegmentSeconds !== "number" ||
+      !Number.isFinite(maxSegmentSeconds) ||
+      maxSegmentSeconds < 0
+    ) {
+      throw new RangeError(
+        `maxSegmentSeconds must be a finite number >= 0, got ${String(maxSegmentSeconds)}`,
+      );
+    }
+    this.#maxSegmentSeconds = maxSegmentSeconds;
   }
 
   override get avatarIdentity(): string {
@@ -98,8 +183,24 @@ export class LingospeakAvatarSession extends AvatarSession {
     return this.#audioOutput;
   }
 
+  #requireBoundSender(room: Room | null | undefined): void {
+    if (this.#senderIdentity === undefined) {
+      return;
+    }
+    const localIdentity = room?.localParticipant?.identity;
+    if (localIdentity !== undefined && localIdentity !== this.#senderIdentity) {
+      throw new Error(
+        `senderIdentity ${JSON.stringify(this.#senderIdentity)} does not match ` +
+          `the room local participant identity (${JSON.stringify(localIdentity)}): ` +
+          "audio is sent only from the local participant",
+      );
+    }
+  }
+
   /** Builds the sender output for a room. Mirrors the Python `create_audio_output`. */
   createAudioOutput(room: Room): DataStreamAudioOutput {
+    this.#requireBoundSender(room);
+    this.#presetRoom = room;
     const output = new DataStreamAudioOutput({
       room,
       destinationIdentity: this.#destinationIdentity,
@@ -113,7 +214,279 @@ export class LingospeakAvatarSession extends AvatarSession {
       this.#destinationIdentity,
       this.#waitPlaybackStart,
     );
+    const captureFrame = output.captureFrame.bind(output);
+    output.captureFrame = async (frame) => {
+      validateSampleRate(frame.sampleRate, "sampleRate", 1000);
+      this.#requireBoundSender(this.#presetRoom);
+      if (output === this.#audioOutput) {
+        const wasOpen = this.#segmentOpen;
+        if (
+          this.#maxSegmentSeconds > 0 &&
+          this.#segmentPushedFrames + frame.samplesPerChannel >
+            this.#maxSegmentSeconds * frame.sampleRate
+        ) {
+          this.#resetSegmentTracking();
+          if (wasOpen) {
+            try {
+              output.clearBuffer();
+            } catch {
+              // Interruption is best effort, like the Python generator cap.
+            }
+            try {
+              await this.#flushAndAwaitClose(output);
+            } catch {
+              // Interruption is best effort, like the Python generator cap.
+            }
+          }
+          return;
+        }
+      }
+      await captureFrame(frame);
+      if (output === this.#audioOutput) {
+        this.#segmentRate = frame.sampleRate;
+        this.#segmentChannels = frame.channels;
+        this.#segmentOpen = true;
+        this.#segmentPushedFrames += frame.samplesPerChannel;
+      }
+    };
+    const flush = output.flush.bind(output);
+    output.flush = () => {
+      if (output === this.#audioOutput) {
+        this.#resetSegmentTracking();
+      }
+      flush();
+    };
     return output;
+  }
+
+  /**
+   * Sends raw PCM to the started avatar as one segment. Accepts
+   * `Int16Array`, `Float32Array`, `Float64Array`, or `Uint8Array`
+   * little-endian int16 bytes (including `Buffer`) at any chunking:
+   * trailing odd bytes and partial multi-channel frames carry to the
+   * next call and drop at `flushSegment()`. Channels are preserved on
+   * the wire and the rate is carried in the stream attributes; the
+   * worker resamples and downmixes. The sample rate and channel count
+   * must stay constant within a segment. Calls are serialized with
+   * `flushSegment()` on one queue, so pipelined segments keep order.
+   * Throws before `start()`; a rejected push captures nothing.
+   */
+  pushPcm(
+    samples: Int16Array | Float32Array | Float64Array | Uint8Array,
+    sampleRate: number,
+    options?: PushPcmOptions,
+  ): Promise<void> {
+    const snapshot = snapshotPcmSamples(samples);
+    const snapshotOptions =
+      options?.numChannels === undefined
+        ? undefined
+        : { numChannels: options.numChannels };
+    return this.#enqueue(() => this.#pushPcm(snapshot, sampleRate, snapshotOptions));
+  }
+
+  /**
+   * Ends the current PCM segment. With no open segment this is a
+   * no-op and never synthesises a segment. Throws before `start()`.
+   */
+  flushSegment(): Promise<void> {
+    return this.#enqueue(() => this.#flushSegment());
+  }
+
+  #enqueue(operation: () => Promise<void>): Promise<void> {
+    const run = this.#queue.then(operation);
+    this.#queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  #requireStartedOutput(method: "pushPcm" | "flushSegment"): DataStreamAudioOutput {
+    if (this.#audioOutput === null) {
+      throw new Error(
+        `LingospeakAvatarSession is not started: call start() before ${method}`,
+      );
+    }
+    return this.#audioOutput;
+  }
+
+  async #pushPcm(
+    samples: PcmSamples,
+    sampleRate: number,
+    options?: PushPcmOptions,
+  ): Promise<void> {
+    const output = this.#requireStartedOutput("pushPcm");
+    const rate = validateSampleRate(sampleRate);
+    const numChannels = validateNumChannels(
+      options?.numChannels === undefined ? 1 : options.numChannels,
+    );
+    const carryBefore = this.#pcmBuffer.snapshotCarry();
+    let usable: Int16Array;
+    try {
+      usable = this.#pcmBuffer.push(samples, numChannels);
+    } catch (error) {
+      this.#pcmBuffer.restoreCarry(carryBefore);
+      throw error;
+    }
+    if (usable.length === 0) {
+      return;
+    }
+    if (this.#segmentOpen && this.#segmentRate !== null && rate !== this.#segmentRate) {
+      this.#pcmBuffer.restoreCarry(carryBefore);
+      throw new Error(
+        `sampleRate must stay constant within a segment: segment started at ` +
+          `${this.#segmentRate} Hz, got ${rate} Hz; call flushSegment() before changing the rate`,
+      );
+    }
+    if (
+      this.#segmentOpen &&
+      this.#segmentChannels !== null &&
+      numChannels !== this.#segmentChannels
+    ) {
+      this.#pcmBuffer.restoreCarry(carryBefore);
+      throw new Error(
+        `numChannels must stay constant within a segment: segment started at ` +
+          `${this.#segmentChannels} channel(s), got ${numChannels}; call flushSegment() before changing the channel count`,
+      );
+    }
+    this.#requireBoundSender(this.#presetRoom);
+    if (
+      this.#maxSegmentSeconds > 0 &&
+      this.#segmentPushedFrames + usable.length / numChannels >
+        this.#maxSegmentSeconds * rate
+    ) {
+      const wasOpen = this.#segmentOpen;
+      this.#resetSegmentTracking();
+      if (wasOpen) {
+        try {
+          output.clearBuffer();
+        } catch {
+          // Interruption is best effort, like the Python generator cap.
+        }
+        try {
+          await this.#flushAndAwaitClose(output);
+        } catch {
+          // Interruption is best effort, like the Python generator cap.
+        }
+      }
+      return;
+    }
+    if (!this.#segmentOpen && readStreamWriter(output) !== undefined) {
+      try {
+        await this.#awaitWriterCleared(output);
+      } catch (error) {
+        this.#pcmBuffer.restoreCarry(carryBefore);
+        throw error;
+      }
+    }
+    try {
+      for (const frame of chunkToFrames(usable, rate, numChannels)) {
+        await output.captureFrame(frame);
+      }
+    } catch (error) {
+      this.#resetSegmentTracking();
+      try {
+        output.clearBuffer();
+      } catch {
+        // The original capture error is the one to surface.
+      }
+      try {
+        await this.#flushAndAwaitClose(output);
+      } catch {
+        // The original capture error is the one to surface.
+      }
+      throw error;
+    }
+    this.#segmentRate = rate;
+    this.#segmentChannels = numChannels;
+    this.#segmentOpen = true;
+    this.#segmentPushedFrames += usable.length / numChannels;
+  }
+
+  async #flushSegment(): Promise<void> {
+    const output = this.#requireStartedOutput("flushSegment");
+    const wasOpen = this.#segmentOpen;
+    const hadWriter = readStreamWriter(output) !== undefined;
+    this.#resetSegmentTracking();
+    if (wasOpen) {
+      await this.#flushAndAwaitClose(output);
+    } else if (hadWriter) {
+      await this.#awaitWriterCleared(output);
+    }
+  }
+
+  async #flushAndAwaitClose(output: DataStreamAudioOutput): Promise<void> {
+    const writer = readStreamWriter(output);
+    if (writer === undefined) {
+      output.flush();
+      return;
+    }
+    // The SDK attaches only .finally() to the close promise in flush()
+    // and discards the derived promise, so a rejecting close (failed
+    // sink close, write-errored stream) would reject unhandled and
+    // crash Node. Wrap close() so the promise the SDK sees never
+    // rejects, remember the failure, and surface it below instead.
+    let closeError: unknown;
+    let hasCloseError = false;
+    const originalClose = writer.close.bind(writer);
+    let settledClose: Promise<void> | undefined;
+    writer.close = () => {
+      settledClose ??= originalClose().then(
+        () => undefined,
+        (error: unknown) => {
+          hasCloseError = true;
+          closeError = error;
+        },
+      );
+      return settledClose;
+    };
+    try {
+      output.flush();
+    } finally {
+      writer.close = originalClose;
+    }
+    await this.#awaitWriterCleared(output);
+    if (hasCloseError) {
+      throw closeError;
+    }
+  }
+
+  /**
+   * Waits until the SDK clears its stream writer after `flush()`.
+   * The writer must not be closed a second time here: the real
+   * rtc-node writer delegates to `WritableStreamDefaultWriter.close()`,
+   * and a second concurrent close rejects immediately while the first
+   * is still pending, so awaiting it would not wait. Polling the
+   * SDK's own clearing is the authoritative signal. Throws rather
+   * than returning while a writer is still set, so a stuck close can
+   * never silently merge two segments. Slice 2 `clear()` uses this
+   * same helper after its `clearBuffer()` + `flush()`. The bound is a
+   * wall-clock deadline, not an iteration count, so load cannot
+   * shorten or stretch it.
+   */
+  async #awaitWriterCleared(output: DataStreamAudioOutput): Promise<void> {
+    const deadlineMs = Date.now() + WRITER_CLEAR_TIMEOUT_MS;
+    for (;;) {
+      if (readStreamWriter(output) === undefined) {
+        return;
+      }
+      if (Date.now() >= deadlineMs) {
+        throw new Error(
+          `timed out after ${WRITER_CLEAR_TIMEOUT_MS} ms waiting for the audio output stream writer to clear after flush()`,
+        );
+      }
+      const yielded = Promise.withResolvers<void>();
+      setImmediate(yielded.resolve);
+      await yielded.promise;
+    }
+  }
+
+  #resetSegmentTracking(): void {
+    this.#pcmBuffer.reset();
+    this.#segmentRate = null;
+    this.#segmentChannels = null;
+    this.#segmentOpen = false;
+    this.#segmentPushedFrames = 0;
   }
 
   /**
@@ -163,6 +536,7 @@ export class LingospeakAvatarSession extends AvatarSession {
 
   override async aclose(): Promise<void> {
     this.#started = false;
+    this.#resetSegmentTracking();
     // Detach only if the session still points at our output; user code may
     // have replaced it, and that replacement is not ours to clear.
     if (
