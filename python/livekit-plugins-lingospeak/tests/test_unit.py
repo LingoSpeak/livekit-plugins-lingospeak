@@ -1916,3 +1916,199 @@ def test_downstream_suspension_resume_drops_no_speech_and_never_bursts_past_cap(
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+class _RacingPokeEngine(FakeEngine):
+    """Queues speech into the generator during the first idle draw.
+
+    Simulates a background top-up poke whose batch lands while a direct
+    idle draw is in flight on the engine executor: the speech frames are
+    handed out (tagged) before the idle frame, so yield order must keep
+    them ahead of the idle frame.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_idle = None
+
+    def idle_frame(self, presented=None) -> EngineFrame:  # type: ignore[override]
+        hook, self.on_idle = self.on_idle, None
+        frame = super().idle_frame(presented)
+        if hook is not None:
+            hook()
+        return frame
+
+
+def test_direct_idle_never_overtakes_queued_speech() -> None:
+    async def scenario() -> None:
+        fake = _RacingPokeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+
+        def queue_speech() -> None:
+            frames = [
+                EngineFrame(
+                    bgra=bytes([7]) * (512 * 512 * 4),
+                    width=512,
+                    height=512,
+                    audio_rate=16000,
+                    audio=array("f", [0.3] * 640),
+                    is_speech=True,
+                )
+                for _ in range(2)
+            ]
+            gen._queue_pumped(frames)
+
+        fake.on_idle = queue_speech
+        try:
+            items = [
+                await asyncio.wait_for(agen.__anext__(), timeout=5) for _ in range(6)
+            ]
+            tags = [
+                bytes(i.data)[0]
+                for i in items
+                if isinstance(i, rtc.VideoFrame)
+            ]
+            assert tags[:3] == [7, 7, 255]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class _LatePumpEngine(FakeEngine):
+    """Pump stays empty for the first `empty_pumps` calls, then draws normally."""
+
+    def __init__(self, empty_pumps: int) -> None:
+        super().__init__()
+        self.empty_pumps = empty_pumps
+        self.pump_calls = 0
+
+    def pump_frames(self, presented=None) -> list[EngineFrame]:  # type: ignore[override]
+        self.pump_calls += 1
+        if self.pump_calls <= self.empty_pumps:
+            self.pump_presented.append(presented)
+            return []
+        return super().pump_frames(presented)
+
+
+def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
+    async def scenario() -> None:
+        from livekit.plugins.lingospeak import avatar as avatar_module
+
+        fake = _LatePumpEngine(empty_pumps=3)
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            # Eight 40 ms chunks fed ahead of any yield: at least the
+            # engine lookahead, so drawable frames are merely in flight.
+            for frame in tone_frames(24000, 0.32):
+                await gen.push_audio(frame)
+            assert gen._fed_ahead() >= avatar_module.ENGINE_LOOKAHEAD_FRAMES
+            assert gen._producer_segment is not None
+            assert not gen._producer_segment.flushed
+            audio = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            video = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(audio, rtc.AudioFrame)
+            assert isinstance(video, rtc.VideoFrame)
+            assert bytes(video.data)[0] != 255
+            assert gen.stats["idle_frames"] == 0
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
+    async def scenario() -> None:
+        from livekit.plugins.lingospeak import avatar as avatar_module
+
+        fake = _LatePumpEngine(empty_pumps=10**9)
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.32):
+                await gen.push_audio(frame)
+            first = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(first, rtc.VideoFrame)
+            assert bytes(first.data)[0] == 255
+            # Warmup pump + inline pumps: retries happened, bounded by the
+            # wait cap, which stays under the 5-identical-pair frozen floor.
+            # One further pump may come from the background top-up poke the
+            # queued idle frame triggers before it yields.
+            bound = avatar_module.MIDSEGMENT_PUMP_WAIT_MAX_FRAMES
+            assert bound < 5
+            assert 3 <= fake.pump_calls <= 3 + bound
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_frame_yield_info_log_present_and_rate_limited(caplog) -> None:
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    speech = SimpleNamespace(
+        _lingospeak_serial=3, idle=False, is_speech=True, ends_reply=False
+    )
+    tail = SimpleNamespace(
+        _lingospeak_serial=4, idle=False, is_speech=False, ends_reply=True
+    )
+    idle_fallback = SimpleNamespace(
+        _lingospeak_serial=5, idle=True, is_speech=False, ends_reply=False
+    )
+    direct_idle = SimpleNamespace(
+        _lingospeak_serial=6,
+        idle=True,
+        is_speech=False,
+        ends_reply=False,
+        _lingospeak_direct_idle=True,
+    )
+
+    async def scenario() -> None:
+        fake = TailEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.2):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await collect_until_segment_end(agen)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+        return gen
+
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        gen = asyncio.run(scenario())
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any("kind=speech" in m and "serial=" in m for m in messages)
+    assert any("kind=tail" in m for m in messages)
+    assert any("producer=" in m for m in messages)
+    assert gen._yield_kind(speech) == "speech"
+    assert gen._yield_kind(tail) == "tail"
+    assert gen._yield_kind(idle_fallback) == "idle-fallback"
+    assert gen._yield_kind(direct_idle) == "direct-idle"
+
+    caplog.clear()
+    gen._yield_log_window_start = time.monotonic()
+    gen._yield_log_count = 0
+    gen._yield_log_suppressed = 0
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        for _ in range(avatar_module._YIELD_LOG_BUDGET * 3):
+            gen._log_frame_yield("speech", speech)
+        lines = [
+            r.getMessage()
+            for r in caplog.records
+            if "frame yield kind=" in r.getMessage()
+        ]
+        assert len(lines) == avatar_module._YIELD_LOG_BUDGET
+        gen._yield_log_window_start = time.monotonic() - (
+            avatar_module._YIELD_LOG_WINDOW_S + 1
+        )
+        gen._log_frame_yield("speech", speech)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("suppressed" in m for m in messages)

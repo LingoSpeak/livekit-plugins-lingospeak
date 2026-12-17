@@ -197,6 +197,19 @@ SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 POKE_TOPUP_FRAMES = 25
+# Engine lookahead mirrored plugin-side: a reply frame is drawable only
+# once this many fed frames are ahead of it (runtime LOOKAHEAD_FRAMES).
+ENGINE_LOOKAHEAD_FRAMES = 8
+# Bounded producer-branch wait/retry while fed-ahead frames are merely in
+# flight (see the producer branch in `_generate_loop`): at most this many
+# pace intervals with no yield, under the 5-identical-pair frozen floor
+# and well under SEGMENT_END_IDLE_GRACE_FRAMES of stall.
+MIDSEGMENT_PUMP_WAIT_MAX_FRAMES = 4
+# Per-yield INFO logging bounds, mirroring the helper-stderr forwarding
+# budget in `_engine.py`: at most this many lines per window, overflow
+# counted and summarized once when the next window opens.
+_YIELD_LOG_BUDGET = 60
+_YIELD_LOG_WINDOW_S = 10.0
 # Closing-frame drain bounds: the helper's cross-fade is five frames, and
 # the drain must never delay the interrupted segment's aftermath beyond
 # that contract, whatever a misbehaving helper sends.
@@ -658,6 +671,10 @@ class LingospeakVideoGenerator(
         self._last_yielded_serial: int | None = None
         self._closing_lease_stopped = False
         self._topup_task: asyncio.Task | None = None
+        self._midsegment_waits = 0
+        self._yield_log_window_start = time.monotonic()
+        self._yield_log_count = 0
+        self._yield_log_suppressed = 0
         self._warmed = False
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
@@ -1276,6 +1293,7 @@ class LingospeakVideoGenerator(
                         segment.idle_after_reply_end,
                     )
                 self._note_yielded(frame)
+                self._log_frame_yield(self._yield_kind(frame), frame)
                 audio = self._to_audio_frame(frame)
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
@@ -1307,6 +1325,21 @@ class LingospeakVideoGenerator(
                         segment.end_interrupted = False
                         segment.end_after_frame = True
                         continue
+                # Never idle mid-segment while audio is merely in flight:
+                # fed-ahead at or past the engine lookahead means frames
+                # are drawable modulo draw latency, so wait one pace
+                # interval and retry the pump, bounded well under the
+                # frozen floor, instead of drawing a direct idle.
+                if (
+                    self._producer_segment is not None
+                    and not self._producer_segment.flushed
+                    and self._fed_ahead() >= ENGINE_LOOKAHEAD_FRAMES
+                    and self._midsegment_waits < MIDSEGMENT_PUMP_WAIT_MAX_FRAMES
+                ):
+                    self._midsegment_waits += 1
+                    await self._pace()
+                    continue
+                epoch = self._epoch
                 try:
                     idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
                 except EngineError as e:
@@ -1322,31 +1355,25 @@ class LingospeakVideoGenerator(
                     await asyncio.sleep(0.05)
                     continue
                 self._note_engine_success()
+                # Tag before the epoch check, as in `_pump_pending`: a
+                # batch a racing interrupt discards still consumed serials.
                 self._tag_received([idle])
-                await self._pace()
+                if epoch != self._epoch:
+                    continue
+                idle._lingospeak_direct_idle = True
                 self.stats["idle_frames"] += 1
-                if self.metering is not None:
-                    ok = self.metering.record_frame(speech=False, idle=True)
-                    if not ok:
-                        lease_segment = await self._lease_stop_pending_end()
-                        if lease_segment is not None:
-                            self._emit_playback_finished(lease_segment, True)
-                            yield AudioSegmentEnd(interrupted=True)
-                        return
+                self._midsegment_waits = 0
                 segment = self._yield_segment()
                 if segment is not None and (
                     segment.flushed or segment.ends_reply_yielded
                 ):
                     segment.idle_after_reply_end += 1
-                if self._debug_frames:
-                    log.debug(
-                        "lingospeak frame yield t=%.3f kind=idle queue=%d idle_after=%d",
-                        time.monotonic(),
-                        len(self._queue),
-                        segment.idle_after_reply_end if segment is not None else -1,
-                    )
-                self._note_yielded(idle)
-                yield self._to_video_frame(idle)
+                # Funnel through the queue, never yield directly: a racing
+                # top-up poke may have queued speech during the draw, and
+                # a direct yield would overtake it, desynchronising yield
+                # order from handout (serial) order. The queue path paces,
+                # meters and attributes the frame on the next iteration.
+                self._queue_pumped([idle])
                 continue
             # No producer: reply tail frames can still sit in the engine
             # queue, so pump before drawing idle. A head segment that stays
@@ -1367,6 +1394,7 @@ class LingospeakVideoGenerator(
                     segment.end_interrupted = False
                     segment.end_after_frame = True
                     continue
+            epoch = self._epoch
             try:
                 idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
             except EngineError as e:
@@ -1376,29 +1404,19 @@ class LingospeakVideoGenerator(
                 await asyncio.sleep(0.05)
                 continue
             self._note_engine_success()
+            # Tag before the epoch check, as in `_pump_pending`.
             self._tag_received([idle])
-            await self._pace()
+            if epoch != self._epoch:
+                continue
+            idle._lingospeak_direct_idle = True
             self.stats["idle_frames"] += 1
-            if self.metering is not None:
-                ok = self.metering.record_frame(speech=False, idle=True)
-                if not ok:
-                    lease_segment = await self._lease_stop_pending_end()
-                    if lease_segment is not None:
-                        self._emit_playback_finished(lease_segment, True)
-                        yield AudioSegmentEnd(interrupted=True)
-                    return
             segment = self._yield_segment()
             if segment is not None and not segment.end_pending:
                 segment.idle_after_reply_end += 1
-            if self._debug_frames:
-                log.debug(
-                    "lingospeak frame yield t=%.3f kind=idle queue=%d idle_after=%d",
-                    time.monotonic(),
-                    len(self._queue),
-                    segment.idle_after_reply_end if segment is not None else -1,
-                )
-            self._note_yielded(idle)
-            yield self._to_video_frame(idle)
+            # Funnel through the queue, never yield directly, so yield
+            # order always equals handout (serial) order; the queue path
+            # paces, meters and attributes the frame next iteration.
+            self._queue_pumped([idle])
             continue
 
     def _tag_received(self, frames) -> None:
@@ -1419,6 +1437,53 @@ class LingospeakVideoGenerator(
         serial = getattr(frame, "_lingospeak_serial", None)
         if serial is not None:
             self._last_yielded_serial = serial
+
+    def _yield_kind(self, frame) -> str:
+        if getattr(frame, "_lingospeak_direct_idle", False):
+            return "direct-idle"
+        if frame.idle:
+            return "idle-fallback"
+        if frame.is_speech:
+            return "speech"
+        return "tail"
+
+    def _log_frame_yield(self, kind: str, frame) -> None:
+        """Logs one yield at INFO under the per-window rate limit.
+
+        Carries the frame kind, handout serial, queue depths and producer
+        state so a presented-order locus can be identified from the host
+        log alone (no frame-kind record existed at INFO before).
+        """
+        now = time.monotonic()
+        if now - self._yield_log_window_start >= _YIELD_LOG_WINDOW_S:
+            if self._yield_log_suppressed:
+                log.info(
+                    "lingospeak frame yield: suppressed %d lines in the "
+                    "previous %.0fs rate window",
+                    self._yield_log_suppressed,
+                    _YIELD_LOG_WINDOW_S,
+                )
+            self._yield_log_window_start = now
+            self._yield_log_count = 0
+            self._yield_log_suppressed = 0
+        if self._yield_log_count >= _YIELD_LOG_BUDGET:
+            self._yield_log_suppressed += 1
+            return
+        self._yield_log_count += 1
+        producer = self._producer_segment
+        producer_state = (
+            "none"
+            if producer is None
+            else f"seg{producer.seq}/{'flushed' if producer.flushed else 'open'}"
+        )
+        log.info(
+            "lingospeak frame yield kind=%s serial=%s queue=%d pending=%d producer=%s",
+            kind,
+            getattr(frame, "_lingospeak_serial", None),
+            len(self._queue),
+            len(self._pending),
+            producer_state,
+        )
 
     def _helper_anchored(
         self, min_version: tuple[int, int, int] = (0, 2, 18)
@@ -1582,6 +1647,7 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                     )
                 self._note_yielded(frame)
+                self._log_frame_yield("closing", frame)
                 yield self._to_video_frame(frame)
             if deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
@@ -1634,6 +1700,7 @@ class LingospeakVideoGenerator(
             segment = self._yield_segment()
             if segment is not None:
                 segment.idle_after_reply_end = 0
+        self._midsegment_waits = 0
         self._queue_pumped(frames)
         return True
 
