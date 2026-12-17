@@ -905,6 +905,34 @@ def test_startup_read_timeout_names_startup_bound(monkeypatch):
         _close_pipe_fds(fds)
 
 
+def test_oversized_helper_message_length_is_refused_before_allocation(monkeypatch):
+    def select_fn(clock, rlist, wlist, timeout):
+        return list(rlist), list(wlist), []
+
+    engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn)
+    try:
+        os.write(fds[3], _HEADER.pack(MSG_FRAME, 0xFFFFFFFF))
+        with pytest.raises(EngineError, match="over the .* byte bound"):
+            engine.pump_frames()
+        assert engine.broken
+    finally:
+        _close_pipe_fds(fds)
+
+
+def test_short_helper_frame_payload_is_engine_error_and_breaks_stream(monkeypatch):
+    def select_fn(clock, rlist, wlist, timeout):
+        return list(rlist), list(wlist), []
+
+    engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn)
+    try:
+        os.write(fds[3], _HEADER.pack(MSG_FRAME, 3) + b"abc")
+        with pytest.raises(EngineError, match="malformed frame"):
+            engine.pump_frames()
+        assert engine.broken
+    finally:
+        _close_pipe_fds(fds)
+
+
 def test_generator_survives_engine_feed_failure():
     class RaisingEngine(FakeEngine):
         def feed(self, samples, sample_rate):

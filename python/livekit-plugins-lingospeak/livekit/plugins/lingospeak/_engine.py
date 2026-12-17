@@ -114,6 +114,8 @@ FLAG_IDLE = 4
 _FRAME_HEADER = struct.Struct("<IIIIB")
 _HEADER = struct.Struct("<BI")
 
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+
 
 class EngineError(RuntimeError):
     """The helper reported an engine failure, or died while a command was in flight."""
@@ -162,6 +164,8 @@ class Engine(Protocol):
 
 
 def _parse_frame(payload: bytes) -> EngineFrame:
+    if len(payload) < _FRAME_HEADER.size:
+        raise EngineError("the helper sent a malformed frame")
     width, height, audio_rate, count, flags = _FRAME_HEADER.unpack_from(payload, 0)
     offset = _FRAME_HEADER.size
     bgra = payload[offset : offset + width * height * 4]
@@ -301,6 +305,12 @@ class SubprocessEngine:
 
     def _read_message(self, deadline: float, phase: str, bound: float) -> tuple[int, bytes]:
         kind, length = _HEADER.unpack(self._read_exact(_HEADER.size, deadline, phase, bound))
+        if length > MAX_MESSAGE_BYTES:
+            self._broken = True
+            raise EngineError(
+                f"the helper sent a message of {length} bytes, "
+                f"over the {MAX_MESSAGE_BYTES} byte bound"
+            )
         return kind, self._read_exact(length, deadline, phase, bound) if length else b""
 
     def _timeout_error(self, phase: str, bound: float) -> _IoTimeout:
