@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 authors = [
     { name = "SHi-ON" },
 ]
-keywords = ["livekit", "livekit-agents", "avatar", "webrtc"]
+keywords = ["livekit", "livekit-agents", "avatar"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
