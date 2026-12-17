@@ -116,7 +116,15 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   receives in the runner, so customer audio aligns with the held video as
   published audio does. Plus the segment sequence, frame index, sample
   rate and samples per frame the customer slices its own audio by. Hosted
-  billing refuses this combination.
+  billing refuses this combination. In this mode the worker also sends one
+  `lingospeak.playback_scheduled` (`RPC_PLAYBACK_SCHEDULED`) RPC per
+  yielded speech frame to the bound sender only, with the same five
+  fields as a JSON payload. The datastream sender accepts a schedule
+  only from the avatar identity it is bound to, validates every field
+  and the per-segment ordering, rejects malformed or out-of-order
+  payloads without changing state, and re-emits accepted events as
+  `playback_scheduled` on the session. No other participant receives a
+  schedule or can drive sender schedule state.
 
 Credentials are never minted or logged here. A worker/token pair is session config
 (`LingospeakAvatarConfig.url` / `.token`, falling back to the `LIVEKIT_URL` /
@@ -139,6 +147,7 @@ import sys
 import time
 from array import array
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -234,6 +243,10 @@ RPC_PLAYBACK_STARTED = "lk.playback_started"
 RPC_PLAYBACK_FINISHED = "lk.playback_finished"
 RPC_SET_STATE = "lingospeak.set_state"
 RPC_PLAYBACK_SCHEDULED = "lingospeak.playback_scheduled"
+
+_SCHEDULE_PAYLOAD_LIMIT = 4096
+_SCHEDULE_QUEUE_SIZE = 64
+_SCHEDULE_RESPONSE_TIMEOUT = 5.0
 
 AvatarState = Literal["idle", "listening", "thinking"]
 
@@ -1281,6 +1294,9 @@ class LingospeakVideoGenerator(
             return
         self._closed = True
         self._closing_tail.clear()
+        sender = getattr(self, "_schedule_sender", None)
+        if sender is not None:
+            sender.close()
         self._queue.clear()
         self._pending.clear()
         self._release_feed_credit()
@@ -1889,6 +1905,14 @@ def _log_future_error(future) -> None:
         log.warning("lingospeak engine interrupt failed: %s", error)
 
 
+def _log_play_at_future_error(future) -> None:
+    if future.cancelled():
+        return
+    error = future.exception()
+    if error is not None:
+        log.debug("lingospeak playback_scheduled rpc failed: %s", error)
+
+
 class _CodecAvatarRunner(AvatarRunner):
     """The framework runner, publishing video with an explicit codec and bitrate.
 
@@ -2300,6 +2324,238 @@ def _register_set_state_rpc(
     room.local_participant.register_rpc_method(RPC_SET_STATE, _handler)
 
 
+class _PlaybackScheduleSender:
+    """Sends generator `playback_scheduled` events to the bound sender.
+
+    One drain task sends queued items in enqueue order, addressed only
+    to `config.sender_identity`: one `lingospeak.playback_scheduled`
+    RPC per queued speech frame and each `lk.playback_finished`
+    notification routed here by the receiver. Sends therefore stay in
+    generator order, so a segment's finished notification can neither
+    overtake its queued schedules nor seal a following segment whose
+    schedules were queued after it. The schedule queue within the
+    drain is bounded: when 64 schedule frames are queued, the oldest
+    queued schedule frame is dropped with a debug log so a stalled RPC
+    cannot grow memory without bound; finished notifications are never
+    dropped to make room. Each send carries an explicit
+    `response_timeout`. A failed or rejected schedule RPC is logged at
+    debug naming the dropped frame and never raised into the generator
+    iterator. A failed finished RPC retries up to three attempts, as
+    the framework receiver send task does, then drops with a debug log.
+    There is no schedule retry: the next frame's absolute `play_at_ms`
+    re-syncs the customer's sink. `close()` unregisters the generator
+    listener and cancels the drain task; the generator's `aclose`
+    calls it, which covers runner and session teardown.
+    """
+
+    def __init__(
+        self,
+        room: rtc.Room,
+        config: LingospeakAvatarConfig,
+        generator: LingospeakVideoGenerator,
+    ) -> None:
+        self._room = room
+        self._config = config
+        self._queue: deque = deque()
+        self._queued_schedules = 0
+        self._queue_event: asyncio.Event | None = None
+        self._task: asyncio.Task | None = None
+        self._closed = False
+        self._generator = generator
+        generator.on("playback_scheduled", self._enqueue)
+
+    def _ensure_task(self) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        if self._queue_event is None:
+            self._queue_event = asyncio.Event()
+        if self._task is None or self._task.done():
+            self._task = loop.create_task(self._drain())
+            self._task.add_done_callback(_log_play_at_future_error)
+        return True
+
+    def _enqueue(self, event: PlaybackScheduledEvent) -> None:
+        if self._closed:
+            return
+        if not self._ensure_task():
+            log.debug(
+                "lingospeak playback_scheduled segment_seq=%s frame_index=%s "
+                "dropped: no running loop",
+                event.segment_seq,
+                event.frame_index,
+            )
+            return
+        if self._queued_schedules >= _SCHEDULE_QUEUE_SIZE:
+            dropped = self._drop_oldest_schedule()
+            if dropped is None:
+                log.debug(
+                    "lingospeak playback_scheduled segment_seq=%s "
+                    "frame_index=%s dropped: queue full",
+                    event.segment_seq,
+                    event.frame_index,
+                )
+                return
+            log.debug(
+                "lingospeak playback_scheduled queue full: dropped "
+                "segment_seq=%s frame_index=%s",
+                dropped.segment_seq,
+                dropped.frame_index,
+            )
+        self._queue.append(event)
+        self._queued_schedules += 1
+        self._queue_event.set()
+
+    def _drop_oldest_schedule(self) -> PlaybackScheduledEvent | None:
+        for index, item in enumerate(self._queue):
+            if isinstance(item, PlaybackScheduledEvent):
+                del self._queue[index]
+                self._queued_schedules -= 1
+                return item
+        return None
+
+    def enqueue_playback_finished(
+        self, playback_position: float, interrupted: bool
+    ) -> bool:
+        """Queues a finished notification behind every earlier item."""
+        if self._closed:
+            return False
+        if not self._ensure_task():
+            return False
+        self._queue.append((playback_position, interrupted))
+        self._queue_event.set()
+        return True
+
+    async def _drain(self) -> None:
+        while True:
+            while not self._queue:
+                self._queue_event.clear()
+                if not self._queue:
+                    await self._queue_event.wait()
+            item = self._queue.popleft()
+            if isinstance(item, PlaybackScheduledEvent):
+                self._queued_schedules -= 1
+                await self._send_schedule(item)
+            else:
+                playback_position, interrupted = item
+                await self._send_finished(playback_position, interrupted)
+
+    async def _send_schedule(self, event: PlaybackScheduledEvent) -> None:
+        payload = json.dumps(
+            {
+                "segment_seq": event.segment_seq,
+                "frame_index": event.frame_index,
+                "play_at_ms": event.play_at_ms,
+                "sample_rate": event.sample_rate,
+                "samples_per_frame": event.samples_per_frame,
+            }
+        )
+        try:
+            result = await self._room.local_participant.perform_rpc(
+                destination_identity=self._config.sender_identity,
+                method=RPC_PLAYBACK_SCHEDULED,
+                payload=payload,
+                response_timeout=_SCHEDULE_RESPONSE_TIMEOUT,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug(
+                "lingospeak playback_scheduled segment_seq=%s frame_index=%s "
+                "to %s dropped: %s",
+                event.segment_seq,
+                event.frame_index,
+                self._config.sender_identity,
+                exc,
+            )
+            return
+        if result != "ok":
+            log.debug(
+                "lingospeak playback_scheduled segment_seq=%s frame_index=%s "
+                "to %s rejected",
+                event.segment_seq,
+                event.frame_index,
+                self._config.sender_identity,
+            )
+
+    async def _send_finished(
+        self, playback_position: float, interrupted: bool
+    ) -> None:
+        payload = json.dumps(
+            {
+                "playback_position": playback_position,
+                "interrupted": interrupted,
+            }
+        )
+        for attempt in range(3):
+            try:
+                result = await self._room.local_participant.perform_rpc(
+                    destination_identity=self._config.sender_identity,
+                    method=RPC_PLAYBACK_FINISHED,
+                    payload=payload,
+                    response_timeout=_SCHEDULE_RESPONSE_TIMEOUT,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt == 2:
+                    log.debug(
+                        "lingospeak playback_finished to %s dropped: %s",
+                        self._config.sender_identity,
+                        exc,
+                    )
+                    return
+                log.debug(
+                    "lingospeak playback_finished to %s retrying after "
+                    "attempt %s failed: %s",
+                    self._config.sender_identity,
+                    attempt + 1,
+                    exc,
+                )
+                await asyncio.sleep(0.1)
+                continue
+            if result != "ok":
+                log.debug(
+                    "lingospeak playback_finished to %s rejected",
+                    self._config.sender_identity,
+                )
+            return
+
+    def close(self) -> None:
+        self._closed = True
+        generator, self._generator = self._generator, None
+        if generator is not None:
+            try:
+                generator.off("playback_scheduled", self._enqueue)
+            except Exception:
+                pass
+        self._queue.clear()
+        self._queued_schedules = 0
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+
+def _register_playback_schedule_rpc(
+    room: rtc.Room,
+    config: LingospeakAvatarConfig,
+    generator: LingospeakVideoGenerator,
+    receiver=None,
+) -> None:
+    """Registers the bounded schedule drain for the bound sender only.
+
+    The sender is stashed on the generator so its `aclose` unregisters
+    the listener and cancels the drain task on teardown. It is also
+    wired onto the receiver so finished notifications join the same
+    ordered drain instead of the framework send channel.
+    """
+    sender = _PlaybackScheduleSender(room, config, generator)
+    generator._schedule_sender = sender
+    if receiver is not None:
+        receiver._playback_schedule_sender = sender
+
+
 def _valid_stream_attributes(reader) -> tuple[int, int] | None:
     """Parses and bounds a wire stream's sample_rate/num_channels attributes.
 
@@ -2329,7 +2585,26 @@ class _BoundedDataStreamAudioReceiver(DataStreamAudioReceiver):
     stream that neither closes nor is superseded by a newer stream ends
     after `DATASTREAM_IDLE_TIMEOUT_SECONDS` without a chunk, so a reply
     that ends without a close still ends its segment in bounded time.
+
+    When a playback schedule sender is wired onto this receiver, a
+    finished notification joins that sender's ordered drain behind
+    every schedule queued before it; otherwise the framework send
+    channel carries it as in 1.9.2.
     """
+
+    _playback_schedule_sender = None
+
+    def notify_playback_finished(
+        self, playback_position: float, interrupted: bool
+    ) -> None:
+        sender = self._playback_schedule_sender
+        if sender is not None and sender.enqueue_playback_finished(
+            playback_position, interrupted
+        ):
+            return
+        super().notify_playback_finished(
+            playback_position=playback_position, interrupted=interrupted
+        )
 
     @utils.log_exceptions(logger=log)
     async def _recv_task(self) -> None:
@@ -2437,6 +2712,7 @@ def _make_runner(
     *,
     engine: Engine | None = None,
     on_engine_fatal=None,
+    schedule_rpc: bool = True,
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
     _validate_lead_ms(config.play_at_lead_ms)
     _validate_publish_audio(config)
@@ -2448,6 +2724,13 @@ def _make_runner(
         config, engine=engine, on_engine_fatal=on_engine_fatal
     )
     _register_set_state_rpc(room, config, generator)
+    if (
+        schedule_rpc
+        and not config.publish_audio
+        and config.sender_identity
+        != getattr(room.local_participant, "identity", None)
+    ):
+        _register_playback_schedule_rpc(room, config, generator, receiver)
     runner = _CodecAvatarRunner(
         room,
         audio_recv=receiver,
@@ -2469,7 +2752,76 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
     non-finite position, a non-boolean flag, or malformed JSON is
     rejected; a position within the slack is clamped to the pushed
     duration.
+
+    It also receives `lingospeak.playback_scheduled` schedule RPCs in
+    customer playback mode. Registration is keyed by (room,
+    destination identity) with one dispatcher RPC method per room, so
+    one output per room and destination identity receives schedules
+    and the latest registration for that pair wins; two rooms sharing
+    an avatar identity route independently. Within one room, a second
+    output for the same avatar identity replaces the first. Entries
+    are pruned when the last handler for a room goes away (session
+    clear) and on room disconnect, so the registries do not hold room
+    objects for the process lifetime. Accepted
+    schedules advance ordering state before `on_play_at` runs, so a
+    raising callback is logged at warning and the stream is not
+    wedged. An interrupted `playback_finished` seals its segment: a
+    schedule for that segment arriving afterwards (a frame yielded
+    across the interrupt) is rejected, so nothing from it plays after
+    the stop. On the worker, finished notifications join the same
+    ordered drain as schedules, so schedules emitted before a segment
+    end arrive before its finished notification and cannot be sealed
+    out by it, and schedules emitted after it are never sealed by it.
     """
+
+    _playback_scheduled_handlers: dict[
+        tuple[rtc.Room, str], Callable[[rtc.RpcInvocationData], str]
+    ] = {}
+    _playback_scheduled_dispatchers: dict[
+        rtc.Room, Callable[[rtc.RpcInvocationData], str]
+    ] = {}
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.on_play_at: Callable[[PlaybackScheduledEvent], None] | None = None
+        self._last_schedule_segment_seq: int | None = None
+        self._last_schedule_frame_index: int | None = None
+        self._last_schedule_play_at_ms: int | None = None
+        self._sealed_schedule_segment_seq: int | None = None
+        self._schedule_cleared = False
+
+        def _on_room_connected(fut) -> None:
+            if self._schedule_cleared:
+                return
+            if fut.cancelled() or fut.exception() is not None:
+                return
+            type(self)._register_playback_scheduled_rpc(
+                self._room,
+                caller_identity=self._destination_identity,
+                handler=self._handle_playback_scheduled,
+            )
+
+        if self._room_connected_fut.done():
+            _on_room_connected(self._room_connected_fut)
+        else:
+            self._room_connected_fut.add_done_callback(_on_room_connected)
+
+        def _on_connection_state_changed(state) -> None:
+            if state != rtc.ConnectionState.CONN_DISCONNECTED:
+                return
+            type(self)._prune_playback_scheduled_room(
+                self._room,
+                caller_identity=self._destination_identity,
+                handler=self._handle_playback_scheduled,
+                unregister=True,
+            )
+            self._schedule_room_disconnect_handler = None
+            off = getattr(self._room, "off", None)
+            if callable(off):
+                off("connection_state_changed", _on_connection_state_changed)
+
+        self._schedule_room_disconnect_handler = _on_connection_state_changed
+        self._room.on("connection_state_changed", _on_connection_state_changed)
 
     def _handle_playback_finished(self, data) -> str:
         if data.caller_identity != self._destination_identity:
@@ -2496,6 +2848,8 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
             or position > self._pushed_duration + 1.0
         ):
             return "reject"
+        if interrupted and self._last_schedule_segment_seq is not None:
+            self._sealed_schedule_segment_seq = self._last_schedule_segment_seq
         self.on_playback_finished(
             playback_position=min(float(position), self._pushed_duration),
             interrupted=interrupted,
@@ -2511,6 +2865,190 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
             return "reject"
         self.on_playback_started(created_at=time.time())
         return "ok"
+
+    def _handle_playback_scheduled(self, data) -> str:
+        if self._schedule_cleared:
+            return "reject"
+        if getattr(data, "caller_identity", None) != self._destination_identity:
+            log.warning(
+                "playback scheduled event received from unexpected participant: %s",
+                getattr(data, "caller_identity", None),
+            )
+            return "reject"
+        payload = getattr(data, "payload", None)
+        if isinstance(payload, str):
+            if len(payload) > _SCHEDULE_PAYLOAD_LIMIT:
+                return "reject"
+            try:
+                size = len(payload.encode("utf-8"))
+            except UnicodeEncodeError:
+                return "reject"
+        elif isinstance(payload, bytes):
+            size = len(payload)
+        else:
+            return "reject"
+        if size > _SCHEDULE_PAYLOAD_LIMIT:
+            return "reject"
+        try:
+            decoded = json.loads(payload)
+        except (TypeError, ValueError):
+            return "reject"
+        if not isinstance(decoded, dict):
+            return "reject"
+        if set(decoded) != {
+            "segment_seq",
+            "frame_index",
+            "play_at_ms",
+            "sample_rate",
+            "samples_per_frame",
+        }:
+            return "reject"
+        fields = {}
+        for name in (
+            "segment_seq",
+            "frame_index",
+            "play_at_ms",
+            "sample_rate",
+            "samples_per_frame",
+        ):
+            value = decoded.get(name)
+            if type(value) is not int:
+                return "reject"
+            fields[name] = value
+        segment_seq = fields["segment_seq"]
+        frame_index = fields["frame_index"]
+        play_at_ms = fields["play_at_ms"]
+        sample_rate = fields["sample_rate"]
+        samples_per_frame = fields["samples_per_frame"]
+        if (
+            segment_seq < 0
+            or segment_seq >= 2**63
+            or frame_index < 0
+            or frame_index >= 2**63
+            or play_at_ms < 0
+            or play_at_ms >= 2**53
+            or not 1000 <= sample_rate <= 384000
+            or not 1 <= samples_per_frame <= sample_rate
+        ):
+            return "reject"
+        if (
+            self._sealed_schedule_segment_seq is not None
+            and segment_seq <= self._sealed_schedule_segment_seq
+        ):
+            return "reject"
+        last_segment_seq = self._last_schedule_segment_seq
+        if last_segment_seq is not None:
+            if segment_seq < last_segment_seq:
+                return "reject"
+            if (
+                segment_seq == last_segment_seq
+                and self._last_schedule_frame_index is not None
+                and frame_index <= self._last_schedule_frame_index
+            ):
+                return "reject"
+            if (
+                self._last_schedule_play_at_ms is not None
+                and play_at_ms < self._last_schedule_play_at_ms
+            ):
+                return "reject"
+        self._last_schedule_segment_seq = segment_seq
+        self._last_schedule_frame_index = frame_index
+        self._last_schedule_play_at_ms = play_at_ms
+        self._sealed_schedule_segment_seq = None
+        event = PlaybackScheduledEvent(
+            play_at_ms=play_at_ms,
+            segment_seq=segment_seq,
+            frame_index=frame_index,
+            sample_rate=sample_rate,
+            samples_per_frame=samples_per_frame,
+        )
+        if self.on_play_at is not None:
+            try:
+                self.on_play_at(event)
+            except asyncio.CancelledError as exc:
+                log.warning(
+                    "playback scheduled callback cancelled for segment_seq=%s "
+                    "frame_index=%s: %s",
+                    segment_seq,
+                    frame_index,
+                    exc,
+                )
+            except Exception as exc:
+                log.warning(
+                    "playback scheduled callback failed for segment_seq=%s "
+                    "frame_index=%s: %s",
+                    segment_seq,
+                    frame_index,
+                    exc,
+                )
+        return "ok"
+
+    @classmethod
+    def _prune_playback_scheduled_room(
+        cls,
+        room,
+        *,
+        caller_identity=None,
+        handler=None,
+        unregister=False,
+    ) -> None:
+        if caller_identity is not None:
+            key = (room, caller_identity)
+            if handler is None or cls._playback_scheduled_handlers.get(key) == handler:
+                cls._playback_scheduled_handlers.pop(key, None)
+        if any(
+            registered is room
+            for registered, _identity in cls._playback_scheduled_handlers
+        ):
+            return
+        if cls._playback_scheduled_dispatchers.pop(room, None) is None:
+            return
+        if not unregister:
+            return
+        unregister_rpc = getattr(
+            room.local_participant, "unregister_rpc_method", None
+        )
+        if callable(unregister_rpc):
+            try:
+                unregister_rpc(RPC_PLAYBACK_SCHEDULED)
+            except Exception:
+                pass
+
+    @classmethod
+    def _register_playback_scheduled_rpc(
+        cls,
+        room: rtc.Room,
+        *,
+        caller_identity: str,
+        handler: Callable[[rtc.RpcInvocationData], str],
+    ) -> None:
+        cls._playback_scheduled_handlers[(room, caller_identity)] = handler
+
+        rpc_handlers = getattr(room.local_participant, "_rpc_handlers", None)
+        if rpc_handlers is None:
+            rpc_handlers = getattr(room.local_participant, "rpc_handlers", {})
+        dispatcher = cls._playback_scheduled_dispatchers.get(room)
+        if dispatcher is not None and rpc_handlers.get(
+            RPC_PLAYBACK_SCHEDULED
+        ) is dispatcher:
+            return
+        if dispatcher is None:
+
+            def dispatcher(data, _room=room):  # type: ignore[no-redef]
+                if routed := cls._playback_scheduled_handlers.get(
+                    (_room, data.caller_identity)
+                ):
+                    return routed(data)
+                log.warning(
+                    "playback scheduled event received from unexpected participant: %s",
+                    getattr(data, "caller_identity", None),
+                )
+                return "reject"
+
+            cls._playback_scheduled_dispatchers[room] = dispatcher
+        room.local_participant.register_rpc_method(
+            RPC_PLAYBACK_SCHEDULED, dispatcher
+        )
 
 
 class LingospeakAvatarSession(_BaseAvatarSession):
@@ -2544,6 +3082,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._sender_desired_state: AvatarState = "idle"
         self._sender_sent_state: AvatarState = "idle"
         self._sender_task: asyncio.Task | None = None
+        self._sender_outputs: set[_ValidatedDataStreamAudioOutput] = set()
 
     @property
     def config(self) -> LingospeakAvatarConfig:
@@ -2603,9 +3142,43 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._wire_agent_state_events(agent_session)
 
     def detach_from_agent_session(self) -> None:
-        """Unwires the datastream sender state events and drops the room."""
+        """Unwires the datastream sender state events and drops the room.
+
+        Also clears every sender output's schedule callback and pops
+        its class-level handler entry, so schedules addressed to this
+        session after detach are rejected instead of re-emitted.
+        """
         self._unwire_agent_state_events()
         self._sender_room = None
+        self._clear_sender_output()
+
+    def _clear_sender_output(self) -> None:
+        outputs = self._sender_outputs
+        self._sender_outputs = set()
+        handlers = _ValidatedDataStreamAudioOutput._playback_scheduled_handlers
+        rooms = []
+        for output in outputs:
+            output.on_play_at = None
+            output._schedule_cleared = True
+            destination = output._destination_identity
+            key = (getattr(output, "_room", None), destination)
+            if handlers.get(key) == output._handle_playback_scheduled:
+                handlers.pop(key, None)
+            room = getattr(output, "_room", None)
+            if room is not None and not any(room is seen for seen in rooms):
+                rooms.append(room)
+            disconnect_handler = getattr(
+                output, "_schedule_room_disconnect_handler", None
+            )
+            output._schedule_room_disconnect_handler = None
+            off = getattr(room, "off", None)
+            if callable(off) and disconnect_handler is not None:
+                off("connection_state_changed", disconnect_handler)
+        for room in rooms:
+            _ValidatedDataStreamAudioOutput._prune_playback_scheduled_room(room)
+
+    def _forward_sender_playback_scheduled(self, event: PlaybackScheduledEvent) -> None:
+        self.emit("playback_scheduled", event)
 
     def _ensure_sender_task(self) -> None:
         """Starts the single RPC drain task when a state is unsent.
@@ -2742,7 +3315,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         """
         if sample_rate is not None:
             _validate_sample_rate(sample_rate)
-        return _ValidatedDataStreamAudioOutput(
+        output = _ValidatedDataStreamAudioOutput(
             room,
             destination_identity=self.avatar_identity,
             sample_rate=sample_rate,
@@ -2750,6 +3323,10 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             clear_buffer_timeout=None,
             wait_playback_start=True,
         )
+        self._clear_sender_output()
+        output.on_play_at = self._forward_sender_playback_scheduled
+        self._sender_outputs.add(output)
+        return output
 
     async def push_pcm(self, samples, sample_rate: int, *, num_channels: int = 1) -> None:
         """Feeds raw PCM to the started avatar. See `LingospeakVideoGenerator.push_pcm`."""
@@ -2795,7 +3372,10 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         try:
             await worker_room.connect(url, token)
             self._runner, self._receiver, self._generator = _make_runner(
-                worker_room, self._config, on_engine_fatal=self._handle_generator_fatal
+                worker_room,
+                self._config,
+                on_engine_fatal=self._handle_generator_fatal,
+                schedule_rpc=False,
             )
             _forward_playback_events(self._generator, self)
             await self._runner.start()
@@ -2837,6 +3417,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
     async def _teardown_worker(self) -> None:
         self._unwire_agent_state_events()
         self._sender_room = None
+        self._clear_sender_output()
         runner, self._runner = self._runner, None
         generator, self._generator = self._generator, None
         self._receiver = None
