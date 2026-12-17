@@ -1021,8 +1021,15 @@ class LingospeakVideoGenerator(
         with no audio still owes its segment end here: the Agents runner
         expects one notification per stream segment it opened.
         """
-        await self._flush_input_buffer()
-        await self._run_engine_counted("flush", self._engine.flush_tail)
+        if not await self._flush_input_buffer():
+            return
+        if not await self._run_engine_counted("flush", self._engine.flush_tail):
+            self._interrupt_local()
+            if self._yield_segment() is None:
+                empty = self._new_segment(count_stat=False)
+                empty.end_pending = True
+                empty.end_interrupted = True
+            return
         if self.metering is not None:
             self.metering.flush(final=False)
         self._pcm_byte_carry = b""
@@ -1082,15 +1089,22 @@ class LingospeakVideoGenerator(
             piece = self._inbuf[:chunk]
             del self._inbuf[:chunk]
             self._fed_chunks += 1
-            await self._run_engine_counted("feed", self._engine.feed, piece, sample_rate)
+            if not await self._run_engine_counted(
+                "feed", self._engine.feed, piece, sample_rate
+            ):
+                self._interrupt_local()
+                return
 
-    async def _flush_input_buffer(self) -> None:
+    async def _flush_input_buffer(self) -> bool:
         if self._inbuf and self._inbuf_rate is not None:
             piece = self._inbuf[:]
             rate = self._inbuf_rate
             self._inbuf = array("f")
             self._fed_chunks += max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
-            await self._run_engine_counted("feed", self._engine.feed, piece, rate)
+            if not await self._run_engine_counted("feed", self._engine.feed, piece, rate):
+                self._interrupt_local()
+                return False
+        return True
 
     def _fed_ahead(self) -> int:
         """Fed 40 ms chunks whose frames the iterator has not yielded yet."""
@@ -1353,6 +1367,7 @@ class LingospeakVideoGenerator(
                 self._tag_received(frames)
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
+        idle_failures = 0
         while not self._closed:
             self._top_up_queue()
             segment = self._yield_segment()
@@ -1496,7 +1511,13 @@ class LingospeakVideoGenerator(
                 try:
                     idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
                 except EngineError as e:
-                    if self._note_engine_error(e, "idle"):
+                    idle_failures += 1
+                    fatal = self._note_engine_error(e, "idle")
+                    if getattr(self._engine, "broken", False) and not fatal:
+                        self._fatal = True
+                        self.stats["engine_fatal"] += 1
+                        fatal = True
+                    if fatal:
                         self._queue.clear()
                         self._pending.clear()
                         self._reset_feed_credit()
@@ -1505,8 +1526,10 @@ class LingospeakVideoGenerator(
                             pending.end_interrupted = True
                             pending.end_after_frame = False
                         self._producer_segment = None
-                    await asyncio.sleep(0.05)
+                        continue
+                    await asyncio.sleep(min(0.05 * 2 ** min(idle_failures - 1, 5), 1.0))
                     continue
+                idle_failures = 0
                 self._note_engine_success()
                 # Tag before the epoch check, as in `_pump_pending`: a
                 # batch a racing interrupt discards still consumed serials.
@@ -1551,11 +1574,19 @@ class LingospeakVideoGenerator(
             try:
                 idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
             except EngineError as e:
+                if getattr(self._engine, "broken", False):
+                    if not self._note_engine_error(e, "idle"):
+                        self._fatal = True
+                        self.stats["engine_fatal"] += 1
+                    await self._finish_fatal()
+                    return
+                idle_failures += 1
                 if self._note_engine_error(e, "idle"):
                     await self._finish_fatal()
                     return
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(min(0.05 * 2 ** min(idle_failures - 1, 5), 1.0))
                 continue
+            idle_failures = 0
             self._note_engine_success()
             # Tag before the epoch check, as in `_pump_pending`.
             self._tag_received([idle])
