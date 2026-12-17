@@ -713,6 +713,7 @@ class LingospeakVideoGenerator(
     """
 
     _debug_frames = False
+    _schedule_sender: _PlaybackScheduleSender | None
 
     def __init__(
         self,
@@ -2364,22 +2365,24 @@ class _PlaybackScheduleSender:
         self._generator = generator
         generator.on("playback_scheduled", self._enqueue)
 
-    def _ensure_task(self) -> bool:
+    def _ensure_task(self) -> asyncio.Event | None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return False
-        if self._queue_event is None:
-            self._queue_event = asyncio.Event()
+            return None
+        queue_event = self._queue_event
+        if queue_event is None:
+            queue_event = self._queue_event = asyncio.Event()
         if self._task is None or self._task.done():
             self._task = loop.create_task(self._drain())
             self._task.add_done_callback(_log_play_at_future_error)
-        return True
+        return queue_event
 
     def _enqueue(self, event: PlaybackScheduledEvent) -> None:
         if self._closed:
             return
-        if not self._ensure_task():
+        queue_event = self._ensure_task()
+        if queue_event is None:
             log.debug(
                 "lingospeak playback_scheduled segment_seq=%s frame_index=%s "
                 "dropped: no running loop",
@@ -2405,7 +2408,7 @@ class _PlaybackScheduleSender:
             )
         self._queue.append(event)
         self._queued_schedules += 1
-        self._queue_event.set()
+        queue_event.set()
 
     def _drop_oldest_schedule(self) -> PlaybackScheduledEvent | None:
         for index, item in enumerate(self._queue):
@@ -2421,18 +2424,21 @@ class _PlaybackScheduleSender:
         """Queues a finished notification behind every earlier item."""
         if self._closed:
             return False
-        if not self._ensure_task():
+        queue_event = self._ensure_task()
+        if queue_event is None:
             return False
         self._queue.append((playback_position, interrupted))
-        self._queue_event.set()
+        queue_event.set()
         return True
 
     async def _drain(self) -> None:
+        queue_event = self._queue_event
+        assert queue_event is not None
         while True:
             while not self._queue:
-                self._queue_event.clear()
+                queue_event.clear()
                 if not self._queue:
-                    await self._queue_event.wait()
+                    await queue_event.wait()
             item = self._queue.popleft()
             if isinstance(item, PlaybackScheduledEvent):
                 self._queued_schedules -= 1
@@ -2452,8 +2458,10 @@ class _PlaybackScheduleSender:
             }
         )
         try:
+            destination_identity = self._config.sender_identity
+            assert destination_identity is not None
             result = await self._room.local_participant.perform_rpc(
-                destination_identity=self._config.sender_identity,
+                destination_identity=destination_identity,
                 method=RPC_PLAYBACK_SCHEDULED,
                 payload=payload,
                 response_timeout=_SCHEDULE_RESPONSE_TIMEOUT,
@@ -2490,8 +2498,10 @@ class _PlaybackScheduleSender:
         )
         for attempt in range(3):
             try:
+                destination_identity = self._config.sender_identity
+                assert destination_identity is not None
                 result = await self._room.local_participant.perform_rpc(
-                    destination_identity=self._config.sender_identity,
+                    destination_identity=destination_identity,
                     method=RPC_PLAYBACK_FINISHED,
                     payload=payload,
                     response_timeout=_SCHEDULE_RESPONSE_TIMEOUT,
@@ -2780,6 +2790,7 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
     _playback_scheduled_dispatchers: dict[
         rtc.Room, Callable[[rtc.RpcInvocationData], str]
     ] = {}
+    _schedule_room_disconnect_handler: Callable[[rtc.ConnectionState], None] | None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -3034,7 +3045,7 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
             return
         if dispatcher is None:
 
-            def dispatcher(data, _room=room):  # type: ignore[no-redef]
+            def _new_dispatcher(data, _room=room):
                 if routed := cls._playback_scheduled_handlers.get(
                     (_room, data.caller_identity)
                 ):
@@ -3045,6 +3056,7 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
                 )
                 return "reject"
 
+            dispatcher = _new_dispatcher
             cls._playback_scheduled_dispatchers[room] = dispatcher
         room.local_participant.register_rpc_method(
             RPC_PLAYBACK_SCHEDULED, dispatcher
@@ -3161,10 +3173,11 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             output.on_play_at = None
             output._schedule_cleared = True
             destination = output._destination_identity
-            key = (getattr(output, "_room", None), destination)
-            if handlers.get(key) == output._handle_playback_scheduled:
-                handlers.pop(key, None)
             room = getattr(output, "_room", None)
+            if room is not None:
+                key = (room, destination)
+                if handlers.get(key) == output._handle_playback_scheduled:
+                    handlers.pop(key, None)
             if room is not None and not any(room is seen for seen in rooms):
                 rooms.append(room)
             disconnect_handler = getattr(
