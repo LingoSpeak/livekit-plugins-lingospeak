@@ -9,7 +9,7 @@ import type { PlaybackFinishedEvent } from "@livekit/agents";
 import { RoomEvent, type Room } from "@livekit/rtc-node";
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
-import { RPC_PLAYBACK_SCHEDULED } from "../src/constants.js";
+import { RPC_PLAYBACK_FINISHED, RPC_PLAYBACK_SCHEDULED } from "../src/constants.js";
 import { MAX_SCHEDULE_PAYLOAD_BYTES as INDEX_MAX_SCHEDULE_PAYLOAD_BYTES } from "../src/index.js";
 import { nextTick } from "./mock-receiver.js";
 import {
@@ -747,6 +747,33 @@ describe("playback scheduled handler", () => {
     expect(target.scheduled).toHaveLength(1);
   });
 
+  it("oversized schedule values reject without wedging the following valid frame (Python test_oversized_schedule_values_do_not_wedge_sender)", async () => {
+    const target = new RecordingTarget();
+    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar");
+    const handle = (segmentSeq: number, frameIndex: number, playAtMs: number) =>
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ segment_seq: segmentSeq, frame_index: frameIndex, play_at_ms: playAtMs }),
+      });
+
+    await expect(handle(3, 7, 1000)).resolves.toBe("ok");
+    // 10**40 in raw JSON text, past every JS-safe bound.
+    await expect(
+      handler({
+        callerIdentity: "lingospeak-avatar",
+        payload:
+          '{"segment_seq":10000000000000000000000000000000000000,"frame_index":8,"play_at_ms":1040,"sample_rate":24000,"samples_per_frame":960}',
+      }),
+    ).resolves.toBe("reject");
+    await expect(handle(2 ** 63, 8, 1040)).resolves.toBe("reject");
+    await expect(handle(3, 8, 2 ** 53)).resolves.toBe("reject");
+    await expect(handle(3, 8, 1040)).resolves.toBe("ok");
+    expect(target.scheduled.map((e) => [e.segmentSeq, e.frameIndex, e.playAtMs])).toEqual([
+      [3, 7, 1000],
+      [3, 8, 1040],
+    ]);
+  });
+
   it("a throwing callback is caught, returns ok, and still consumes the event (ordering advanced), matching Python", async () => {
     const received: PlaybackScheduledPayload[] = [];
     let calls = 0;
@@ -894,5 +921,87 @@ describe("registerPlaybackRpcHandlers lifecycle", () => {
       handler!({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
     ).resolves.toBe("reject");
     expect(target.scheduled).toHaveLength(1);
+  });
+
+  it("an interrupted finish seals its segment against late schedules (Python test_interrupted_finish_seals_segment_against_late_schedule)", async () => {
+    const target = new RecordingTarget();
+    const room = new FakeRegisterRoom();
+    registerPlaybackRpcHandlers(room as unknown as Room, target, "lingospeak-avatar", true);
+    await nextTick();
+
+    const schedule = room.handlers.get(RPC_PLAYBACK_SCHEDULED)!;
+    const finish = room.handlers.get(RPC_PLAYBACK_FINISHED)!;
+    const sendSchedule = (segmentSeq: number, frameIndex: number, playAtMs: number) =>
+      schedule({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({
+          segment_seq: segmentSeq,
+          frame_index: frameIndex,
+          play_at_ms: playAtMs,
+        }),
+      });
+    const sendFinish = (interrupted: boolean) =>
+      finish({
+        callerIdentity: "lingospeak-avatar",
+        payload: JSON.stringify({ playback_position: 0.28, interrupted }),
+      });
+
+    await expect(sendSchedule(3, 7, 1000)).resolves.toBe("ok");
+    await expect(sendFinish(false)).resolves.toBe("ok");
+    // A normal finish does not seal: the scheduled tail still plays.
+    await expect(sendSchedule(3, 8, 1040)).resolves.toBe("ok");
+    await expect(sendFinish(true)).resolves.toBe("ok");
+    // A schedule for the interrupted segment arriving after the
+    // finished event is rejected without advancing state.
+    await expect(sendSchedule(3, 9, 1080)).resolves.toBe("reject");
+    await expect(sendSchedule(4, 0, 1120)).resolves.toBe("ok");
+    expect(target.scheduled.map((e) => [e.playAtMs, e.segmentSeq, e.frameIndex])).toEqual([
+      [1000, 3, 7],
+      [1040, 3, 8],
+      [1120, 4, 0],
+    ]);
+    expect(target.finished.map((e) => e.interrupted)).toEqual([false, true]);
+  });
+
+  it("only an accepted interrupted finish seals: other-caller and malformed finishes leave the segment open", async () => {
+    const target = new RecordingTarget();
+    const room = new FakeRegisterRoom();
+    registerPlaybackRpcHandlers(room as unknown as Room, target, "lingospeak-avatar", true);
+    await nextTick();
+
+    const schedule = room.handlers.get(RPC_PLAYBACK_SCHEDULED)!;
+    const finish = room.handlers.get(RPC_PLAYBACK_FINISHED)!;
+    const sendSchedule = (frameIndex: number, playAtMs: number) =>
+      schedule({
+        callerIdentity: "lingospeak-avatar",
+        payload: scheduledPayload({ frame_index: frameIndex, play_at_ms: playAtMs }),
+      });
+    const interruptedPayload = JSON.stringify({ playback_position: 0.28, interrupted: true });
+
+    // An interrupted finish before any schedule was accepted seals
+    // nothing: there is no last segment to seal.
+    await expect(
+      finish({ callerIdentity: "lingospeak-avatar", payload: interruptedPayload }),
+    ).resolves.toBe("ok");
+    await expect(sendSchedule(7, 1000)).resolves.toBe("ok");
+
+    await expect(
+      finish({ callerIdentity: "someone-else", payload: interruptedPayload }),
+    ).resolves.toBe("reject");
+    await expect(sendSchedule(8, 1040)).resolves.toBe("ok");
+
+    await expect(
+      finish({
+        callerIdentity: "lingospeak-avatar",
+        payload: JSON.stringify({ playback_position: "0.28", interrupted: true }),
+      }),
+    ).resolves.toBe("reject");
+    await expect(sendSchedule(9, 1080)).resolves.toBe("ok");
+
+    await expect(
+      finish({ callerIdentity: "lingospeak-avatar", payload: interruptedPayload }),
+    ).resolves.toBe("ok");
+    await expect(sendSchedule(10, 1120)).resolves.toBe("reject");
+    expect(target.scheduled.map((e) => e.frameIndex)).toEqual([7, 8, 9]);
   });
 });
