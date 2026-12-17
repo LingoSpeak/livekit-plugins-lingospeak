@@ -347,9 +347,12 @@ def test_anchored_helper_drops_the_kept_tail_legacy_preserves_it() -> None:
 def test_idle_requests_name_the_last_yielded_serial_only_on_0_2_19() -> None:
     """Idle draws anchor at the last yielded picture on 0.2.19+: the first
     idle request after one speech frame names serial 0, the next names the
-    first idle frame's serial. Pokes carry the same serial. Helpers older
-    than 0.2.19, 0.2.18 included, get the legacy empty payload on both
-    commands even though 0.2.18 already anchors interrupts."""
+    first idle frame's serial. Pokes carry the empty payload: a poke's
+    idle-fallback frame queues behind buffered speech, so it must fade
+    from the newest handed-out picture, not the last yielded one
+    (diag54). Helpers older than 0.2.19, 0.2.18 included, get the legacy
+    empty payload on both commands even though 0.2.18 already anchors
+    interrupts."""
 
     async def scenario(helper_version, expect_anchored: bool) -> None:
         fake = FakeEngine()
@@ -371,7 +374,8 @@ def test_idle_requests_name_the_last_yielded_serial_only_on_0_2_19() -> None:
             assert all(bytes(i.data)[0] == 255 for i in idles)
             if expect_anchored:
                 assert fake.idle_presented[:2] == [0, 1]
-                assert fake.pump_presented[0] is None and 0 in fake.pump_presented[1:]
+                assert fake.pump_presented[0] is None
+                assert all(p is None for p in fake.pump_presented)
             else:
                 assert fake.idle_presented
                 assert all(p is None for p in fake.idle_presented)

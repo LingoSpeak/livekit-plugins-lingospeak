@@ -1175,7 +1175,7 @@ class LingospeakVideoGenerator(
             self._warmed = True
             epoch = self._epoch
             try:
-                frames = await self._run_engine(self._engine.pump_frames, self._idle_serial())
+                frames = await self._run_engine(self._engine.pump_frames)
             except EngineError as e:
                 if self._note_engine_error(e, "warmup"):
                     await self._finish_fatal()
@@ -1445,11 +1445,14 @@ class LingospeakVideoGenerator(
     def _idle_serial(self) -> int | None:
         """The presented serial an idle draw sends, or None when unanchored.
 
-        Helpers from 0.2.19 anchor idle draws (direct idle frames and
-        idle-fallback frames a poke may draw) at the last picture this
-        generator actually yielded, instead of the newest handed out,
-        which presentation lags by the whole queue depth. Older helpers,
-        0.2.18 included, get the legacy empty payload on both commands.
+        Helpers from 0.2.19 anchor a direct idle draw at the last picture
+        this generator actually yielded, instead of the newest handed
+        out, which presentation lags by the whole queue depth. Pokes
+        send the empty payload instead: a poke's idle-fallback frame
+        queues behind any speech still buffered, so it must fade from
+        the newest handed-out picture, not the last yielded one
+        (diag54). Older helpers, 0.2.18 included, get the legacy empty
+        payload on both commands.
         """
         if not self._helper_anchored((0, 2, 19)):
             return None
@@ -1537,7 +1540,7 @@ class LingospeakVideoGenerator(
                 self._closing_tail.clear()
             else:
                 try:
-                    frames = await self._run_engine(self._engine.pump_frames, self._idle_serial())
+                    frames = await self._run_engine(self._engine.pump_frames)
                 except EngineError as exc:
                     self._note_engine_error(exc, "closing pump")
                     return
@@ -1606,7 +1609,7 @@ class LingospeakVideoGenerator(
         """
         epoch = self._epoch
         try:
-            frames = await self._run_engine(self._engine.pump_frames, self._idle_serial())
+            frames = await self._run_engine(self._engine.pump_frames)
         except EngineError as exc:
             self._note_engine_error(exc, "pump")
             if clear_on_error:

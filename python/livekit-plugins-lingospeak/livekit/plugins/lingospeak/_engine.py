@@ -334,11 +334,14 @@ class SubprocessEngine:
         """Pokes the engine until it has nothing drawn, and returns every frame drawn.
 
         `presented` is the handed-out serial of the last frame this caller
-        actually presented (8-byte little-endian), or None for the legacy
-        empty payload. A poke can draw an idle-fallback frame, and a
-        helper that anchors idle draws at the presented picture (0.2.19+)
-        needs the serial to fade from what was presented, not from the
-        newest handed-out picture.
+        actually presented (8-byte little-endian), or None for the empty
+        payload. An empty payload means unanchored: a poke can draw an
+        idle-fallback frame, and it queues behind any speech already
+        handed out, so it must fade from the newest handed-out picture,
+        not the last presented one. This plugin therefore pairs with
+        helper 0.2.20 or later, where an empty poke payload is
+        unanchored; older helpers reuse a stale serial or ignore the
+        payload.
         """
         payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:

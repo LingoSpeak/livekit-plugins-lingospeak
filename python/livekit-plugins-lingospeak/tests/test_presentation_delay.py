@@ -24,7 +24,13 @@ from livekit.plugins.lingospeak.avatar import (
     PRESENTATION_VIDEO_DELAY_FRAMES,
     _CodecAvatarRunner,
 )
-from test_unit import FakeEngine, make_generator, tone_frames
+from test_unit import (
+    FakeEngine,
+    aclose_quietly,
+    collect_until_segment_end,
+    make_generator,
+    tone_frames,
+)
 
 
 def _video_frame(fill: int = 0) -> rtc.VideoFrame:
@@ -638,3 +644,129 @@ def test_clear_buffer_drops_held_audio(monkeypatch) -> None:
             await task
 
     asyncio.run(main())
+
+
+def test_pump_pending_sends_empty_payload_despite_last_yielded_serial() -> None:
+    """A poke must not name the last yielded serial: when speech frames
+    are still queued, the idle fallback a poke may draw presents after
+    them, so anchoring it at the last yielded picture starts its fade
+    ~a queue depth in the past and cuts (diag54)."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.19"
+        gen = make_generator(fake)
+        try:
+            gen._last_yielded_serial = 7
+            assert await gen._pump_pending() is False
+            assert fake.pump_presented == [None]
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class _StallPokeEngine(FakeEngine):
+    """Fake helper with the poke-fallback contract: a poke that draws no
+    speech appends one idle-fallback frame cross-faded from the anchored
+    picture — the `presented` serial when given, else the newest handed
+    out. The fallback's first byte is that picture's speech tag, so the
+    presented sequence shows which picture the fade started from."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.handed_out: list[int] = []
+        self.stalled = False
+
+    def _frame(self, piece, *, ends: bool) -> EngineFrame:
+        frame = super()._frame(piece, ends=ends)
+        self.handed_out.append(frame.bgra[0])
+        return frame
+
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        if not self.stalled:
+            return super().pump_frames(presented)
+        self.pump_presented.append(presented)
+        anchor = (
+            self.handed_out[presented]
+            if presented is not None
+            else self.handed_out[-1]
+        )
+        return [
+            EngineFrame(
+                bgra=bytes([anchor]) * (512 * 512 * 4),
+                width=512,
+                height=512,
+                audio_rate=16000,
+                audio=array("f", [0.0] * 640),
+                idle=True,
+            )
+        ]
+
+
+def test_stall_poke_idle_fallback_blends_from_last_queued_speech_frame() -> None:
+    """Presented sequence: yielded speech, queued speech, stall-poke idle
+    fallback — the fallback fades from the last queued speech frame (its
+    actual predecessor in presentation order), not from the last yielded
+    frame, so no cut. The poke itself must carry no serial."""
+
+    async def scenario() -> None:
+        fake = _StallPokeEngine()
+        fake.helper_version = "0.2.19"
+        gen = make_generator(fake)
+        try:
+            for _ in range(5):
+                fake.feed(array("f", [0.3] * 960), 24000)
+            assert await gen._pump_pending() is True
+            # The generator yields the first two speech frames; three
+            # stay queued behind them.
+            yielded = []
+            for _ in range(2):
+                frame = gen._queue.popleft()
+                gen._note_yielded(frame)
+                yielded.append(frame.bgra[0])
+            assert yielded == [0, 1]
+            assert gen._last_yielded_serial == 1
+            assert [frame.bgra[0] for frame in gen._queue] == [2, 3, 4]
+
+            fake.stalled = True
+            assert await gen._pump_pending() is True
+
+            presented = yielded + [frame.bgra[0] for frame in gen._queue]
+            assert presented == [0, 1, 2, 3, 4, 4]
+            assert fake.pump_presented[-1] is None
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_direct_idle_frame_still_sends_last_yielded_serial() -> None:
+    """A direct idle draw still anchors at the last yielded picture: with
+    the generator queue empty the idle presents right after it, so the
+    yielded serial is the correct fade source there."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.19"
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.04):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await collect_until_segment_end(agen)
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            assert len(videos) == 1
+            idles = []
+            while len(idles) < 2:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    idles.append(item)
+            assert all(bytes(i.data)[0] == 255 for i in idles)
+            assert fake.idle_presented[:2] == [0, 1]
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
