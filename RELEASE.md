@@ -69,16 +69,18 @@ transitive version is pinned in
 `python/livekit-plugins-lingospeak/constraints.txt` (not shipped). The
 plugin install in the preflight, test and audit environments resolves
 with `-c constraints.txt`, so the plugin tree under test is the pinned
-tree. Tooling (`pytest`, `build`, `twine`) is exact-pinned separately and
-installed without the constraints file, so tooling-only transitive
-dependencies can still float; they are not part of the audited plugin
-tree. The Step 2 build venv likewise installs only exact-pinned
-`build`/`twine`; the wheel build itself uses the backend pinned in
-`pyproject.toml` in its isolated environment. Regenerate the constraints
-after changing a direct pin, from `python/livekit-plugins-lingospeak/`:
+tree. Test tooling (`pytest`, `pyright`, `build`, `twine`) is exact-pinned
+in `requirements-dev.txt`, and `constraints-dev.txt` pins its transitive
+versions too, compiled against `constraints.txt` so shared packages keep
+the plugin-tree versions. The Step 2 build venv likewise installs only
+exact-pinned `build`/`twine`; the wheel build itself uses the backend
+pinned in `pyproject.toml` in its isolated environment. Regenerate the
+constraints after changing a direct pin or a tooling pin, from
+`python/livekit-plugins-lingospeak/`:
 
 ```sh
 uv pip compile pyproject.toml --universal -o constraints.txt
+uv pip compile requirements-dev.txt --universal --python-version 3.11 -c constraints.txt -o constraints-dev.txt
 ```
 
 End-user installs still resolve from the direct pins alone; the
@@ -103,9 +105,10 @@ README Development sections):
 python3 scripts/sync_version.py --check   # Node versions must agree with version.py
 
 # Python (from the repository root, per DEVELOPMENT.md beside the
-# Python README; constraints pin the plugin tree, tooling is exact-pinned)
+# Python README; constraints pin the plugin tree, constraints-dev pins
+# the test tooling tree)
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python pytest==9.2.0 pyright build==1.6.1 twine==7.0.0
+uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints-dev.txt -r python/livekit-plugins-lingospeak/requirements-dev.txt
 uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
 .venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
