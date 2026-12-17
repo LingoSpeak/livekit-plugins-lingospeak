@@ -25,9 +25,9 @@ npm as [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@
 install it with `npm install @lingospeak/livekit-plugin-lingospeak`. Its
 README covers install, usage, options, and defaults.
 
-Node `0.1.0` shipped via npm from `main`; the GitHub `v0.1.0` tag predates
-the Node package, so the next tagged cut (`v0.2.0`) will be the first tagged
-release to include it, per the pairing rules in `RELEASE.md`.
+Node `0.2.0` is published to npm from the tagged `v0.2.0` cut, the first
+tagged release to include the Node package, per the pairing rules in
+`RELEASE.md`.
 
 ## Checks (run locally)
 
