@@ -16,12 +16,13 @@ Data flow, in the shape the Agents framework expects (see
   resampled to the published 48 kHz track followed by its video frame. Between segments
   it yields idle frames (the avatar at rest, package only) at the video rate, with no
   audio, paced by wall clock.
-- `AvatarRunner` owns publishing and AV synchronization. This module subclasses it only
-  to set the video codec: H264 by default, the codec the hosted-render measurement in
-  lingospeak-ai found cheaper to encode at 512 px and hardware-decoded everywhere.
-  Bounds follow the same no-silent-staleness rule as the hosted renderer: the pending
-  frame queue is bounded and drops its oldest frame pair (video and its aligned audio
-  together, so sync is kept) when the engine runs ahead of the publisher.
+- `AvatarRunner` owns publishing and AV synchronization. This module subclasses it to
+  set the video codec (H264 by default, the codec the hosted-render measurement in
+  lingospeak-ai found cheaper to encode at 512 px and hardware-decoded everywhere) and
+  to hold presented video behind its paired audio (see `_CodecAvatarRunner`). The
+  generator's yield queue is capped at `max_queued_frames`; a pumped batch larger
+  than the cap waits in a pending deque and meters in as the queue drains, so no
+  speech frame is dropped to make room when the engine runs ahead of the publisher.
 
 Interruption follows the framework contract. `clear_buffer` (fired when the agent's
 audio output is cleared, via the receiver's `clear_buffer` RPC) drops every queued frame
@@ -54,8 +55,9 @@ Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
   identity minted into the worker token.
 - Stream attributes: `sample_rate` and `num_channels`, both string-encoded
   integers (`AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE` /
-  `AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE`). A stream missing either attribute
-  fails the receiver. Payload is little-endian int16 PCM bytes, sent in any
+  `AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE`). A stream missing either attribute, or
+  with values out of range, is dropped with an interrupted segment end; the
+  receiver keeps running for the next stream. Payload is little-endian int16 PCM bytes, sent in any
   chunking; the receiver reframes it to audio frames at `sample_rate`.
 - Sender binding: the receiver accepts frames only from the bound sender
   identity (`LingospeakAvatarConfig.sender_identity`): the `start()`-calling
@@ -442,8 +444,9 @@ class LingospeakAvatarConfig:
     helper's own default location when omitted. `url` and `token` join the worker to its
     room (minted server-side, passed in as config only). The remaining fields mirror the
     engine and the published tracks: 512x512 video at 25 fps (the engine's frame period
-    is 40 ms), one 48 kHz audio track, H264 video, and a pending-frame queue bounded at
-    five seconds of frames, oldest dropped first. `sender_identity` is the one
+    is 40 ms), one 48 kHz audio track, H264 video, and a yield queue capped at 125
+    frames by default (five seconds at 25 fps; a larger pumped batch waits pending
+    instead of dropping speech frames). `sender_identity` is the one
     participant identity whose audio the avatar accepts: required on a
     standalone worker (claim-bound in hosted mode), and in Agents mode bound
     to the `start()`-calling agent, where a preset value must match it.
@@ -456,7 +459,6 @@ class LingospeakAvatarConfig:
     advertised list connects the worker room with an explicit RTC config
     keeping only STUN and TURN over UDP or TCP servers, dropping every
     `turns:` URL. Off by default, so the advertised servers apply unchanged.
-    Hosted billing refuses that combination.
 
     Hosted billing is off unless `hosted_billing` is set, a hosted lease is
     supplied, or `LINGOSPEAK_HOSTED_BILLING` forces it on. The lease and the
@@ -1099,7 +1101,12 @@ class LingospeakVideoGenerator(
         return True
 
     async def push_audio(self, frame: rtc.AudioFrame | AudioSegmentEnd) -> None:
-        """Feeds one audio frame, or flushes/interrupts the segment on its end marker."""
+        """Feeds one audio frame, or flushes/interrupts the segment on its end marker.
+
+        An audio frame's `sample_rate` must be an integer of at least 1000
+        and at most 384000, or `ValueError` is raised. After close, or
+        while a hosted lease is dead, audio is dropped silently instead
+        of raised."""
         if not self._accepting_audio():
             return
         if isinstance(frame, AudioSegmentEnd):
@@ -1136,7 +1143,8 @@ class LingospeakVideoGenerator(
         silence. The sample rate must stay constant within a segment;
         call `flush_segment()` before changing it. A segment longer
         than `LingospeakAvatarConfig.max_segment_seconds` is
-        interrupted instead of being fed without bound.
+        interrupted instead of being fed without bound (a zero or
+        negative `max_segment_seconds` disables that limit).
         """
         _validate_sample_rate(sample_rate)
         float_samples = self._push_pcm_to_mono(samples, num_channels)
@@ -3560,7 +3568,8 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         the state to the standalone worker by the `lingospeak.set_state`
         RPC, deduplicated against the last acknowledged state; a failed
         send is logged at debug and retried on the next change. Unknown
-        states raise `ValueError` in both modes.
+        states raise `ValueError` once started or attached; before either,
+        `RuntimeError` is raised first.
         """
         if self._generator is not None:
             self._generator.set_state(state)
@@ -3773,7 +3782,11 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         """The agent-side audio output that streams this session's TTS to the worker.
 
         Buffering until the worker's video track is published is deliberate: no speech
-        segment is sent to an avatar that is not on screen yet.
+        segment is sent to an avatar that is not on screen yet. `sample_rate`,
+        when given, must be an integer between 1 and 384000 or `ValueError` is
+        raised. The output validates the worker's playback-finished RPC
+        payloads and forwards accepted `playback_scheduled` schedules as
+        this session's `playback_scheduled` event.
         """
         if sample_rate is not None:
             _validate_sample_rate(sample_rate)
