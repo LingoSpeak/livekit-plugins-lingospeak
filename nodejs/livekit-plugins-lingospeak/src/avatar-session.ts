@@ -129,7 +129,9 @@ export function filterNonTlsIceServers(
  * apply unchanged. Throws when no non-TLS server remains: an empty
  * ICE server list falls back to the servers the SFU advertises,
  * TLS TURN included, so returning one would silently undo the
- * exclusion.
+ * exclusion. The returned configuration gathers ICE continually
+ * (`GATHER_CONTINUALLY`) over all transports (`TRANSPORT_ALL`) with
+ * the filtered servers.
  */
 export function nonTlsRtcConfig(
   iceServers: readonly IceServer[],
@@ -176,8 +178,10 @@ export interface LingospeakAvatarSessionOptions {
   /** Remote avatar worker participant identity. Default: `lingospeak-avatar`. */
   destinationIdentity?: string;
   /**
-   * Sample rate declared to the output constructor. When omitted, each
-   * segment's stream attributes still carry the frames' own rate
+   * Sample rate declared to the output constructor: an integer from
+   * 1 to 384000 (the constructor throws a `RangeError` otherwise).
+   * Default: undefined. When omitted, each segment's stream
+   * attributes still carry the frames' own rate
    * (`DataStreamAudioOutput.captureFrame` uses `frame.sampleRate`).
    */
   sampleRate?: number;
@@ -210,8 +214,10 @@ export interface LingospeakAvatarSessionOptions {
   /**
    * Longest accepted segment in seconds (default 120, mirroring Python
    * `max_segment_seconds`). A push or captured frame that would take
-   * the open segment past the cap interrupts that segment and is
-   * dropped, like the Python generator. `0` disables the cap.
+   * the current segment past the cap is dropped without sending and
+   * interrupts the open segment when one is open, like the Python
+   * generator; a dropped push resolves rather than rejects. `0`
+   * disables the cap.
    */
   maxSegmentSeconds?: number;
   /**
@@ -313,6 +319,13 @@ export class LingospeakAvatarSession extends AvatarSession {
     this.#applyWiredState();
   };
 
+  /**
+   * Creates a sender session. Every option is optional; see
+   * `LingospeakAvatarSessionOptions` for each default. Throws a
+   * `RangeError` when `sampleRate` is given and is not an integer from
+   * 1 to 384000, or when `maxSegmentSeconds` is given and is not a
+   * finite number >= 0.
+   */
   constructor(options: LingospeakAvatarSessionOptions = {}) {
     super();
     this.#destinationIdentity =
@@ -338,10 +351,12 @@ export class LingospeakAvatarSession extends AvatarSession {
     this.#onPlaybackScheduled = options.onPlaybackScheduled ?? null;
   }
 
+  /** Participant identity audio is addressed to: the configured `destinationIdentity`, or `lingospeak-avatar` by default. */
   override get avatarIdentity(): string {
     return this.#destinationIdentity;
   }
 
+  /** Provider name reported to the base class: always `lingospeak`. */
   override get provider(): string {
     return "lingospeak";
   }
@@ -375,7 +390,16 @@ export class LingospeakAvatarSession extends AvatarSession {
     return this.#lastHeardMs;
   }
 
-  /** Builds the sender output for a room. Mirrors the Python `create_audio_output`. */
+  /**
+   * Builds the sender output for a room. Mirrors the Python
+   * `create_audio_output`. Registers this session's playback and
+   * customer-playback schedule handlers on the room and clears every
+   * earlier output's schedule registration. Throws if a preset
+   * `senderIdentity` differs from the room's local participant
+   * identity once that identity is known. Framework frames captured
+   * on the output are rate-checked (1000 to 384000); on the output
+   * wired by `start()` they also count toward the segment cap.
+   */
   createAudioOutput(room: Room): DataStreamAudioOutput {
     this.#requireBoundSender(room);
     this.#presetRoom = room;
@@ -529,7 +553,9 @@ export class LingospeakAvatarSession extends AvatarSession {
    * worker resamples and downmixes. The sample rate and channel count
    * must stay constant within a segment. Calls are serialized with
    * `flushSegment()` on one queue, so pipelined segments keep order.
-   * Throws before `start()`; a rejected push captures nothing.
+   * Rejects before `start()`, with a `RangeError` for an invalid
+   * rate or channel count and a `TypeError` for unsupported sample
+   * types; a rejected push captures nothing.
    */
   pushPcm(
     samples: Int16Array | Float32Array | Float64Array | Uint8Array,
@@ -546,7 +572,7 @@ export class LingospeakAvatarSession extends AvatarSession {
 
   /**
    * Ends the current PCM segment. With no open segment this is a
-   * no-op and never synthesises a segment. Throws before `start()`.
+   * no-op and never synthesizes a segment. Rejects before `start()`.
    */
   flushSegment(): Promise<void> {
     return this.#enqueue(() => this.#flushSegment());
@@ -1149,6 +1175,8 @@ export class LingospeakAvatarSession extends AvatarSession {
    * Waits for the avatar participant via the base class. On timeout, the
    * error names the configured `destinationIdentity` and the identities the
    * supported publishers use, since a mismatched identity is the usual cause.
+   * The timeout defaults to 30,000 ms (inherited from the base class);
+   * pass `{ timeout: null }` to wait indefinitely.
    */
   override async waitForJoin(options?: {
     timeout?: number | null;
@@ -1173,6 +1201,15 @@ export class LingospeakAvatarSession extends AvatarSession {
     }
   }
 
+  /**
+   * Starts the session: runs the base start, builds and assigns the
+   * audio output (`agentSession.output.audio`), and wires agent user
+   * and agent state changes to avatar state sends. Throws when the
+   * session is already started, or while an
+   * `attachToAgentSession()` is live. On failure after the base
+   * start, the wiring is removed and the base start is rolled back
+   * before the error propagates.
+   */
   override async start(agentSession: AgentSession, room: Room): Promise<void> {
     if (this.#started) {
       throw new Error("LingospeakAvatarSession.start() may only be called once");
@@ -1230,6 +1267,14 @@ export class LingospeakAvatarSession extends AvatarSession {
     }
   }
 
+  /**
+   * Closes the session: drains queued PCM work (`pushPcm()`,
+   * `flushSegment()`, `clear()`), unwires agent state events, clears
+   * every created output's schedule registration, and detaches the
+   * audio output only if the agent session still points at it. The
+   * base close then removes the avatar participant when running
+   * inside a job context. After close, `audioOutput` is `null`.
+   */
   override async aclose(): Promise<void> {
     // Queued sender work drains first, mirroring the Python generator
     // `aclose()` cancelling and awaiting its background top-up task
