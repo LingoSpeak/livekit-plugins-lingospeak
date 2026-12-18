@@ -2703,7 +2703,12 @@ class _CodecAvatarRunner(AvatarRunner):
             codec = rtc.VideoCodec.H264 if self._codec_name == "h264" else rtc.VideoCodec.VP8
             encoding = rtc.VideoEncoding(
                 max_bitrate=2_500_000,
-                max_framerate=float(max(self._options.video_fps, 30)),
+                # Declare the rate the generator actually produces (25 fps
+                # for the engine frame period). Declaring a higher floor
+                # makes the native H264 encoder warn on every publish
+                # ("Actual input framerate ... is different from framerate
+                # in setting ...") and mis-size its rate control.
+                max_framerate=float(self._options.video_fps or 30),
             )
             video_options = rtc.TrackPublishOptions(
                 source=rtc.TrackSource.SOURCE_CAMERA,

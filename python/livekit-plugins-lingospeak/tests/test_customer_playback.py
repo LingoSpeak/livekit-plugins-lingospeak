@@ -430,6 +430,12 @@ def test_runner_publishes_no_audio_track_in_customer_mode(monkeypatch) -> None:
                     assert video_creates == [("avatar_video", runner._video_source)]
                     assert len(publishes) == 1
                     assert publishes[0][1].video_codec == rtc.VideoCodec.H264
+                    # The declared encoding rate must be the rate the
+                    # generator produces (config fps, 25 by default): a
+                    # higher declared floor makes the native H264 encoder
+                    # warn "Actual input framerate ... is different from
+                    # framerate in setting ..." on every publish.
+                    assert publishes[0][1].video_encoding.max_framerate == 25.0
                     assert runner._audio_publication is None
                 else:
                     assert [name for name, _ in audio_creates] == ["avatar_audio"]
