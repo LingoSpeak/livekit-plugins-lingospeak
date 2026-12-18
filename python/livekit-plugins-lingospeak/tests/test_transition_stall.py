@@ -1,0 +1,195 @@
+"""Transition stalls: the generator must keep nudging frames out while the
+engine draws the first frames of a reply (and the closing frames after an
+interrupt), instead of blocking every yield on that poke.
+
+The fake engine mirrors the helper's one-frame-per-poke batch: a poke draws
+until one frame can be pulled, the first frame is held until the playout
+buffer (two draws) exists, and a poke with nothing drawable returns one
+idle-fallback frame. Its first draws of a reply (and its first closing poke
+after an interrupt) are slow, the way a cold or quota-throttled host draws.
+"""
+import asyncio
+import math
+import time
+from array import array
+
+from livekit import rtc
+from livekit.plugins.lingospeak._engine import EngineFrame
+from livekit.plugins.lingospeak.avatar import (
+    LingospeakAvatarConfig,
+    LingospeakVideoGenerator,
+)
+
+WIDTH = 64
+HEIGHT = 64
+RATE = 24000
+CHUNK = RATE * 40 // 1000
+LOOKAHEAD = 4
+PLAYOUT = 2
+SLOW_DRAW = 0.35
+
+
+def _frame(tag, *, speech=False, idle=False, ends=False):
+    return EngineFrame(
+        bgra=bytes([tag % 256]) * (WIDTH * HEIGHT * 4),
+        width=WIDTH,
+        height=HEIGHT,
+        audio_rate=RATE,
+        audio=array("f", [0.1] * CHUNK),
+        is_speech=speech,
+        ends_reply=ends,
+        idle=idle,
+    )
+
+
+class SlowTransitionEngine:
+    """Helper-shaped fake: slow first draws of a reply, slow first closing poke."""
+
+    def __init__(self):
+        self.helper_version = "0.2.42"
+        self.broken = False
+        self._fed = 0
+        self._drawn = 0
+        self._pulled = 0
+        self._flushed = False
+        self._closing = []
+        self._reply_index = 0
+        self._slow_closing_pending = False
+
+    def feed(self, samples, sample_rate):
+        self._fed += max(1, len(samples) // CHUNK)
+
+    def flush_tail(self):
+        self._flushed = True
+
+    def interrupt(self, presented=None):
+        self._fed = 0
+        self._drawn = 0
+        self._pulled = 0
+        self._flushed = False
+        self._closing = [_frame(200 + i, ends=(i == 4)) for i in range(5)]
+        self._slow_closing_pending = True
+
+    def set_state(self, code):
+        pass
+
+    def close(self):
+        pass
+
+    def _drawable(self):
+        if self._flushed:
+            return self._drawn < self._fed
+        return self._fed >= self._drawn + LOOKAHEAD
+
+    def pump_frames(self, presented=None):
+        if self._closing:
+            if self._slow_closing_pending:
+                self._slow_closing_pending = False
+                time.sleep(2 * SLOW_DRAW)
+            return [self._closing.pop(0)]
+        frames = []
+        while not frames:
+            if not self._drawable():
+                break
+            slow = self._reply_index == 0 and self._drawn < PLAYOUT
+            time.sleep(SLOW_DRAW if slow else 0.005)
+            index = self._drawn
+            self._drawn += 1
+            ends = self._flushed and index == self._fed - 1
+            if self._drawn >= PLAYOUT or ends:
+                frames.append(_frame(10 + index, speech=True, ends=ends))
+                self._pulled += 1
+            if ends:
+                self._fed = 0
+                self._drawn = 0
+                self._pulled = 0
+                self._flushed = False
+                self._reply_index += 1
+        if not frames:
+            frames = [_frame(255, idle=True)]
+        return frames
+
+    def idle_frame(self, presented=None):
+        return _frame(254, idle=True)
+
+
+def _tone(seconds):
+    n = int(RATE * seconds)
+    return array(
+        "f", (0.3 * math.sin(2 * math.pi * 300 * i / RATE) for i in range(n))
+    )
+
+
+async def _run_scenario():
+    engine = SlowTransitionEngine()
+    config = LingospeakAvatarConfig(
+        avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+    )
+    gen = LingospeakVideoGenerator(config, engine=engine)
+    video_times = []
+    video_tags = []
+    audio_count = 0
+    marks = {}
+
+    async def consume():
+        nonlocal audio_count
+        async for item in gen:
+            if isinstance(item, rtc.VideoFrame):
+                video_times.append(time.monotonic())
+                video_tags.append(item.data[0] if item.data else -1)
+            elif isinstance(item, rtc.AudioFrame):
+                audio_count += 1
+
+    async def produce():
+        await asyncio.sleep(0.3)
+        marks["push1"] = time.monotonic()
+        await gen.push_pcm(_tone(1.0), RATE)
+        await gen.flush_segment()
+        marks["push1_done"] = time.monotonic()
+        # Let speech present, then interrupt mid-reply as a barge-in would.
+        await asyncio.sleep(0.8)
+        marks["interrupt"] = time.monotonic()
+        gen.clear_buffer()
+        await asyncio.sleep(1.5)
+        marks["push2"] = time.monotonic()
+        await gen.push_pcm(_tone(0.8), RATE)
+        await gen.flush_segment()
+        marks["push2_done"] = time.monotonic()
+
+    consumer = asyncio.create_task(consume())
+    producer = asyncio.create_task(produce())
+    try:
+        await asyncio.wait_for(producer, timeout=20)
+        await asyncio.sleep(1.5)
+    finally:
+        await gen.aclose()
+        consumer.cancel()
+        await asyncio.gather(consumer, producer, return_exceptions=True)
+    return video_times, video_tags, audio_count, marks
+
+
+def _max_gap(times, start, end):
+    window = [t for t in times if start <= t <= end]
+    if len(window) < 2:
+        return float("inf")
+    return max(b - a for a, b in zip(window, window[1:]))
+
+
+def test_first_speech_frames_do_not_stall_capture():
+    video_times, _, audio_count, marks = asyncio.run(_run_scenario())
+    # From the first push to just after the first reply presents, yields must
+    # stay on the 25 fps cadence (a blocked poke would leave a ~0.7 s hole).
+    gap = _max_gap(video_times, marks["push1"], marks["push1"] + 3.0)
+    assert gap < 0.2, f"first-speech transition gap {gap:.3f}s"
+    assert audio_count > 0
+
+
+def test_interrupt_closing_frames_do_not_stall_capture():
+    video_times, video_tags, _, marks = asyncio.run(_run_scenario())
+    gap = _max_gap(video_times, marks["interrupt"] - 0.1, marks["interrupt"] + 1.5)
+    assert gap < 0.2, f"interrupt transition gap {gap:.3f}s"
+    presented_closing = {
+        tag for t, tag in zip(video_times, video_tags)
+        if marks["interrupt"] <= t <= marks["interrupt"] + 2.0 and 200 <= tag <= 204
+    }
+    assert len(presented_closing) >= 3, presented_closing
