@@ -1,11 +1,13 @@
 """LingoSpeak avatar plugin for LiveKit Agents.
 
 Exports the avatar session and runner surface for the Agents framework: a
-`VideoGenerator` that feeds the companion renderer program (as a managed
+`LingospeakVideoGenerator` that feeds the companion renderer program (as a managed
 helper subprocess) from streamed TTS audio and yields synchronized video and audio
 frames, an `AvatarSession` that joins the agent's room as its own worker
-participant, and a standalone `AvatarWorker` for deployments that run the avatar
-apart from the agent. See `avatar.py` for the data flow and credential rules.
+participant, a standalone `AvatarWorker` (and `run_avatar_worker`) for deployments
+that run the avatar apart from the agent, the wire constants and playback event
+types, and the hosted-metering types from `metering.py`. See `avatar.py` for the
+data flow and credential rules.
 """
 
 from .avatar import (

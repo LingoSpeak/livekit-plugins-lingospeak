@@ -143,24 +143,46 @@ class EngineFrame:
 
 
 class Engine(Protocol):
-    """What the video generator needs from an engine, real helper or test fake alike."""
+    """What the video generator needs from an engine, real helper or test fake alike.
 
-    def feed(self, samples: array, sample_rate: int) -> None: ...
+    Implementations raise `EngineError` when the helper reports a
+    failure or dies mid-command. `presented`, where taken, is the
+    handed-out serial of the last frame the caller presented, or
+    `None` for the legacy empty payload.
+    """
 
-    def flush_tail(self) -> None: ...
+    def feed(self, samples: array, sample_rate: int) -> None:
+        """Feeds mono float samples at their own rate to the current reply."""
+        ...
 
-    def interrupt(self, presented: int | None = None) -> None: ...
+    def flush_tail(self) -> None:
+        """Ends the current reply so its drawn tail can be pumped."""
+        ...
 
-    def pump_frames(self, presented: int | None = None) -> list[EngineFrame]: ...
+    def interrupt(self, presented: int | None = None) -> None:
+        """Interrupts the current reply, closing from `presented`."""
+        ...
 
-    def idle_frame(self, presented: int | None = None) -> EngineFrame: ...
+    def pump_frames(self, presented: int | None = None) -> list[EngineFrame]:
+        """Pokes the engine until it has nothing drawn; returns every frame drawn."""
+        ...
 
-    def set_state(self, state_code: int) -> None: ...
+    def idle_frame(self, presented: int | None = None) -> EngineFrame:
+        """Draws one idle frame (the avatar at rest, from the package alone)."""
+        ...
+
+    def set_state(self, state_code: int) -> None:
+        """Sends the avatar state as one u8 byte (0 idle, 1 listening, 2 thinking)."""
+        ...
 
     @property
-    def broken(self) -> bool: ...
+    def broken(self) -> bool:
+        """True once a failed io operation has desynchronized the helper stream."""
+        ...
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Shuts the engine down. Safe to call more than once."""
+        ...
 
 
 def _parse_frame(payload: bytes) -> EngineFrame:
@@ -208,6 +230,15 @@ class SubprocessEngine:
         startup_timeout: float = 60.0,
         io_timeout: float = DEFAULT_IO_TIMEOUT,
     ) -> None:
+        """Starts the helper subprocess for `package` and waits for ready.
+
+        `encoder_resource` is passed to the helper when given.
+        `startup_timeout` (default 60.0 seconds) bounds the wait for
+        the helper's ready message; `io_timeout` (default
+        `DEFAULT_IO_TIMEOUT`, 10.0 seconds) bounds each later command.
+        Raises `EngineError` when the binary cannot start, exits
+        before ready, or does not become ready in time.
+        """
         self._lock = threading.Lock()
         self._closed = False
         self._io_timeout = io_timeout
@@ -390,10 +421,12 @@ class SubprocessEngine:
             self._write_message(CMD_FEED, payload)
 
     def flush_tail(self) -> None:
+        """Ends the current reply so its drawn tail can be pumped."""
         with self._lock:
             self._write_message(CMD_FLUSH)
 
     def interrupt(self, presented: int | None = None) -> None:
+        """Interrupts the current reply, closing from `presented` when given."""
         # An anchored interrupt carries the handed-out serial of the last
         # frame this caller actually presented (8-byte little-endian). The
         # legacy empty payload asks for the unanchored form, and helpers

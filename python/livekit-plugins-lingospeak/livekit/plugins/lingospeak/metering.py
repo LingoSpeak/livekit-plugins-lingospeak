@@ -1,8 +1,11 @@
 """Hosted lease metering for LiveKit media owners.
 
-This module is shadow only and default off. It uses only the standard
-library so synthetic stages can run under any Python 3.11 or newer
-interpreter without LiveKit imports.
+Hosted metering is default off: it runs only when hosted billing is
+enabled in `LingospeakAvatarConfig` (or by the
+`LINGOSPEAK_HOSTED_BILLING` environment name) with a hosted lease and
+a reporter. The module uses only the standard library, so synthetic
+stages can run under any Python 3.11 or newer interpreter without
+LiveKit imports.
 """
 
 from __future__ import annotations
@@ -846,6 +849,19 @@ class HttpServiceReporter:
         sleep: Callable[[float], Awaitable[None] | None] | None = None,
         report_key: str | None = None,
     ) -> None:
+        """Starts the reporter for `base_url` with bearer `token`.
+
+        `timeout_s` (default 5.0) bounds each request, `max_attempts`
+        (default 3) bounds sends per interval with `backoff_s`
+        (default 0.25) exponential backoff between them, and
+        `pending_max` (default 240) bounds retained intervals before
+        reporting fails closed with a stop outcome. `transport` and
+        `sleep` are injectable seams for tests; the default transport
+        is urllib. `report_key` is the optional per-lease base64
+        signing key (see the class docstring). Raises `ValueError`
+        for a non-https (or non-loopback http) base URL, an invalid
+        `report_key`, or a `pending_max` below 1.
+        """
         self.base_url = _validate_service_base_url(base_url)
         self._token = token
         self._report_key: bytes | None = None

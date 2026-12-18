@@ -385,8 +385,9 @@ material to the customer, with no Agents framework on the customer side:
   receives these as the `lk.playback_started` / `lk.playback_finished`
   RPCs described in the wire contract above.
 - Queues are bounded (125 frames, five seconds, by default). When the renderer
-  runs ahead of the publisher the oldest frame pair is dropped, video and its
-  aligned audio together, so A/V sync is kept.
+  runs ahead of the publisher, a pumped batch larger than the cap waits pending
+  and meters in as the queue drains, so no speech frame is dropped to make
+  room and A/V sync is kept.
 - Close is deterministic: runner, generator, companion program and room
   connection are released in that order, and `aclose()` is idempotent.
 
