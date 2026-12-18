@@ -50,6 +50,16 @@ matching the Node SDK's own avatar session pattern in `@livekit/agents`
 | `waitPlaybackStart` | `true` | Defer the `playbackStarted` event until the worker signals that playback has started (real playout timing). Mirrors Python `LingospeakAvatarSession.create_audio_output`. |
 | `waitRemoteTrack` | `TrackKind.KIND_VIDEO` | Remote track kind to wait for before streaming starts. Pass `null` to stream as soon as the participant joins. |
 
+Same-host deployments that must not use TLS TURN servers can build an
+explicit RTC configuration from the server's advertised ICE list with
+`nonTlsRtcConfig(iceServers)` (which keeps STUN and TURN over UDP or TCP
+and drops every `turns:` URL) and pass it as `rtcConfig` when connecting
+the room. Without this opt-in the room connects with no explicit RTC
+configuration, so the advertised servers apply unchanged. Mirrors the
+Python package's `non_tls_rtc_config` / `filter_non_tls_ice_servers`.
+`filterNonTlsIceServers(iceServers)` returns just the filtered server
+list.
+
 `createAudioOutput(room)` builds the same `DataStreamAudioOutput` without
 starting the session (mirrors Python `create_audio_output`). `audioOutput`
 exposes the output wired by `start()`, or `null` before start / after

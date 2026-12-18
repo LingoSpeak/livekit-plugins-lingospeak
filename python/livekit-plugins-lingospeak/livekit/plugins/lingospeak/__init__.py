@@ -22,6 +22,8 @@ from .avatar import (
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
     LingospeakVideoGenerator,
+    filter_non_tls_ice_servers,
+    non_tls_rtc_config,
     PlaybackFinishedEvent,
     PlaybackScheduledEvent,
     PlaybackStartedEvent,
@@ -71,5 +73,7 @@ __all__: list[str] = [
     "NullReporter",
     "ReportOutcome",
     "StopReason",
+    "filter_non_tls_ice_servers",
+    "non_tls_rtc_config",
     "run_avatar_worker",
 ]

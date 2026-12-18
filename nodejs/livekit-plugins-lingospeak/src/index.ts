@@ -12,6 +12,8 @@ export {
 export {
   DEFAULT_DESTINATION_IDENTITY,
   LingospeakAvatarSession,
+  filterNonTlsIceServers,
+  nonTlsRtcConfig,
   type LingospeakAvatarSessionOptions,
   type PushPcmOptions,
 } from "./avatar-session.js";
