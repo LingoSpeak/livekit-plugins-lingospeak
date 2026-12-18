@@ -13,9 +13,8 @@ Status: published to npm as
 npm install @lingospeak/livekit-plugin-lingospeak
 ```
 
-Node `0.2.0` shipped via npm from the tagged `v0.2.0` cut, the first tagged
-release to include it, per the pairing rules in `RELEASE.md` at the
-repository root.
+Node `0.2.3` shipped via npm from the tagged `v0.2.3` cut, per the
+pairing rules in `RELEASE.md` at the repository root.
 
 Requires Node `>=22`. The package is TypeScript strict, ESM (`type: module`).
 To build from this repository instead, see Development below.
@@ -49,6 +48,9 @@ matching the Node SDK's own avatar session pattern in `@livekit/agents`
 | `sampleRate` | segment frames' own rate | Sample rate declared to the output constructor. |
 | `waitPlaybackStart` | `true` | Defer the `playbackStarted` event until the worker signals that playback has started (real playout timing). Mirrors Python `LingospeakAvatarSession.create_audio_output`. |
 | `waitRemoteTrack` | `TrackKind.KIND_VIDEO` | Remote track kind to wait for before streaming starts. Pass `null` to stream as soon as the participant joins. |
+| `senderIdentity` | `undefined` | Preset identity for your room connection. A preset that differs from the room's local participant throws once that identity is known. |
+| `maxSegmentSeconds` | `120` | Longest accepted segment in seconds. Audio past the cap is dropped unsent (a dropped push resolves rather than rejects). `0` disables the cap. |
+| `onPlaybackScheduled` | none | Callback for customer-playback schedules. When omitted, accepted schedules are validated and dropped. |
 
 Same-host deployments that must not use TLS TURN servers can build an
 explicit RTC configuration from the server's advertised ICE list with
