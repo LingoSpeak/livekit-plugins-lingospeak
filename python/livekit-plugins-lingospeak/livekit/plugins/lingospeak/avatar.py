@@ -1929,7 +1929,9 @@ class LingospeakVideoGenerator(
         delay = self._next_due - now
         if delay > 0:
             await asyncio.sleep(delay)
-        self._next_due = max(self._next_due, time.monotonic()) + interval
+            self._next_due += interval
+        else:
+            self._next_due = max(self._next_due, time.monotonic()) + interval
 
     def _to_video_frame(self, frame) -> rtc.VideoFrame:
         video = rtc.VideoFrame(
