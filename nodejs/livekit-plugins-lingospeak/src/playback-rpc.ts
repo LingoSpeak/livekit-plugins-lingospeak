@@ -54,7 +54,9 @@ import {
  * these rules.
  */
 export interface PlaybackRpcInvocationData {
+  /** Participant identity that invoked the RPC. Handlers reject any caller other than the configured destination identity. */
   callerIdentity: string;
+  /** Raw RPC payload string, as sent by the caller. */
   payload: string;
 }
 
@@ -143,6 +145,8 @@ function finiteNumberOr(value: unknown, fallback: number): number {
  * Python sender: a negative position or one above `P + 1.0` rejects
  * (`null`), and a position in `(P, P + 1.0]` clamps to `P`. A missing
  * or non-finite bound falls back to the global clamp above.
+ * `now` defaults to `Date.now` and `monotonicNow` to
+ * `performance.now`.
  */
 export function parsePlaybackFinishedPayload(
   payload: string,
@@ -293,7 +297,8 @@ function hasUnsafeRawNumberToken(payload: string): boolean {
  * fallback: a clamped or defaulted schedule time would silently
  * desync the customer's sink, and the worker only ever sends the
  * five snake_case keys. Receipt stamps always come from the local
- * clocks. Returns `null` for anything rejected.
+ * clocks. Returns `null` for anything rejected. `now` defaults to
+ * `Date.now` and `monotonicNow` to `performance.now`.
  */
 export function parsePlaybackScheduledPayload(
   payload: string,
