@@ -390,6 +390,50 @@ async def _connect_worker_room(
         await room.connect(url, token, options=options)
 
 
+def _start_generator_creation(
+    config: LingospeakAvatarConfig,
+    *,
+    engine: Engine | None,
+    on_engine_fatal=None,
+) -> asyncio.Task | None:
+    """Starts generator creation off the event loop unless an engine was supplied.
+
+    Only the generator is created in the thread: its construction
+    creates the subprocess engine and blocks until the helper reports
+    ready (package and encoder load), and that part is thread-safe.
+    Receiver construction, RPC registration, and runner assembly touch
+    the room and the event loop, so they stay on the caller after the
+    connect (see `_make_runner(..., generator=...)`). A supplied
+    engine needs no creation wait, so the caller builds the generator
+    itself. Returns the task, or None. On failure the caller discards
+    any generator the thread did create before re-raising (see
+    `_discard_generator_task`)."""
+    if engine is not None:
+        return None
+    return asyncio.create_task(
+        asyncio.to_thread(
+            LingospeakVideoGenerator,
+            config,
+            engine=None,
+            on_engine_fatal=on_engine_fatal,
+        )
+    )
+
+
+async def _discard_generator_task(task: asyncio.Task | None) -> None:
+    """Closes a generator created by a failed start, if the thread finished one."""
+    if task is None:
+        return
+    try:
+        generator = await asyncio.shield(task)
+    except BaseException:
+        return
+    try:
+        await generator.aclose()
+    except Exception:
+        log.warning("failed to close generator from a failed start", exc_info=True)
+
+
 @dataclass
 class LingospeakAvatarConfig:
     """Everything a LingoSpeak avatar worker needs, with no path or credential baked in.
@@ -2875,18 +2919,25 @@ def _make_runner(
     config: LingospeakAvatarConfig,
     *,
     engine: Engine | None = None,
+    generator: LingospeakVideoGenerator | None = None,
     on_engine_fatal=None,
     schedule_rpc: bool = True,
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
+    """Assembles the receiver, generator, RPC registrations, and runner.
+
+    A pre-created `generator` (built off-loop while the room connected)
+    is used as-is and `engine` is ignored; otherwise the generator is
+    created here from `engine`."""
     _validate_lead_ms(config.play_at_lead_ms)
     _validate_publish_audio(config)
     _require_bound_sender(config)
     receiver = _BoundedDataStreamAudioReceiver(
         room, sender_identity=config.sender_identity
     )
-    generator = LingospeakVideoGenerator(
-        config, engine=engine, on_engine_fatal=on_engine_fatal
-    )
+    if generator is None:
+        generator = LingospeakVideoGenerator(
+            config, engine=engine, on_engine_fatal=on_engine_fatal
+        )
     _register_set_state_rpc(room, config, generator)
     if (
         schedule_rpc
@@ -3530,7 +3581,13 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             raise RuntimeError("LingospeakAvatarSession is not started: call start() before clear")
         return self._generator.clear()
 
-    async def start(self, agent_session: AgentSession[Any], room: rtc.Room) -> None:
+    async def start(
+        self,
+        agent_session: AgentSession[Any],
+        room: rtc.Room,
+        *,
+        engine: Engine | None = None,
+    ) -> None:
         """Joins the avatar worker to the room and starts publishing frames.
 
         Binds audio to `room`'s local participant (a preset
@@ -3538,7 +3595,10 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         connection with the config's url/token, forwards generator
         playback events onto this session, and wires agent/user state to
         the avatar state. Raises `RuntimeError` on a second call and
-        `ValueError` when no url/token resolves.
+        `ValueError` when no url/token resolves. A supplied `engine`
+        (already created, e.g. by a pre-spawned worker) is used as-is;
+        otherwise helper creation overlaps the room connect instead of
+        blocking the event loop after it.
         """
         if self._started:
             raise RuntimeError("LingospeakAvatarSession.start() may only be called once")
@@ -3558,19 +3618,37 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         )
         worker_room = rtc.Room()
         self._worker_room = worker_room
+        generator_task = _start_generator_creation(
+            self._config,
+            engine=engine,
+            on_engine_fatal=self._handle_generator_fatal,
+        )
         try:
             await _connect_worker_room(worker_room, url, token, self._config)
-            self._runner, self._receiver, self._generator = _make_runner(
-                worker_room,
-                self._config,
-                on_engine_fatal=self._handle_generator_fatal,
-                schedule_rpc=False,
-            )
+            if generator_task is not None:
+                created_generator = await generator_task
+                self._runner, self._receiver, self._generator = _make_runner(
+                    worker_room,
+                    self._config,
+                    generator=created_generator,
+                    on_engine_fatal=self._handle_generator_fatal,
+                    schedule_rpc=False,
+                )
+            else:
+                self._runner, self._receiver, self._generator = _make_runner(
+                    worker_room,
+                    self._config,
+                    engine=engine,
+                    on_engine_fatal=self._handle_generator_fatal,
+                    schedule_rpc=False,
+                )
             _forward_playback_events(self._generator, self)
             await self._runner.start()
             self._wire_agent_state_events(agent_session)
             self._started = True
         except BaseException:
+            if self._generator is None:
+                await _discard_generator_task(generator_task)
             await self._teardown_worker()
             raise
 
@@ -3675,14 +3753,23 @@ class AvatarWorker(
         """The worker's config."""
         return self._config
 
-    async def start(self, *, url: str | None = None, token: str | None = None) -> None:
+    async def start(
+        self,
+        *,
+        url: str | None = None,
+        token: str | None = None,
+        engine: Engine | None = None,
+    ) -> None:
         """Joins the room and starts accepting the bound sender's segments,
         publishing the avatar tracks.
 
         `url`/`token` arguments win over the config and the `LIVEKIT_URL` /
         `LIVEKIT_TOKEN` environment names. Raises `RuntimeError` on a
         second call and `ValueError` when `sender_identity` is unset or no
-        url/token resolves.
+        url/token resolves. A supplied `engine` (already created, e.g. by
+        a pre-spawned worker) is used as-is; otherwise helper creation
+        overlaps the room connect instead of blocking the event loop
+        after it.
         """
         if self._started:
             raise RuntimeError("AvatarWorker.start() may only be called once")
@@ -3706,15 +3793,34 @@ class AvatarWorker(
                 self._disconnected.set()
 
         room.on("connection_state_changed", _on_connection_state_changed)
+        generator_task = _start_generator_creation(
+            self._config,
+            engine=engine,
+            on_engine_fatal=self._handle_generator_fatal,
+        )
         try:
             await _connect_worker_room(room, resolved_url, resolved_token, self._config)
-            self._runner, self._receiver, self._generator = _make_runner(
-                room, self._config, on_engine_fatal=self._handle_generator_fatal
-            )
+            if generator_task is not None:
+                created_generator = await generator_task
+                self._runner, self._receiver, self._generator = _make_runner(
+                    room,
+                    self._config,
+                    generator=created_generator,
+                    on_engine_fatal=self._handle_generator_fatal,
+                )
+            else:
+                self._runner, self._receiver, self._generator = _make_runner(
+                    room,
+                    self._config,
+                    engine=engine,
+                    on_engine_fatal=self._handle_generator_fatal,
+                )
             _forward_playback_events(self._generator, self)
             await self._runner.start()
             self._started = True
         except BaseException:
+            if self._generator is None:
+                await _discard_generator_task(generator_task)
             await self.aclose()
             raise
 
@@ -3816,14 +3922,15 @@ async def run_avatar_worker(
     *,
     url: str | None = None,
     token: str | None = None,
+    engine: Engine | None = None,
     **config_kwargs: Any,
 ) -> None:
     """Runs one `AvatarWorker` until its room disconnects, then releases everything.
 
     Keyword arguments build the config only when `config` is omitted
-    (see `AvatarWorker`)."""
+    (see `AvatarWorker`). A supplied `engine` is passed to `start()`."""
     worker = AvatarWorker(config, **config_kwargs)
-    await worker.start(url=url, token=token)
+    await worker.start(url=url, token=token, engine=engine)
     try:
         await worker.wait_closed()
     finally:

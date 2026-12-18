@@ -915,9 +915,13 @@ class _StartFakeRunner:
 
 
 def _fake_make_runner(
-    room, config, *, engine=None, on_engine_fatal=None, schedule_rpc=True
+    room, config, *, engine=None, generator=None, on_engine_fatal=None, schedule_rpc=True
 ):
-    gen = LingospeakVideoGenerator(config, engine=FakeEngine())
+    gen = (
+        generator
+        if generator is not None
+        else LingospeakVideoGenerator(config, engine=FakeEngine())
+    )
     return _StartFakeRunner(), types.SimpleNamespace(), gen
 
 
@@ -935,6 +939,11 @@ class _StartFakeAgentSession:
 def test_session_and_worker_forward_scheduled_events(monkeypatch) -> None:
     monkeypatch.setattr(rtc, "Room", _StartFakeRoom)
     monkeypatch.setattr(avatar_module, "_make_runner", _fake_make_runner)
+    # Generator creation now runs in a thread during start(); give it a
+    # fake engine instead of the real helper subprocess.
+    monkeypatch.setattr(
+        LingospeakAvatarConfig, "create_engine", lambda self: FakeEngine()
+    )
     event = PlaybackScheduledEvent(
         play_at_ms=1790000000120,
         segment_seq=3,
@@ -1007,9 +1016,11 @@ def test_bad_lead_rejected_before_connect_in_both_start_paths(monkeypatch) -> No
 
     make_runner_calls: list = []
 
-    def _tracking_make_runner(room, config, *, engine=None, on_engine_fatal=None):
+    def _tracking_make_runner(room, config, *, engine=None, generator=None, on_engine_fatal=None):
         make_runner_calls.append(room)
-        return _fake_make_runner(room, config, engine=engine, on_engine_fatal=on_engine_fatal)
+        return _fake_make_runner(
+            room, config, engine=engine, generator=generator, on_engine_fatal=on_engine_fatal
+        )
 
     monkeypatch.setattr(rtc, "Room", _TrackingRoom)
     monkeypatch.setattr(avatar_module, "_make_runner", _tracking_make_runner)
