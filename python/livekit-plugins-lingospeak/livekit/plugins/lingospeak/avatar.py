@@ -940,7 +940,20 @@ class LingospeakVideoGenerator(
         self._last_yielded_serial: int | None = None
         self._closing_lease_stopped = False
         self._topup_task: asyncio.Task | None = None
+        self._closing_poke_task: asyncio.Future | None = None
         self._midsegment_waits = 0
+        # The last yielded non-speech picture (BGRA bytes, width, height),
+        # repeated paced while a transition poke draws in the background
+        # (see the producer branch in `_generate_loop` and
+        # `_drain_closing_frames`): capture keeps its cadence instead of
+        # waiting out the poke, and the presented picture is the same hold
+        # the encoder showed during the wait.
+        self._cached_idle_frame: tuple[bytes, int, int] | None = None
+        self._cached_idle_time = 0.0
+        # The last yielded frame of any kind, repeated during the closing
+        # drain while its poke draws: the hold stays on the last presented
+        # picture (speech or fade) instead of cutting to an older rest pose.
+        self._last_yielded_frame: tuple[bytes, int, int] | None = None
         self._yield_log_window_start = time.monotonic()
         self._yield_log_count = 0
         self._yield_log_suppressed = 0
@@ -1625,6 +1638,10 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                         segment.idle_after_reply_end,
                     )
+                self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
+                if frame.idle or not frame.is_speech:
+                    self._cached_idle_frame = (frame.bgra, frame.width, frame.height)
+                    self._cached_idle_time = time.monotonic()
                 self._note_yielded(frame)
                 self._log_frame_yield(self._yield_kind(frame), frame)
                 audio = self._to_audio_frame(frame)
@@ -1641,6 +1658,55 @@ class LingospeakVideoGenerator(
                         segment.end_after_frame = True
                 continue
             if self._producer_segment is not None:
+                segment = self._yield_segment()
+                if (
+                    segment is not None
+                    and segment is self._producer_segment
+                    and not segment.started
+                    and not segment.end_pending
+                    and not self._queue
+                    and not self._pending
+                    and self._cached_idle_fresh()
+                ):
+                    # The first speech frames draw behind the playout
+                    # buffer inside one poke; awaiting that poke inline
+                    # starved capture for its whole duration (773 ms at
+                    # the first visible speech frame and 343 ms at the
+                    # first frame after an interrupt on dev, issue 260).
+                    # Draw in the background like the steady-state top-up
+                    # and keep presenting the last rest picture paced
+                    # until the poke queues real frames. No segment audio
+                    # is owed yet, so the repeats cannot desync lip sync,
+                    # and the segment has not started, so no playback
+                    # event or heard count is charged to them.
+                    self._start_topup_poke()
+                    task = self._topup_task
+                    if task is not None and await self._wait_poke_lands(task):
+                        if self._queue or self._pending:
+                            continue
+                    elif task is not None:
+                        await self._pace()
+                        self.stats["idle_frames"] += 1
+                        if self.metering is not None:
+                            ok = self.metering.record_frame(
+                                speech=False, idle=True
+                            )
+                            if not ok:
+                                lease_segment = await self._lease_stop_pending_end()
+                                if lease_segment is not None:
+                                    self._emit_playback_finished(
+                                        lease_segment, True
+                                    )
+                                    yield AudioSegmentEnd(interrupted=True)
+                                return
+                        if self._debug_frames:
+                            log.debug(
+                                "lingospeak frame yield t=%.3f kind=repeat-speech-start seg=%s",
+                                time.monotonic(),
+                                segment.seq,
+                            )
+                        yield self._repeat_frame()
+                        continue
                 pumped = await self._pump_pending(reset_idle=True)
                 if pumped is not False:
                     continue
@@ -1734,6 +1800,40 @@ class LingospeakVideoGenerator(
                     segment.end_pending = True
                     segment.end_interrupted = False
                     segment.end_after_frame = True
+                    continue
+            if (
+                not self._segments
+                and self._last_yielded_frame is not None
+                and self._background_poke_running()
+            ):
+                # A background poke (a top-up draw, the closing drain) holds
+                # the single engine executor: awaiting an idle draw behind
+                # it would stall capture for the poke's whole duration.
+                # Present the last yielded picture paced until the poke
+                # queues real frames; no segment is open, so nothing is
+                # owed. The poke gets one pace interval to land first, so
+                # an ordinary fast poke never turns into a repeat.
+                task = self._running_poke_task()
+                if task is not None and await self._wait_poke_lands(task):
+                    if self._queue or self._pending:
+                        continue
+                elif task is not None:
+                    await self._pace()
+                    self.stats["idle_frames"] += 1
+                    if self.metering is not None:
+                        ok = self.metering.record_frame(speech=False, idle=True)
+                        if not ok:
+                            lease_segment = await self._lease_stop_pending_end()
+                            if lease_segment is not None:
+                                self._emit_playback_finished(lease_segment, True)
+                                yield AudioSegmentEnd(interrupted=True)
+                            return
+                    if self._debug_frames:
+                        log.debug(
+                            "lingospeak frame yield t=%.3f kind=repeat-idle",
+                            time.monotonic(),
+                        )
+                    yield self._repeat_frame(self._last_yielded_frame)
                     continue
             epoch = self._epoch
             try:
@@ -1953,8 +2053,73 @@ class LingospeakVideoGenerator(
                 frames = list(self._closing_tail)
                 self._closing_tail.clear()
             else:
+                # Awaited inline, this poke starved capture behind every
+                # executor item already queued ahead of it (the anchored
+                # interrupt, an in-flight top-up draw) plus its own pulls:
+                # 796 ms at the anchor interrupt on dev (issue 260). Run it
+                # as a task and present the last yielded picture paced while
+                # it draws, bounded by the same drain deadline; a poke the
+                # deadline beats queues its frames when it lands (tagged,
+                # marked idle like deferred frames) so the fade is kept.
+                poke = asyncio.ensure_future(
+                    self._run_engine(self._engine.pump_frames)
+                )
+                self._closing_poke_task = poke
+
+                def _queue_late_poke(done, _epoch=epoch) -> None:
+                    if self._closing_poke_task is done:
+                        self._closing_poke_task = None
+                    if done.cancelled():
+                        return
+                    try:
+                        late = done.result()
+                    except EngineError as exc:
+                        self._note_engine_error(exc, "closing pump")
+                        return
+                    self._note_engine_success()
+                    self._tag_received(late)
+                    if _epoch != self._epoch or self._closed:
+                        return
+                    for late_frame in late:
+                        if not late_frame.is_speech:
+                            late_frame.idle = True
+                    self._queue_pumped(late)
+
+                poke_landed = poke.done() or (
+                    self._last_yielded_frame is not None
+                    and await self._wait_poke_lands(poke)
+                )
+                while (
+                    not poke_landed
+                    and not poke.done()
+                    and self._last_yielded_frame is not None
+                ):
+                    if (
+                        self._closed
+                        or epoch != self._epoch
+                        or time.monotonic() >= deadline
+                    ):
+                        break
+                    await self._pace()
+                    self.stats["idle_frames"] += 1
+                    if self.metering is not None:
+                        ok = self.metering.record_frame(speech=False, idle=True)
+                        if not ok:
+                            self._closing_lease_stopped = True
+                            self.stats["lease_stops"] += 1
+                            poke.add_done_callback(_queue_late_poke)
+                            return
+                    if self._debug_frames:
+                        log.debug(
+                            "lingospeak frame yield t=%.3f kind=repeat-closing",
+                            time.monotonic(),
+                        )
+                    yield self._repeat_frame(self._last_yielded_frame)
+                if not poke.done() and self._last_yielded_frame is not None:
+                    poke.add_done_callback(_queue_late_poke)
+                    return
                 try:
-                    frames = await self._run_engine(self._engine.pump_frames)
+                    frames = await poke
                 except EngineError as exc:
                     self._note_engine_error(exc, "closing pump")
                     return
@@ -1995,6 +2160,9 @@ class LingospeakVideoGenerator(
                         time.monotonic(),
                         len(self._queue),
                     )
+                self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
+                self._cached_idle_frame = (frame.bgra, frame.width, frame.height)
+                self._cached_idle_time = time.monotonic()
                 self._note_yielded(frame)
                 self._log_frame_yield("closing", frame)
                 yield self._to_video_frame(frame)
@@ -2064,6 +2232,75 @@ class LingospeakVideoGenerator(
             self._next_due += interval
         else:
             self._next_due = max(self._next_due, time.monotonic()) + interval
+
+    def _running_poke_task(self) -> asyncio.Future | None:
+        """The background poke currently holding the engine executor, if any."""
+        for task in (self._closing_poke_task, self._topup_task):
+            if task is not None and not task.done():
+                return task
+        return None
+
+    def _background_poke_running(self) -> bool:
+        """True while a top-up or closing poke holds the engine executor."""
+        return self._running_poke_task() is not None
+
+    async def _wait_poke_lands(self, task: asyncio.Future) -> bool:
+        """Waits one pace interval for a background poke; True when it landed.
+
+        The grace interval keeps an ordinary fast poke on the normal path:
+        repeats present only while a poke outlasts a whole frame period, by
+        which point capture would otherwise miss the frame anyway. A failed
+        poke counts as landed; its error is noted by whoever owns it, and
+        the caller falls through to the inline handling.
+        """
+        # The floor keeps an executor round-trip from counting as a stall
+        # at high frame rates: the grace is wall-clock cover, one frame
+        # period at presentation rates.
+        interval = max(
+            1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS,
+            0.04,
+        )
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=interval)
+        except TimeoutError:
+            return False
+        except Exception:  # noqa: BLE001 - landed-with-error still counts
+            return True
+        return True
+
+    def _cached_idle_fresh(self) -> bool:
+        """True when a rest picture was yielded within the last second.
+
+        Repeats must show a current rest pose, never a stale one from an
+        earlier idle stretch; when the cache is older the caller draws a
+        real frame instead.
+        """
+        return (
+            self._cached_idle_frame is not None
+            and time.monotonic() - self._cached_idle_time < 1.0
+        )
+
+    def _repeat_frame(
+        self, cached: tuple[bytes, int, int] | None = None
+    ) -> rtc.VideoFrame:
+        """A fresh video frame repeating a cached picture.
+
+        Callers guard on the cache being set (and, for the rest cache,
+        fresh) and use this only while no speech audio is owed
+        presentation (before a segment's first frame, during the closing
+        drain, or while an idle draw waits behind a poke), so the repeat
+        carries no audio, no serial and no playback accounting.
+        """
+        if cached is None:
+            cached = self._cached_idle_frame
+        assert cached is not None
+        bgra, width, height = cached
+        return rtc.VideoFrame(
+            width,
+            height,
+            rtc.VideoBufferType.RGBA,
+            _bgra_to_rgba(bgra),
+        )
 
     def _to_video_frame(self, frame) -> rtc.VideoFrame:
         video = rtc.VideoFrame(
