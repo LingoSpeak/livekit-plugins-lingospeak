@@ -2517,3 +2517,27 @@ def test_frame_yield_info_log_present_and_rate_limited(caplog) -> None:
         gen._log_frame_yield("speech", speech)
     messages = [r.getMessage() for r in caplog.records]
     assert any("suppressed" in m for m in messages)
+
+
+def test_pace_anchors_schedule_despite_sleep_overshoot(monkeypatch):
+    async def wake_late(delay):
+        end = time.perf_counter() + delay + 0.005
+        while time.perf_counter() < end:
+            pass
+
+    async def scenario():
+        fake = FakeEngine()
+        gen = LingospeakVideoGenerator(
+            LingospeakAvatarConfig(avatar_package="unused", fps=25.0), engine=fake
+        )
+        try:
+            start = time.monotonic()
+            for _ in range(12):
+                await gen._pace()
+            return gen._next_due - start
+        finally:
+            await gen.aclose()
+
+    monkeypatch.setattr(asyncio, "sleep", wake_late)
+    span = asyncio.run(scenario())
+    assert span == pytest.approx(12 * 0.04, abs=0.01)
