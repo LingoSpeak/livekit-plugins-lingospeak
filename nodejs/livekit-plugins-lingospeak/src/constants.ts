@@ -20,13 +20,21 @@
  * `lingospeak.playback_scheduled` RPC per speech frame, carrying the
  * frame's absolute `play_at_ms` epoch time on the lip timeline.
  */
+/** Byte-stream topic speech audio frames are sent on. */
 export const AUDIO_STREAM_TOPIC = "lk.audio_stream" as const;
+/** Stream attribute carrying the segment sample rate, as a decimal string. */
 export const AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE = "sample_rate" as const;
+/** Stream attribute carrying the interleaved channel count, as a decimal string. */
 export const AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE = "num_channels" as const;
+/** Interruption RPC: the sender asks the destination worker to drop its buffered audio for the calling sender. */
 export const RPC_CLEAR_BUFFER = "lk.clear_buffer" as const;
+/** Worker-to-sender RPC reporting that playout of the current segment started. */
 export const RPC_PLAYBACK_STARTED = "lk.playback_started" as const;
+/** Worker-to-sender RPC reporting that segment playout finished. Its payload is the snake_case JSON `parsePlaybackFinishedPayload` validates. */
 export const RPC_PLAYBACK_FINISHED = "lk.playback_finished" as const;
+/** Sender-to-worker RPC setting the avatar state. Its payload is the plain `AvatarState` name. */
 export const RPC_SET_STATE = "lingospeak.set_state" as const;
+/** Worker-to-sender RPC giving one frame's customer-playback schedule. Its payload is what `parsePlaybackScheduledPayload` validates. */
 export const RPC_PLAYBACK_SCHEDULED = "lingospeak.playback_scheduled" as const;
 
 /** Avatar listening state sent by `lingospeak.set_state`. */
