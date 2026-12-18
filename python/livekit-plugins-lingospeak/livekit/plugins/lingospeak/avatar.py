@@ -219,8 +219,13 @@ DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 POKE_TOPUP_FRAMES = 25
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
-# once this many fed frames are ahead of it (runtime LOOKAHEAD_FRAMES).
-ENGINE_LOOKAHEAD_FRAMES = 8
+# once this many fed frames are ahead of it (runtime LOOKAHEAD_FRAMES is
+# 4 on current helpers; a two-frame look-ahead was measured offline and
+# closed without landing). The mid-segment wait below only decides
+# between waiting for the pump and drawing a direct idle, so a stale
+# mirror with an older helper self-corrects within
+# MIDSEGMENT_PUMP_WAIT_MAX_FRAMES pace intervals.
+ENGINE_LOOKAHEAD_FRAMES = 4
 # Bounded producer-branch wait/retry while fed-ahead frames are merely in
 # flight (see the producer branch in `_generate_loop`): at most this many
 # pace intervals with no yield, under the 5-identical-pair frozen floor
