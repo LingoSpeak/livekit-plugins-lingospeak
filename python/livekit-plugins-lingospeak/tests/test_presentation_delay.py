@@ -351,6 +351,29 @@ def test_to_video_frame_tags_only_rest_drawn_reply_frames() -> None:
     assert not getattr(gen._to_video_frame(idle), "_lingospeak_fade_tail", False)
 
 
+def test_to_video_frame_passes_bgra_through_unswapped() -> None:
+    gen = make_generator(FakeEngine())
+    bgra = bytes(range(64))
+    frame = EngineFrame(
+        bgra=bgra,
+        width=4,
+        height=4,
+        audio_rate=16000,
+        audio=array("f", [0.0] * 640),
+        is_speech=True,
+    )
+    video = gen._to_video_frame(frame)
+    assert video.type == rtc.VideoBufferType.BGRA
+    assert bytes(video.data) == bgra
+    rgba = bytearray(bgra)
+    rgba[0::4] = bgra[2::4]
+    rgba[2::4] = bgra[0::4]
+    swapped = rtc.VideoFrame(4, 4, rtc.VideoBufferType.RGBA, bytes(rgba))
+    assert bytes(video.convert(rtc.VideoBufferType.I420).data) == bytes(
+        swapped.convert(rtc.VideoBufferType.I420).data
+    )
+
+
 def test_delay_is_two_frames() -> None:
     assert PRESENTATION_VIDEO_DELAY_FRAMES == 2
 
