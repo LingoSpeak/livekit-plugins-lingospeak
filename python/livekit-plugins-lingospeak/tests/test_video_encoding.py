@@ -12,6 +12,7 @@ import pytest
 from livekit import rtc
 
 from livekit.plugins.lingospeak.avatar import (
+    _video_codec_from_env,
     _video_degradation_preference_from_env,
     _video_encoding_from_env,
 )
@@ -19,11 +20,12 @@ from livekit.plugins.lingospeak.avatar import (
 BITRATE_VAR = "LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE"
 FRAMERATE_VAR = "LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE"
 PREFERENCE_VAR = "LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE"
+CODEC_VAR = "LINGOSPEAK_AVATAR_VIDEO_CODEC"
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in (BITRATE_VAR, FRAMERATE_VAR, PREFERENCE_VAR):
+    for name in (BITRATE_VAR, FRAMERATE_VAR, PREFERENCE_VAR, CODEC_VAR):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -32,6 +34,7 @@ def test_unset_defaults_match_standing_behaviour():
     assert encoding.max_bitrate == 2_500_000
     assert encoding.max_framerate == 25.0
     assert _video_degradation_preference_from_env() is None
+    assert _video_codec_from_env() is None
 
 
 def test_unset_framerate_falls_back_to_30():
@@ -104,3 +107,31 @@ def test_preference_unknown_raises(monkeypatch):
         ValueError, match="LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE"
     ):
         _video_degradation_preference_from_env()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("h264", rtc.VideoCodec.H264),
+        ("vp8", rtc.VideoCodec.VP8),
+        ("vp9", rtc.VideoCodec.VP9),
+        ("av1", rtc.VideoCodec.AV1),
+        ("VP9", rtc.VideoCodec.VP9),
+        (" vp8 ", rtc.VideoCodec.VP8),
+    ],
+)
+def test_codec_names(monkeypatch, raw, expected):
+    monkeypatch.setenv(CODEC_VAR, raw)
+    assert _video_codec_from_env() is expected
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_codec_empty_is_unset(monkeypatch, raw):
+    monkeypatch.setenv(CODEC_VAR, raw)
+    assert _video_codec_from_env() is None
+
+
+def test_codec_unknown_raises(monkeypatch):
+    monkeypatch.setenv(CODEC_VAR, "h265")
+    with pytest.raises(ValueError, match="LINGOSPEAK_AVATAR_VIDEO_CODEC"):
+        _video_codec_from_env()

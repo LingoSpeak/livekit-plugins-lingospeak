@@ -91,8 +91,10 @@ preference. A deployment can override each setting independently with
 `LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE` (frames per second), and
 `LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE` (`balanced`,
 `maintain-framerate`, `maintain-resolution`, or
-`maintain-framerate-and-resolution`). Unset variables keep the
-defaults; a set but invalid value fails startup with a named error.
+`maintain-framerate-and-resolution`), and
+`LINGOSPEAK_AVATAR_VIDEO_CODEC` (`h264`, `vp8`, `vp9`, or `av1`) for
+the video codec. Unset variables keep the defaults; a set but
+invalid value fails startup with a named error.
 
 ### 2. Start the avatar beside your agent session
 

@@ -301,6 +301,13 @@ _VIDEO_DEGRADATION_PREFERENCES = {
     ),
 }
 
+_VIDEO_CODECS = {
+    "h264": rtc.VideoCodec.H264,
+    "vp8": rtc.VideoCodec.VP8,
+    "vp9": rtc.VideoCodec.VP9,
+    "av1": rtc.VideoCodec.AV1,
+}
+
 
 def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
     """Published avatar video encoding, overridable by environment.
@@ -360,6 +367,26 @@ def _video_degradation_preference_from_env() -> rtc.DegradationPreference | None
             f"{raw!r} is an unknown degradation preference: expected one of "
             "'balanced', 'maintain-framerate', 'maintain-resolution', "
             "'maintain-framerate-and-resolution'"
+        ) from None
+
+
+def _video_codec_from_env() -> rtc.VideoCodec | None:
+    """Published avatar video codec from the environment, or None.
+
+    None means the standing configured codec applies; a set value is
+    validated against the known names so a typoed deployment fails
+    loudly instead of publishing in an unintended codec.
+    """
+    raw = (os.environ.get("LINGOSPEAK_AVATAR_VIDEO_CODEC") or "").strip().lower()
+    if not raw:
+        return None
+    try:
+        return _VIDEO_CODECS[raw]
+    except KeyError:
+        raise ValueError(
+            "LINGOSPEAK_AVATAR_VIDEO_CODEC "
+            f"{raw!r} is an unknown video codec: expected one of "
+            "'h264', 'vp8', 'vp9', 'av1'"
         ) from None
 
 
@@ -3078,7 +3105,12 @@ class _CodecAvatarRunner(AvatarRunner):
                 await self._audio_publication.wait_for_subscription()
 
             video_track = rtc.LocalVideoTrack.create_video_track("avatar_video", self._video_source)
-            codec = rtc.VideoCodec.H264 if self._codec_name == "h264" else rtc.VideoCodec.VP8
+            env_codec = _video_codec_from_env()
+            codec = (
+                env_codec
+                if env_codec is not None
+                else (rtc.VideoCodec.H264 if self._codec_name == "h264" else rtc.VideoCodec.VP8)
+            )
             encoding = _video_encoding_from_env(self._options.video_fps)
             degradation_preference = _video_degradation_preference_from_env()
             publish_kwargs = {}
@@ -3093,9 +3125,10 @@ class _CodecAvatarRunner(AvatarRunner):
             )
             log.info(
                 "avatar video encoding max_bitrate=%s max_framerate=%s "
-                "degradation_preference=%s",
+                "codec=%s degradation_preference=%s",
                 encoding.max_bitrate,
                 encoding.max_framerate,
+                rtc.VideoCodec.Name(codec),
                 degradation_preference.name
                 if degradation_preference is not None
                 else "default",
