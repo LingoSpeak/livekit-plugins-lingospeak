@@ -320,8 +320,10 @@ def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
                 "LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE "
                 f"{raw_bitrate!r} is not an integer bitrate"
             ) from None
-        if max_bitrate <= 0:
-            raise ValueError("LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE must be positive")
+        if not math.isfinite(max_bitrate) or max_bitrate <= 0:
+            raise ValueError(
+                "LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE must be positive and finite"
+            )
     max_framerate = float(fps or 30)
     raw_framerate = os.environ.get("LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE")
     if raw_framerate is not None and raw_framerate.strip():
@@ -332,8 +334,10 @@ def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
                 "LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE "
                 f"{raw_framerate!r} is not a number"
             ) from None
-        if max_framerate <= 0:
-            raise ValueError("LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE must be positive")
+        if not math.isfinite(max_framerate) or max_framerate <= 0:
+            raise ValueError(
+                "LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE must be positive and finite"
+            )
     return rtc.VideoEncoding(max_bitrate=max_bitrate, max_framerate=max_framerate)
 
 
@@ -352,7 +356,8 @@ def _video_degradation_preference_from_env() -> rtc.DegradationPreference | None
         return _VIDEO_DEGRADATION_PREFERENCES[raw]
     except KeyError:
         raise ValueError(
-            f"unknown avatar video degradation preference {raw!r}: expected one of "
+            "LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE "
+            f"{raw!r} is an unknown degradation preference: expected one of "
             "'balanced', 'maintain-framerate', 'maintain-resolution', "
             "'maintain-framerate-and-resolution'"
         ) from None
