@@ -51,6 +51,7 @@ from livekit.plugins.lingospeak._engine import (
 )
 from livekit.plugins.lingospeak.avatar import (
     SEGMENT_END_IDLE_GRACE_FRAMES,
+    SEGMENT_START_FEED_FRAMES,
     _CodecAvatarRunner,
 )
 from livekit.plugins.lingospeak._resample import Resampler, float_to_int16_bytes
@@ -2669,3 +2670,260 @@ def test_pace_anchors_schedule_despite_sleep_overshoot(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", wake_late)
     span = asyncio.run(scenario())
     assert span == pytest.approx(12 * 0.04, abs=0.01)
+
+
+class LookaheadEngine(FakeEngine):
+    """FakeEngine with a helper-style lookahead and pump telemetry.
+
+    A chunk is drawable only once more than `lookahead` chunks are fed
+    (or the reply is closed); every pump records (fed_total, batch).
+    """
+
+    def __init__(self, lookahead: int = 3) -> None:
+        super().__init__()
+        self.lookahead = lookahead
+        self.fed_total = 0
+        self.drawn_total = 0
+        self.pump_log: list[tuple[int, int]] = []
+
+    def feed(self, samples, sample_rate) -> None:
+        super().feed(samples, sample_rate)
+        self.fed_total = self.drawn_total + sum(len(r[0]) for r in self._replies)
+
+    def pump_frames(self, presented=None):
+        self.pump_presented.append(presented)
+        if self._closing_pending:
+            batch = self._closing_pending
+            self._closing_pending = []
+            self.pump_log.append((self.fed_total, len(batch)))
+            return batch
+        frames: list[EngineFrame] = []
+        while self._replies:
+            chunks, closed = self._replies[0]
+            if not chunks:
+                if closed:
+                    self._replies.popleft()
+                    continue
+                break
+            if self.fed_total - self.drawn_total <= self.lookahead and not closed:
+                break
+            piece = chunks.popleft()
+            self.drawn_total += 1
+            ends = closed and not chunks
+            frames.append(self._frame(piece, ends=ends))
+            if ends:
+                self._replies.popleft()
+        if not self._replies:
+            self.flushed = False
+        self.pump_log.append((self.fed_total, len(frames)))
+        return frames
+
+
+def test_segment_start_gate_bounds_first_pump_batch():
+    async def scenario() -> None:
+        fake = LookaheadEngine(lookahead=3)
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+
+        async def consume():
+            items = []
+            async for item in agen:
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    return items
+            return items
+
+        async def push_all():
+            for frame in tone_frames(16000, 1.0, frame_ms=40):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+        consume_task = asyncio.ensure_future(consume())
+        try:
+            for _ in range(200):
+                if gen._generating:
+                    break
+                await asyncio.sleep(0.005)
+            assert gen._generating
+            await asyncio.wait_for(push_all(), timeout=20)
+            items = await asyncio.wait_for(consume_task, timeout=20)
+            assert isinstance(items[-1], AudioSegmentEnd)
+            assert items[-1].interrupted is False
+            first_fed, first_batch = next(
+                (fed, batch) for fed, batch in fake.pump_log if batch > 0
+            )
+            # The poke that draws the first presented frame ran with at
+            # most the segment-start frontier fed, so the first frame
+            # waits for that small batch draw, not a full-batch draw.
+            assert first_fed <= SEGMENT_START_FEED_FRAMES
+            assert first_batch <= SEGMENT_START_FEED_FRAMES - fake.lookahead
+            # Every fed chunk still presents exactly once.
+            speech_audio = [
+                item
+                for item in items
+                if isinstance(item, rtc.AudioFrame)
+                and not getattr(item, "_lingospeak_silence", False)
+            ]
+            assert len(speech_audio) == 25
+            assert fake.drawn_total == 25
+        finally:
+            await gen.aclose()
+            if not consume_task.done():
+                consume_task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_segment_start_gate_blocks_only_head_unstarted_frontier():
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            seg = gen._producer_for_push()
+            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
+            assert gen._segment_start_gate_blocks(seg)
+            seg.fed_chunks -= 1
+            assert not gen._segment_start_gate_blocks(seg)
+            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
+            seg.started = True
+            assert not gen._segment_start_gate_blocks(seg)
+            seg.started = False
+            seg.flushed = True
+            assert not gen._segment_start_gate_blocks(seg)
+            seg.flushed = False
+            pipelined = gen._new_segment()
+            gen._producer_segment = pipelined
+            pipelined.fed_chunks = SEGMENT_START_FEED_FRAMES
+            assert not gen._segment_start_gate_blocks(pipelined)
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_segment_start_gate_wait_expires_sticky(monkeypatch):
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            seg = gen._producer_for_push()
+            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
+            gen._generating = True
+            monkeypatch.setattr(avatar_module, "SEGMENT_START_GATE_MAX_S", 0.15)
+            start = time.monotonic()
+            await asyncio.wait_for(gen._wait_segment_start_gate(seg), timeout=5)
+            assert time.monotonic() - start >= 0.15
+            assert seg.start_gate_expired
+            assert not gen._segment_start_gate_blocks(seg)
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_segment_start_gate_wait_releases_on_start():
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            seg = gen._producer_for_push()
+            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
+            gen._generating = True
+
+            async def start_later() -> None:
+                await asyncio.sleep(0.1)
+                seg.started = True
+                gen._release_segment_start_gate()
+
+            starter = asyncio.ensure_future(start_later())
+            start = time.monotonic()
+            await asyncio.wait_for(gen._wait_segment_start_gate(seg), timeout=5)
+            assert time.monotonic() - start < avatar_module.SEGMENT_START_GATE_MAX_S
+            assert not seg.start_gate_expired
+            await starter
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
+    """Push-path pin for the frontier gate, deterministic by construction.
+
+    With generation running but the consumer parked (the loop suspended
+    at a yield, so nothing can poke or interleave), a burst producer
+    must stall at the frontier with its push still pending; resuming
+    the consumer lets the first speech frame yield, which lifts the
+    gate and the same push completes at the full reply. Without the
+    gate call in the push path the burst runs to the feed credit
+    (25 fed, push done) while the consumer is still parked. The gate
+    expiry is parked far away so the stall assertion cannot race the
+    sticky escape; the frontier itself is untouched.
+    """
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    async def scenario() -> None:
+        monkeypatch.setattr(avatar_module, "SEGMENT_START_GATE_MAX_S", 30.0)
+        fake = LookaheadEngine(lookahead=3)
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        push_task = None
+        drain_task = None
+        try:
+            # Generation running, consumer parked at a yield.
+            first = await asyncio.wait_for(agen.__anext__(), timeout=10)
+            assert first is not None
+            for _ in range(200):
+                if gen._generating:
+                    break
+                await asyncio.sleep(0.005)
+            assert gen._generating
+
+            async def push_all() -> None:
+                for frame in tone_frames(16000, 1.0, frame_ms=40):
+                    await gen.push_audio(frame)
+
+            push_task = asyncio.ensure_future(push_all())
+            for _ in range(1000):
+                if fake.fed_total >= SEGMENT_START_FEED_FRAMES:
+                    break
+                await asyncio.sleep(0.005)
+            assert fake.fed_total == SEGMENT_START_FEED_FRAMES
+            await asyncio.sleep(0.2)
+            seg = gen._producer_segment
+            assert seg is not None
+            assert not push_task.done()
+            assert fake.fed_total == SEGMENT_START_FEED_FRAMES
+            assert seg.fed_chunks == SEGMENT_START_FEED_FRAMES
+            assert not seg.started
+
+            async def drain():
+                items = []
+                async for item in agen:
+                    items.append(item)
+                    if isinstance(item, AudioSegmentEnd):
+                        return items
+                return items
+
+            drain_task = asyncio.ensure_future(drain())
+            await asyncio.wait_for(push_task, timeout=20)
+            push_task = None
+            assert fake.fed_total == 25
+            assert seg.started
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await asyncio.wait_for(drain_task, timeout=20)
+            drain_task = None
+            assert isinstance(items[-1], AudioSegmentEnd)
+            assert items[-1].interrupted is False
+            assert fake.drawn_total == 25
+        finally:
+            await gen.aclose()
+            for task in (push_task, drain_task):
+                if task is not None and not task.done():
+                    task.cancel()
+
+    asyncio.run(scenario())

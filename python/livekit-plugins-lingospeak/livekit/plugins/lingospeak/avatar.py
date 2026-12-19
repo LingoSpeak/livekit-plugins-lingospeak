@@ -229,6 +229,23 @@ POKE_TOPUP_FRAMES = 25
 # mirror with an older helper self-corrects within
 # MIDSEGMENT_PUMP_WAIT_MAX_FRAMES pace intervals.
 ENGINE_LOOKAHEAD_FRAMES = 4
+# Segment-start feed frontier, in fed 40 ms chunks: until a segment's
+# first speech frame yields, the producer feeds the engine only this
+# many chunks ahead. A poke draws every drawable frame before returning
+# any of them, so fed-ahead at the first poke is the first presented
+# frame's wait: ungated, the producer can be at the FEED_CREDIT_FRAMES
+# bound and the first frame waits for that whole batch draw (measured
+# on dev 2026-12-19: push to playback_started 349 ms realtime and
+# 373 ms burst-fed, indistinguishable, which puts the wait in the draw
+# batch, not in audio arrival). Capping the start feed at lookahead
+# plus two bounds the first batch to the first few drawable frames;
+# the first yield lifts the gate and the normal feed credit applies
+# while presentation runs from the queue. The gate is sticky-off per
+# segment after SEGMENT_START_GATE_MAX_S (see `_wait_segment_start_gate`)
+# so a helper whose real lookahead exceeds this frontier can never
+# deadlock the producer against a poke that draws nothing.
+SEGMENT_START_FEED_FRAMES = ENGINE_LOOKAHEAD_FRAMES + 2
+SEGMENT_START_GATE_MAX_S = 0.6
 # Bounded producer-branch wait/retry while fed-ahead frames are merely in
 # flight (see the producer branch in `_generate_loop`): at most this many
 # pace intervals with no yield, under the 5-identical-pair frozen floor
@@ -928,6 +945,8 @@ class _SegmentState:
     ends_reply_yielded: bool = False
     idle_after_reply_end: int = 0
     started: bool = False
+    fed_chunks: int = 0
+    start_gate_expired: bool = False
     heard_frames: int = 0
     finished_ms: int | None = None
     implicit: bool = False
@@ -997,6 +1016,7 @@ class LingospeakVideoGenerator(
         self._fed_chunks = 0
         self._credit_yielded = 0
         self._credit_event: asyncio.Event | None = None
+        self._start_gate_event: asyncio.Event | None = None
         self._generating = False
         self.stats = {
             "frames_yielded": 0,
@@ -1376,6 +1396,11 @@ class LingospeakVideoGenerator(
         self._inbuf.extend(samples)
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
         while len(self._inbuf) >= chunk:
+            if self._generating and self._segment_start_gate_blocks(segment):
+                await self._wait_segment_start_gate(segment)
+                if self._closed or len(self._inbuf) < chunk:
+                    return
+                continue
             if self._generating and self._fed_ahead() >= FEED_CREDIT_FRAMES:
                 await self._wait_feed_credit(chunk)
                 if self._closed or len(self._inbuf) < chunk:
@@ -1384,6 +1409,7 @@ class LingospeakVideoGenerator(
             piece = self._inbuf[:chunk]
             del self._inbuf[:chunk]
             self._fed_chunks += 1
+            segment.fed_chunks += 1
             if not await self._run_engine_counted(
                 "feed", self._engine.feed, piece, sample_rate
             ):
@@ -1395,7 +1421,11 @@ class LingospeakVideoGenerator(
             piece = self._inbuf[:]
             rate = self._inbuf_rate
             self._inbuf = array("f")
-            self._fed_chunks += max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
+            fed = max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
+            self._fed_chunks += fed
+            producer = self._producer_segment
+            if producer is not None:
+                producer.fed_chunks += fed
             if not await self._run_engine_counted("feed", self._engine.feed, piece, rate):
                 self._interrupt_local()
                 return False
@@ -1409,6 +1439,67 @@ class LingospeakVideoGenerator(
         event = self._credit_event
         if event is not None:
             event.set()
+        self._release_segment_start_gate()
+
+    def _release_segment_start_gate(self) -> None:
+        event = self._start_gate_event
+        if event is not None:
+            event.set()
+
+    def _segment_start_gate_blocks(self, segment: _SegmentState) -> bool:
+        """True while `segment` may not feed past the start frontier.
+
+        Applies only to the segment at the head of the yield queue: a
+        pipelined producer behind a presenting segment feeds under the
+        normal credit bound, exactly as before this gate existed.
+        """
+        return (
+            self._producer_segment is segment
+            and segment is self._yield_segment()
+            and not segment.started
+            and not segment.flushed
+            and not segment.end_pending
+            and not segment.start_gate_expired
+            and segment.fed_chunks >= SEGMENT_START_FEED_FRAMES
+        )
+
+    async def _wait_segment_start_gate(self, segment: _SegmentState) -> None:
+        """Waits until `segment` starts (its first speech frame yields).
+
+        Released by the first yield, interrupts, fatal ends and close;
+        the timeout is a recheck fallback so a missed release can never
+        hang a push. If the segment still has not started after
+        SEGMENT_START_GATE_MAX_S, the gate expires for this segment
+        (sticky) and feeding proceeds ungated: a helper whose real
+        lookahead exceeds the frontier draws nothing at the frontier,
+        and the producer must be allowed to feed past it.
+        """
+        if self._start_gate_event is None:
+            self._start_gate_event = asyncio.Event()
+        event = self._start_gate_event
+        deadline = time.monotonic() + SEGMENT_START_GATE_MAX_S
+        while (
+            not self._closed
+            and self._generating
+            and self._segment_start_gate_blocks(segment)
+        ):
+            event.clear()
+            if (
+                self._closed
+                or not self._generating
+                or not self._segment_start_gate_blocks(segment)
+            ):
+                break
+            try:
+                await asyncio.wait_for(event.wait(), timeout=0.05)
+            except TimeoutError:
+                pass
+            if (
+                time.monotonic() >= deadline
+                and self._segment_start_gate_blocks(segment)
+            ):
+                segment.start_gate_expired = True
+                break
 
     def _reset_feed_credit(self) -> None:
         self._fed_chunks = 0
@@ -1791,6 +1882,7 @@ class LingospeakVideoGenerator(
                 if not frame.idle:
                     if not segment.started:
                         segment.started = True
+                        self._release_segment_start_gate()
                         self.emit(
                             "playback_started",
                             PlaybackStartedEvent(created_at=time.time()),
