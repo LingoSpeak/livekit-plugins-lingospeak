@@ -3309,15 +3309,16 @@ def _make_runner(
 
 
 class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
-    """The framework sender output with validated playback RPC payloads.
+    """The framework sender output with repaired playback RPC payloads.
 
     The avatar identity is checked upstream; this subclass also checks
-    the payload: `playback_position` must be a finite number and
-    `interrupted` a real boolean. A position beyond the pushed duration
-    (beyond a one-second slack for tail padding) or below zero, a
-    non-finite position, a non-boolean flag, or malformed JSON is
-    rejected; a position within the slack is clamped to the pushed
-    duration.
+    the caller. A finished signal from the bound avatar always finishes
+    the segment: rejecting it for a bad payload (a position beyond the
+    pushed duration, a non-finite or negative position, a non-boolean
+    flag, malformed JSON) would strand the segment pending forever and
+    wedge the agent, so payload damage is repaired instead (position
+    clamped to the pushed duration, defaults on unusable values) and
+    logged. Only a caller that is not the bound avatar is rejected.
 
     It also receives `lingospeak.playback_scheduled` schedule RPCs in
     customer playback mode. Registration is keyed by (room,
@@ -3397,28 +3398,46 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
                 getattr(data, "caller_identity", None),
             )
             return "reject"
+        position = self._pushed_duration
+        interrupted = True
+        repaired = False
         try:
             payload = json.loads(data.payload)
         except (TypeError, ValueError):
-            return "reject"
-        if not isinstance(payload, dict):
-            return "reject"
-        position = payload.get("playback_position")
-        interrupted = payload.get("interrupted")
-        if type(interrupted) is not bool:
-            return "reject"
-        if (
-            isinstance(position, bool)
-            or not isinstance(position, (int, float))
-            or not math.isfinite(position)
-            or position < 0
-            or position > self._pushed_duration + 1.0
-        ):
-            return "reject"
+            payload = None
+        if isinstance(payload, dict):
+            raw_position = payload.get("playback_position")
+            if (
+                isinstance(raw_position, (int, float))
+                and not isinstance(raw_position, bool)
+                and math.isfinite(raw_position)
+            ):
+                position = min(max(float(raw_position), 0.0), self._pushed_duration)
+                if position != float(raw_position):
+                    repaired = True
+            else:
+                repaired = True
+            raw_interrupted = payload.get("interrupted")
+            if type(raw_interrupted) is bool:
+                interrupted = raw_interrupted
+            else:
+                repaired = True
+                if raw_interrupted is not None:
+                    interrupted = bool(raw_interrupted)
+        else:
+            repaired = True
+        if repaired:
+            log.warning(
+                "playback finished payload repaired for bound avatar: "
+                "position=%s interrupted=%s pushed_duration=%s",
+                position,
+                interrupted,
+                self._pushed_duration,
+            )
         if interrupted and self._last_schedule_segment_seq is not None:
             self._sealed_schedule_segment_seq = self._last_schedule_segment_seq
         self.on_playback_finished(
-            playback_position=min(float(position), self._pushed_duration),
+            playback_position=position,
             interrupted=interrupted,
         )
         return "ok"
