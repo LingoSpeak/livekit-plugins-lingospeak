@@ -1675,11 +1675,10 @@ class LingospeakVideoGenerator(
                 if (
                     segment is not None
                     and segment is self._producer_segment
-                    and not segment.started
                     and not segment.end_pending
                     and not self._queue
                     and not self._pending
-                    and self._cached_idle_fresh()
+                    and self._last_yielded_frame is not None
                 ):
                     # The first speech frames draw behind the playout
                     # buffer inside one poke; awaiting that poke inline
@@ -1687,40 +1686,58 @@ class LingospeakVideoGenerator(
                     # the first visible speech frame and 343 ms at the
                     # first frame after an interrupt on dev, issue 260).
                     # Draw in the background like the steady-state top-up
-                    # and keep presenting the last rest picture paced
-                    # until the poke queues real frames. No segment audio
-                    # is owed yet, so the repeats cannot desync lip sync,
-                    # and the segment has not started, so no playback
-                    # event or heard count is charged to them.
+                    # and keep presenting the last yielded picture paced
+                    # until the poke queues real frames. The repeats
+                    # carry no audio, and no segment audio is yielded
+                    # while the queue is empty, so audio and video pause
+                    # together and capture-time sync is preserved; no
+                    # playback event or heard count is charged to them.
+                    # This cover applies mid-segment too, not only before
+                    # the first frame: awaiting the poke inline there
+                    # queued a second pump behind the already-running
+                    # top-up poke on the single engine executor, which
+                    # stalled capture for the poke's whole draw (300-850 ms
+                    # behind-schedule lines on prod, 2026-12-18 sweep).
+                    # A poke that lands empty still falls through to the
+                    # segment-end checks and idle path below.
                     self._start_topup_poke()
                     task = self._topup_task
                     if task is not None and await self._wait_poke_lands(task):
                         if self._queue or self._pending:
                             continue
                     elif task is not None:
-                        await self._pace()
-                        self.stats["idle_frames"] += 1
-                        if self.metering is not None:
-                            ok = self.metering.record_frame(
-                                speech=False, idle=True
-                            )
-                            if not ok:
-                                lease_segment = await self._lease_stop_pending_end()
-                                if lease_segment is not None:
-                                    self._emit_playback_finished(
-                                        lease_segment, True
-                                    )
-                                    yield AudioSegmentEnd(interrupted=True)
-                                return
-                        if self._debug_frames:
-                            log.debug(
-                                "lingospeak frame yield t=%.3f kind=repeat-speech-start seg=%s",
-                                time.monotonic(),
-                                segment.seq,
-                            )
-                        yield self._repeat_frame()
+                        stop, item = await self._repeat_frame_paced(
+                            self._last_yielded_frame,
+                            f"repeat-speech-start seg={segment.seq}",
+                        )
+                        if item is not None:
+                            yield item
+                        if stop:
+                            return
                         continue
-                pumped = await self._pump_pending(reset_idle=True)
+                if self._last_yielded_frame is not None:
+                    # Background the poke like the cover above: an inline
+                    # await here stalls capture for the whole draw when
+                    # the host is slow (prod 300-850 ms lines, and worse
+                    # under concurrent leases). Repeats keep the cadence
+                    # until the poke lands; an empty landing still falls
+                    # through to the segment-end checks below.
+                    pump_task = asyncio.ensure_future(
+                        self._pump_pending(reset_idle=True)
+                    )
+                    while not pump_task.done():
+                        if await self._wait_poke_lands(pump_task):
+                            break
+                        stop, item = await self._repeat_frame_paced(
+                            self._last_yielded_frame, "repeat-pump-wait"
+                        )
+                        if item is not None:
+                            yield item
+                        if stop:
+                            return
+                    pumped = await pump_task
+                else:
+                    pumped = await self._pump_pending(reset_idle=True)
                 if pumped is not False:
                     continue
                 segment = self._yield_segment()
@@ -1753,7 +1770,34 @@ class LingospeakVideoGenerator(
                     continue
                 epoch = self._epoch
                 try:
-                    idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
+                    if self._last_yielded_frame is not None:
+                        # Background the idle draw like the poke above: an
+                        # inline await stalls capture for the whole draw
+                        # on a slow or contended host, with nothing
+                        # yielded in between (prod never-resume jobs,
+                        # 2026-12-18 sweep: the first idle draws after
+                        # worker start took seconds and the lease ended
+                        # before the 10 s helper IO timeout could fire).
+                        idle_task = asyncio.ensure_future(
+                            self._run_engine(
+                                self._engine.idle_frame, self._idle_serial()
+                            )
+                        )
+                        while not idle_task.done():
+                            if await self._wait_poke_lands(idle_task):
+                                break
+                            stop, item = await self._repeat_frame_paced(
+                                self._last_yielded_frame, "repeat-idle-draw"
+                            )
+                            if item is not None:
+                                yield item
+                            if stop:
+                                return
+                        idle = await idle_task
+                    else:
+                        idle = await self._run_engine(
+                            self._engine.idle_frame, self._idle_serial()
+                        )
                 except EngineError as e:
                     idle_failures += 1
                     fatal = self._note_engine_error(e, "idle")
@@ -1801,7 +1845,25 @@ class LingospeakVideoGenerator(
             # paced idle frames are yielded either way: presentation must
             # never starve behind a pending segment.
             if self._segments:
-                pumped = await self._pump_pending()
+                if self._last_yielded_frame is not None:
+                    # Background this pump too (see the producer branch):
+                    # with a pending segment present this await ran every
+                    # iteration, so a slow host draw stalled presentation
+                    # for its whole duration even before any reply.
+                    pump_task = asyncio.ensure_future(self._pump_pending())
+                    while not pump_task.done():
+                        if await self._wait_poke_lands(pump_task):
+                            break
+                        stop, item = await self._repeat_frame_paced(
+                            self._last_yielded_frame, "repeat-pump-wait"
+                        )
+                        if item is not None:
+                            yield item
+                        if stop:
+                            return
+                    pumped = await pump_task
+                else:
+                    pumped = await self._pump_pending()
                 if pumped is not False:
                     continue
                 segment = self._yield_segment()
@@ -1831,26 +1893,43 @@ class LingospeakVideoGenerator(
                     if self._queue or self._pending:
                         continue
                 elif task is not None:
-                    await self._pace()
-                    self.stats["idle_frames"] += 1
-                    if self.metering is not None:
-                        ok = self.metering.record_frame(speech=False, idle=True)
-                        if not ok:
-                            lease_segment = await self._lease_stop_pending_end()
-                            if lease_segment is not None:
-                                self._emit_playback_finished(lease_segment, True)
-                                yield AudioSegmentEnd(interrupted=True)
-                            return
-                    if self._debug_frames:
-                        log.debug(
-                            "lingospeak frame yield t=%.3f kind=repeat-idle",
-                            time.monotonic(),
-                        )
-                    yield self._repeat_frame(self._last_yielded_frame)
+                    stop, item = await self._repeat_frame_paced(
+                        self._last_yielded_frame, "repeat-idle"
+                    )
+                    if item is not None:
+                        yield item
+                    if stop:
+                        return
                     continue
             epoch = self._epoch
             try:
-                idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
+                if self._last_yielded_frame is not None:
+                    # Background the idle draw and present paced repeats
+                    # while it runs, for the same reason as the producer
+                    # branch above: an inline await stalls capture for
+                    # the draw's whole duration on a slow host, which at
+                    # job start is every frame the caller ever sees
+                    # (prod never-resume jobs, 2026-12-18 sweep).
+                    idle_task = asyncio.ensure_future(
+                        self._run_engine(
+                            self._engine.idle_frame, self._idle_serial()
+                        )
+                    )
+                    while not idle_task.done():
+                        if await self._wait_poke_lands(idle_task):
+                            break
+                        stop, item = await self._repeat_frame_paced(
+                            self._last_yielded_frame, "repeat-idle-draw"
+                        )
+                        if item is not None:
+                            yield item
+                        if stop:
+                            return
+                    idle = await idle_task
+                else:
+                    idle = await self._run_engine(
+                        self._engine.idle_frame, self._idle_serial()
+                    )
             except EngineError as e:
                 if getattr(self._engine, "broken", False):
                     if not self._note_engine_error(e, "idle"):
@@ -2281,17 +2360,34 @@ class LingospeakVideoGenerator(
             return True
         return True
 
-    def _cached_idle_fresh(self) -> bool:
-        """True when a rest picture was yielded within the last second.
+    async def _repeat_frame_paced(self, cached, kind: str):
+        """Paces one repeat of `cached` while an engine draw runs.
 
-        Repeats must show a current rest pose, never a stale one from an
-        earlier idle stretch; when the cache is older the caller draws a
-        real frame instead.
+        Returns `(lease_stopped, item)`: item is the repeat VideoFrame,
+        or the interrupted AudioSegmentEnd (or None) when the hosted
+        lease stopped the generator mid-repeat, in which case the
+        caller yields the item if present and returns. Repeats carry
+        no audio and charge no playback or heard counts; metering
+        records them as idle frames, like every other repeat site.
+        Callers guard on a picture existing to repeat.
         """
-        return (
-            self._cached_idle_frame is not None
-            and time.monotonic() - self._cached_idle_time < 1.0
-        )
+        await self._pace()
+        self.stats["idle_frames"] += 1
+        if self.metering is not None:
+            ok = self.metering.record_frame(speech=False, idle=True)
+            if not ok:
+                lease_segment = await self._lease_stop_pending_end()
+                if lease_segment is None:
+                    return True, None
+                self._emit_playback_finished(lease_segment, True)
+                return True, AudioSegmentEnd(interrupted=True)
+        if self._debug_frames:
+            log.debug(
+                "lingospeak frame yield t=%.3f kind=%s",
+                time.monotonic(),
+                kind,
+            )
+        return False, self._repeat_frame(cached)
 
     def _repeat_frame(
         self, cached: tuple[bytes, int, int] | None = None
