@@ -1538,6 +1538,30 @@ class LingospeakVideoGenerator(
             self._generating = False
             self._release_feed_credit()
 
+    async def _warmup(self):
+        """Draws the first pump batch and one idle frame, in order.
+
+        Both draws run on the single engine executor, so the cold-cost
+        draws (first pump batch, first idle) land before the first
+        frame is due instead of inside presentation. Returns
+        `(frames, idle_or_None)`; a pump failure propagates as
+        EngineError for the loop's warmup handling, an idle failure is
+        counted there and the pump frames still warm the loop.
+        """
+        frames = await self._run_engine(self._engine.pump_frames)
+        idle = None
+        try:
+            idle = await self._run_engine(
+                self._engine.idle_frame, self._idle_serial()
+            )
+        except EngineError as exc:
+            # Warmth only: a failed warmup idle draw must not count
+            # toward the fatal budget or kill a session whose pump
+            # path works. A genuinely broken idle path fails again,
+            # counted, at its first loop draw.
+            log.debug("lingospeak warmup idle draw failed: %s", exc)
+        return frames, idle
+
     async def _generate_loop(self):
         if self.metering is not None and self.metering.enabled:
             await self.metering.start()
@@ -1548,14 +1572,28 @@ class LingospeakVideoGenerator(
             self._warmed = True
             epoch = self._epoch
             try:
-                frames = await self._run_engine(self._engine.pump_frames)
+                # Warm before the first frame is due: the first pump
+                # batch and idle draw are the slow ones on a cold host
+                # (prod never-resume jobs, 2026-12-18: first draws took
+                # seconds and the lease ended before presentation
+                # recovered). The synchronizer clock starts at the
+                # first captured frame, so paying both draws here keeps
+                # them off the presentation clock.
+                frames, warmed_idle = await self._warmup()
             except EngineError as e:
                 if self._note_engine_error(e, "warmup"):
                     await self._finish_fatal()
                     return
             else:
                 self._note_engine_success()
-                self._tag_received(frames)
+                # Tag the warmed idle frame too so handed-out serials
+                # stay aligned with the helper, but queue only the pump
+                # batch: the idle draw warms the draw path without
+                # entering presentation ahead of the pumped frames.
+                warmed = list(frames)
+                if warmed_idle is not None:
+                    warmed.append(warmed_idle)
+                self._tag_received(warmed)
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
         idle_failures = 0

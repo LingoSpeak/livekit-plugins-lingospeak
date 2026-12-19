@@ -764,7 +764,12 @@ def test_direct_idle_frame_still_sends_last_yielded_serial() -> None:
                 if isinstance(item, rtc.VideoFrame):
                     idles.append(item)
             assert all(bytes(i.data)[0] == 255 for i in idles)
-            assert fake.idle_presented[:2] == [0, 1]
+            # Index 0 is the loop-start warmup idle draw (nothing
+            # yielded yet, so no anchor); it consumes handed-out
+            # serial 1 (discarded after tagging), so the direct idles
+            # after it anchor at the last yielded serials 0 then 2.
+            assert fake.idle_presented[0] is None
+            assert fake.idle_presented[1:3] == [0, 2]
         finally:
             await aclose_quietly(agen)
             await gen.aclose()

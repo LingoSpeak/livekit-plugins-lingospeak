@@ -400,7 +400,13 @@ def test_idle_requests_name_the_last_yielded_serial_only_on_0_2_19() -> None:
                     idles.append(item)
             assert all(bytes(i.data)[0] == 255 for i in idles)
             if expect_anchored:
-                assert fake.idle_presented[:2] == [0, 1]
+                # Index 0 is the loop-start warmup idle draw (nothing
+                # yielded yet, so no anchor); it consumes handed-out
+                # serial 1 (discarded after tagging), so the direct
+                # idles after it anchor at the last yielded serials
+                # 0 then 2.
+                assert fake.idle_presented[0] is None
+                assert fake.idle_presented[1:3] == [0, 2]
                 assert fake.pump_presented[0] is None
                 assert all(p is None for p in fake.pump_presented)
             else:
@@ -1093,7 +1099,10 @@ def test_generator_recovers_from_transient_idle_failure():
             item = await asyncio.wait_for(agen.__anext__(), timeout=5)
             assert isinstance(item, rtc.VideoFrame)
             assert bytes(item.data)[0] == 255
-            assert gen.stats["engine_errors"] == 2
+            # The loop-start warmup idle draw absorbs the first
+            # transient failure uncounted (warmth only); the second
+            # failure is the loop draw's, counted once, then recovery.
+            assert gen.stats["engine_errors"] == 1
             assert gen.stats["idle_frames"] == 1
         finally:
             await gen.aclose()
