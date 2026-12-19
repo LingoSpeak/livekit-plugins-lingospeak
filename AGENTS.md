@@ -16,6 +16,7 @@ See [README.md](README.md) for the product description.
 This repository uses no GitHub Actions. Before pushing or merging, run
 the Python unit suite and the Node checks in README.md "Checks (run
 locally)" and RELEASE.md (Python 3.12 + uv; Node >= 22 + npm).
+
 ## Offline quality gate (avatar-path PRs)
 
 Every PR touching the avatar path must attach a passing
