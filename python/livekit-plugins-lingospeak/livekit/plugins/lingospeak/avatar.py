@@ -174,6 +174,7 @@ from ._engine import (
     STATE_THINKING,
     Engine,
     EngineError,
+    EngineFrame,
     SubprocessEngine,
     _parse_version_tuple,
 )
@@ -527,6 +528,20 @@ def _start_generator_creation(
             generator._pre_warm_error = exc
         else:
             generator._pre_warm_frames = list(frames)
+            # The iteration warm-up also draws one idle frame (see
+            # `_warmup`): on a cold, contended host that first idle draw
+            # has taken seconds, and it sits between the connect and the
+            # first yielded frame, which is what triggers track
+            # publication. Draw it here too, while the connect overlaps,
+            # and hand it to the warm-up for the same tagging; a failure
+            # leaves the warm-up's own attempt in place, exactly as a
+            # warm-up idle failure is only logged today.
+            try:
+                generator._pre_warm_idle = generator._engine.idle_frame(
+                    generator._idle_serial()
+                )
+            except EngineError:
+                generator._pre_warm_idle_failed = True
         return generator
 
     if engine is not None:
@@ -1085,6 +1100,8 @@ class LingospeakVideoGenerator(
         # `_start_generator_creation`); None on the synchronous path.
         self._pre_warm_frames: list | None = None
         self._pre_warm_error: EngineError | None = None
+        self._pre_warm_idle: EngineFrame | None = None
+        self._pre_warm_idle_failed = False
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
@@ -1749,6 +1766,9 @@ class LingospeakVideoGenerator(
         A creation-thread pre-warm (see `_start_generator_creation`) may
         already have run the pump batch off-loop while the room connected;
         its frames (or failure) are replayed here instead of pumping again.
+        The creation thread also pre-draws the idle frame on a successful
+        pump, replayed here the same way; a failed pre-draw falls through
+        to the attempt below.
         """
         if self._pre_warm_error is not None:
             raise self._pre_warm_error
@@ -1757,6 +1777,10 @@ class LingospeakVideoGenerator(
         else:
             frames = await self._run_engine(self._engine.pump_frames)
         idle = None
+        if self._pre_warm_idle is not None:
+            idle = self._pre_warm_idle
+            self._pre_warm_idle = None
+            return frames, idle
         try:
             idle = await self._run_engine(
                 self._engine.idle_frame, self._idle_serial()

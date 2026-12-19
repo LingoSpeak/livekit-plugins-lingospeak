@@ -1796,6 +1796,69 @@ def test_creation_thread_prewarm_frames_skip_the_first_pump() -> None:
     asyncio.run(scenario())
 
 
+def test_creation_thread_prewarm_idle_skips_warmup_idle_draw() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            warm_frame = fake._frame(array("f", [0.3] * 640), ends=False)
+            gen._pre_warm_frames = [warm_frame]
+            prewarm_idle = fake.idle_frame()
+            gen._pre_warm_idle = prewarm_idle
+            fake.idle_presented.clear()
+            frames, idle = await gen._warmup()
+            assert frames == [warm_frame]
+            assert idle is prewarm_idle
+            assert fake.idle_presented == []
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_prewarm_idle_failure_falls_through_to_warmup_draw() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            warm_frame = fake._frame(array("f", [0.3] * 640), ends=False)
+            gen._pre_warm_frames = [warm_frame]
+            gen._pre_warm_idle_failed = True
+            frames, idle = await gen._warmup()
+            assert frames == [warm_frame]
+            assert idle is not None and idle.idle
+            assert len(fake.idle_presented) == 1
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_creation_thread_predraws_idle_after_pump(monkeypatch) -> None:
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        monkeypatch.setattr(
+            LingospeakAvatarConfig, "create_engine", lambda self: fake
+        )
+        config = LingospeakAvatarConfig(avatar_package="unused")
+        task = avatar_module._start_generator_creation(config, engine=None)
+        assert task is not None
+        gen = await asyncio.wait_for(task, timeout=5)
+        try:
+            assert len(fake.idle_presented) == 1
+            prewarm_idle = gen._pre_warm_idle
+            assert prewarm_idle is not None
+            frames, idle = await gen._warmup()
+            assert idle is prewarm_idle
+            assert len(fake.idle_presented) == 1
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_creation_thread_prewarm_error_replays_through_warmup() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
