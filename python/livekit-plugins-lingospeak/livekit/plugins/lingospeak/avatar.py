@@ -908,14 +908,6 @@ def _pcm_to_mono_float(samples: PcmSamples, num_channels: int) -> array:
     return _downmix_to_mono(_pcm_to_interleaved_float(samples), num_channels)
 
 
-def _bgra_to_rgba(bgra: bytes) -> bytes:
-    """Swaps the blue and red channels of one BGRA picture into RGBA order."""
-    rgba = bytearray(bgra)
-    rgba[0::4] = bgra[2::4]
-    rgba[2::4] = bgra[0::4]
-    return bytes(rgba)
-
-
 @dataclass
 class _SegmentState:
     """One reply segment's producer and consumer accounting.
@@ -2633,19 +2625,11 @@ class LingospeakVideoGenerator(
             cached = self._cached_idle_frame
         assert cached is not None
         bgra, width, height = cached
-        return rtc.VideoFrame(
-            width,
-            height,
-            rtc.VideoBufferType.RGBA,
-            _bgra_to_rgba(bgra),
-        )
+        return rtc.VideoFrame(width, height, rtc.VideoBufferType.BGRA, bgra)
 
     def _to_video_frame(self, frame) -> rtc.VideoFrame:
         video = rtc.VideoFrame(
-            frame.width,
-            frame.height,
-            rtc.VideoBufferType.RGBA,
-            _bgra_to_rgba(frame.bgra),
+            frame.width, frame.height, rtc.VideoBufferType.BGRA, frame.bgra
         )
         if not frame.idle and not frame.is_speech:
             # A rest-drawn reply frame: a cross-fade tail frame past the
