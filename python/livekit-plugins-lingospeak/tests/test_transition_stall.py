@@ -45,10 +45,18 @@ def _frame(tag, *, speech=False, idle=False, ends=False):
 class SlowTransitionEngine:
     """Helper-shaped fake: slow first draws of a reply, slow first closing poke."""
 
-    def __init__(self, *, slow_mid: bool = False):
+    def __init__(
+        self, *, slow_mid: bool = False, slow_idle: bool = False, slow_pump: bool = False
+    ):
         # slow_mid draws stay slow after the first frames of the reply
         # have presented (segment started), the mid-segment poke shape.
+        # slow_idle makes every idle draw take SLOW_DRAW * 2, the slow
+        # or contended host first-frames shape. slow_pump makes every
+        # poke take SLOW_DRAW * 2 before answering, the contended-host
+        # batch-draw shape.
         self._slow_mid = slow_mid
+        self._slow_idle = slow_idle
+        self._slow_pump = slow_pump
         self.helper_version = "0.2.42"
         self.broken = False
         self._fed = 0
@@ -85,6 +93,8 @@ class SlowTransitionEngine:
         return self._fed >= self._drawn + LOOKAHEAD
 
     def pump_frames(self, presented=None):
+        if self._slow_pump:
+            time.sleep(2 * SLOW_DRAW)
         if self._closing:
             if self._slow_closing_pending:
                 self._slow_closing_pending = False
@@ -111,10 +121,15 @@ class SlowTransitionEngine:
                 self._flushed = False
                 self._reply_index += 1
         if not frames:
+            if self._slow_idle:
+                # No fallback frame: the loop must draw idle itself.
+                return []
             frames = [_frame(255, idle=True)]
         return frames
 
     def idle_frame(self, presented=None):
+        if self._slow_idle:
+            time.sleep(2 * SLOW_DRAW)
         return _frame(254, idle=True)
 
 
@@ -209,6 +224,61 @@ def test_midsegment_slow_poke_does_not_stall_capture():
         if marks["push1"] + 1.5 <= t <= marks["push1"] + 3.5 and tag >= 12
     }
     assert presented_speech, "no real speech frames presented in window"
+
+
+async def _run_idle_scenario(engine):
+    config = LingospeakAvatarConfig(
+        avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+    )
+    gen = LingospeakVideoGenerator(config, engine=engine)
+    video_times = []
+
+    async def consume():
+        async for item in gen:
+            if isinstance(item, rtc.VideoFrame):
+                video_times.append(time.monotonic())
+
+    consumer = asyncio.create_task(consume())
+    start = time.monotonic()
+    try:
+        await asyncio.sleep(3.0)
+    finally:
+        await gen.aclose()
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+    return start, video_times
+
+
+def test_slow_idle_draw_does_not_stall_capture():
+    # No audio is ever pushed: presentation is idle frames only, each
+    # drawn inline by the loop on the old code. With every idle draw
+    # slow (contended host at job start), yields gapped by the whole
+    # draw and, on prod, never resumed within the lease
+    # (never-resume jobs, 2026-12-18 sweep). The idle draw must run in
+    # the background with paced repeats of the last yielded picture
+    # until it lands, so the generator never stops yielding while the
+    # session lives.
+    start, video_times = asyncio.run(
+        _run_idle_scenario(SlowTransitionEngine(slow_idle=True))
+    )
+    assert len(video_times) > 20
+    gap = _max_gap(video_times, start + 1.2, start + 2.8)
+    assert gap < 0.2, f"slow-idle yield gap {gap:.3f}s"
+
+
+def test_slow_pump_does_not_stall_capture():
+    # Same idle-only presentation, but every poke (the warmup pump and
+    # the no-producer pump the loop awaited inline each iteration)
+    # takes 0.7s to answer, the contended-host batch-draw shape. The
+    # loop must background those pokes and repeat paced instead of
+    # awaiting them inline, or yields gap by the whole draw and, on
+    # prod, never resume within the lease.
+    start, video_times = asyncio.run(
+        _run_idle_scenario(SlowTransitionEngine(slow_pump=True))
+    )
+    assert len(video_times) > 20
+    gap = _max_gap(video_times, start + 1.2, start + 2.8)
+    assert gap < 0.2, f"slow-pump yield gap {gap:.3f}s"
 
 
 def test_interrupt_closing_frames_do_not_stall_capture():
