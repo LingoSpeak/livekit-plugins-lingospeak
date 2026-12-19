@@ -14,6 +14,7 @@ import time
 from array import array
 
 from livekit import rtc
+from livekit.agents.voice.avatar import AudioSegmentEnd
 from livekit.plugins.lingospeak._engine import EngineFrame
 from livekit.plugins.lingospeak.avatar import (
     LingospeakAvatarConfig,
@@ -247,6 +248,68 @@ async def _run_idle_scenario(engine):
         consumer.cancel()
         await asyncio.gather(consumer, return_exceptions=True)
     return start, video_times
+
+
+class ColdEngine(SlowTransitionEngine):
+    """First pump and first idle draw each take 0.5s; later draws instant."""
+
+    def __init__(self):
+        super().__init__()
+        self._cold_pump_pending = True
+        self._cold_idle_pending = True
+
+    def pump_frames(self, presented=None):
+        if self._cold_pump_pending:
+            self._cold_pump_pending = False
+            time.sleep(0.5)
+            return [_frame(255, idle=True)]
+        return super().pump_frames(presented)
+
+    def idle_frame(self, presented=None):
+        if self._cold_idle_pending:
+            self._cold_idle_pending = False
+            time.sleep(0.5)
+        return super().idle_frame(presented)
+
+
+def test_warmup_pays_cold_draws_before_first_frame():
+    # Loop-start warmup must pay BOTH cold draws (first pump batch and
+    # first idle) before the first frame is due, so no slow draw lands
+    # inside presentation (prod first-jobs-after-restart stalls,
+    # 2026-12-18 sweep: the first idle draw after the warmup pump was
+    # inline and slow). The synchronizer clock starts at the first
+    # captured frame, so the delay is paid off-clock.
+    async def scenario():
+        engine = ColdEngine()
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        times = []
+
+        async def consume():
+            async for item in gen:
+                if isinstance(item, rtc.VideoFrame):
+                    times.append(time.monotonic())
+                    if len(times) >= 6:
+                        return
+
+        consumer = asyncio.create_task(consume())
+        started = time.monotonic()
+        try:
+            await asyncio.wait_for(consumer, timeout=10)
+        finally:
+            await gen.aclose()
+            if not consumer.done():
+                consumer.cancel()
+                await asyncio.gather(consumer, return_exceptions=True)
+        return started, times
+
+    started, times = asyncio.run(scenario())
+    assert len(times) >= 6
+    assert times[0] - started >= 0.8
+    gap = _max_gap(times, times[0], times[-1])
+    assert gap < 0.2, f"post-warmup yield gap {gap:.3f}s"
 
 
 def test_slow_idle_draw_does_not_stall_capture():
