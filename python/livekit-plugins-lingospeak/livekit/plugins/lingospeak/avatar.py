@@ -292,6 +292,72 @@ def _avatar_state_code(state: str) -> int:
         ) from None
 
 
+_VIDEO_DEGRADATION_PREFERENCES = {
+    "balanced": rtc.DegradationPreference.BALANCED,
+    "maintain-framerate": rtc.DegradationPreference.MAINTAIN_FRAMERATE,
+    "maintain-resolution": rtc.DegradationPreference.MAINTAIN_RESOLUTION,
+    "maintain-framerate-and-resolution": (
+        rtc.DegradationPreference.MAINTAIN_FRAMERATE_AND_RESOLUTION
+    ),
+}
+
+
+def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
+    """Published avatar video encoding, overridable by environment.
+
+    Unset variables keep the standing behaviour (2.5 Mbps cap, the
+    configured video fps or 30). A set variable overrides its default outright; a set
+    but invalid value raises so a typoed deployment fails loudly instead
+    of silently publishing at the defaults.
+    """
+    max_bitrate = 2_500_000
+    raw_bitrate = os.environ.get("LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE")
+    if raw_bitrate is not None and raw_bitrate.strip():
+        try:
+            max_bitrate = int(raw_bitrate)
+        except ValueError:
+            raise ValueError(
+                "LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE "
+                f"{raw_bitrate!r} is not an integer bitrate"
+            ) from None
+        if max_bitrate <= 0:
+            raise ValueError("LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE must be positive")
+    max_framerate = float(fps or 30)
+    raw_framerate = os.environ.get("LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE")
+    if raw_framerate is not None and raw_framerate.strip():
+        try:
+            max_framerate = float(raw_framerate)
+        except ValueError:
+            raise ValueError(
+                "LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE "
+                f"{raw_framerate!r} is not a number"
+            ) from None
+        if max_framerate <= 0:
+            raise ValueError("LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE must be positive")
+    return rtc.VideoEncoding(max_bitrate=max_bitrate, max_framerate=max_framerate)
+
+
+def _video_degradation_preference_from_env() -> rtc.DegradationPreference | None:
+    """Avatar video degradation preference from the environment, or None.
+
+    None means the publish options carry no preference (the standing
+    behaviour); a set value is validated against the known names.
+    """
+    raw = (
+        os.environ.get("LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE") or ""
+    ).strip().lower()
+    if not raw:
+        return None
+    try:
+        return _VIDEO_DEGRADATION_PREFERENCES[raw]
+    except KeyError:
+        raise ValueError(
+            f"unknown avatar video degradation preference {raw!r}: expected one of "
+            "'balanced', 'maintain-framerate', 'maintain-resolution', "
+            "'maintain-framerate-and-resolution'"
+        ) from None
+
+
 @dataclass(frozen=True)
 class PlaybackScheduledEvent:
     """One yielded speech frame's customer-playback schedule.
@@ -2872,20 +2938,26 @@ class _CodecAvatarRunner(AvatarRunner):
 
             video_track = rtc.LocalVideoTrack.create_video_track("avatar_video", self._video_source)
             codec = rtc.VideoCodec.H264 if self._codec_name == "h264" else rtc.VideoCodec.VP8
-            encoding = rtc.VideoEncoding(
-                max_bitrate=2_500_000,
-                # Declare the rate the generator actually produces (25 fps
-                # for the engine frame period). Declaring a higher floor
-                # makes the native H264 encoder warn on every publish
-                # ("Actual input framerate ... is different from framerate
-                # in setting ...") and mis-size its rate control.
-                max_framerate=float(self._options.video_fps or 30),
-            )
+            encoding = _video_encoding_from_env(self._options.video_fps)
+            degradation_preference = _video_degradation_preference_from_env()
+            publish_kwargs = {}
+            if degradation_preference is not None:
+                publish_kwargs["degradation_preference"] = degradation_preference
             video_options = rtc.TrackPublishOptions(
                 source=rtc.TrackSource.SOURCE_CAMERA,
                 simulcast=False,
                 video_codec=codec,
                 video_encoding=encoding,
+                **publish_kwargs,
+            )
+            log.info(
+                "avatar video encoding max_bitrate=%s max_framerate=%s "
+                "degradation_preference=%s",
+                encoding.max_bitrate,
+                encoding.max_framerate,
+                degradation_preference.name
+                if degradation_preference is not None
+                else "default",
             )
             self._video_publication = await self._room.local_participant.publish_track(
                 video_track, video_options
