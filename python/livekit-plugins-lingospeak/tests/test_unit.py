@@ -217,6 +217,28 @@ async def aclose_quietly(agen) -> None:
     except Exception:
         pass
 
+def test_segment_ends_when_pump_drains_before_flush_arrives():
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            drained = 0
+            while drained < 20:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=10)
+                assert not isinstance(item, AudioSegmentEnd)
+                drained += 1
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            items = await collect_until_segment_end(agen, limit=300)
+            assert isinstance(items[-1], AudioSegmentEnd)
+            assert items[-1].interrupted is False
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
 
 def test_a_segment_yields_paired_frames_then_a_clean_segment_end():
     async def scenario() -> None:

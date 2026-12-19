@@ -428,7 +428,7 @@ def test_stereo_wire_stream_is_downmixed_to_true_duration() -> None:
     asyncio.run(scenario())
 
 
-def test_sender_rejects_unvalidated_playback_finished_payloads() -> None:
+def test_sender_finishes_segment_for_bound_avatar_despite_bad_payloads() -> None:
     async def scenario() -> None:
         import json as _json
 
@@ -446,26 +446,57 @@ def test_sender_rejects_unvalidated_playback_finished_payloads() -> None:
                 SimpleNamespace(caller_identity=caller, payload=payload)
             )
 
-        assert finished(_json.dumps({"playback_position": 1.5, "interrupted": False})) == "ok"
-        assert calls == [{"playback_position": 1.5, "interrupted": False}]
-        calls.clear()
+        def expect(payload: str, expected: dict) -> None:
+            calls.clear()
+            assert finished(payload) == "ok"
+            assert calls == [expected]
 
-        assert finished('{"playback_position": NaN, "interrupted": false}') == "reject"
-        assert finished('{"playback_position": Infinity, "interrupted": false}') == "reject"
-        assert finished(_json.dumps({"playback_position": -1.0, "interrupted": False})) == "reject"
-        assert finished(_json.dumps({"playback_position": 99.0, "interrupted": False})) == "reject"
-        assert finished(_json.dumps({"playback_position": 1.0, "interrupted": "yes"})) == "reject"
-        assert finished(_json.dumps({"playback_position": 1.0, "interrupted": 1})) == "reject"
-        assert finished("not json") == "reject"
-        assert finished(_json.dumps([1.5, False])) == "reject"
-        assert finished(
+        expect(
             _json.dumps({"playback_position": 1.5, "interrupted": False}),
-            caller="someone-else",
-        ) == "reject"
-        assert calls == []
+            {"playback_position": 1.5, "interrupted": False},
+        )
+        expect(
+            '{"playback_position": NaN, "interrupted": false}',
+            {"playback_position": 2.0, "interrupted": False},
+        )
+        expect(
+            '{"playback_position": Infinity, "interrupted": false}',
+            {"playback_position": 2.0, "interrupted": False},
+        )
+        expect(
+            _json.dumps({"playback_position": -1.0, "interrupted": False}),
+            {"playback_position": 0.0, "interrupted": False},
+        )
+        # The wedge case: a position beyond the pushed duration must
+        # still finish the segment, clamped, never strand it pending.
+        expect(
+            _json.dumps({"playback_position": 99.0, "interrupted": False}),
+            {"playback_position": 2.0, "interrupted": False},
+        )
+        expect(
+            _json.dumps({"playback_position": 1.0, "interrupted": "yes"}),
+            {"playback_position": 1.0, "interrupted": True},
+        )
+        expect(
+            _json.dumps({"playback_position": 1.0, "interrupted": 1}),
+            {"playback_position": 1.0, "interrupted": True},
+        )
+        expect("not json", {"playback_position": 2.0, "interrupted": True})
+        expect(_json.dumps([1.5, False]), {"playback_position": 2.0, "interrupted": True})
+        expect(
+            _json.dumps({"playback_position": 2.04, "interrupted": True}),
+            {"playback_position": 2.0, "interrupted": True},
+        )
 
-        assert finished(_json.dumps({"playback_position": 2.04, "interrupted": True})) == "ok"
-        assert calls == [{"playback_position": 2.0, "interrupted": True}]
+        calls.clear()
+        assert (
+            finished(
+                _json.dumps({"playback_position": 1.5, "interrupted": False}),
+                caller="someone-else",
+            )
+            == "reject"
+        )
+        assert calls == []
 
     asyncio.run(scenario())
 
