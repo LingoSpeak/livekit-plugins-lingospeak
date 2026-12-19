@@ -1888,6 +1888,8 @@ class LingospeakVideoGenerator(
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                     self._tap.video(_paired, idle=True, segment_seq=None)
+                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                    self._tap.audio(_paired, segment_seq=None)
                                 yield _paired
                         if stop:
                             return
@@ -1914,6 +1916,8 @@ class LingospeakVideoGenerator(
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                     self._tap.video(_paired, idle=True, segment_seq=None)
+                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                    self._tap.audio(_paired, segment_seq=None)
                                 yield _paired
                         if stop:
                             return
@@ -1977,6 +1981,8 @@ class LingospeakVideoGenerator(
                                 for _paired in item if isinstance(item, tuple) else (item,):
                                     if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                         self._tap.video(_paired, idle=True, segment_seq=None)
+                                    if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                        self._tap.audio(_paired, segment_seq=None)
                                     yield _paired
                             if stop:
                                 return
