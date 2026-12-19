@@ -1675,11 +1675,10 @@ class LingospeakVideoGenerator(
                 if (
                     segment is not None
                     and segment is self._producer_segment
-                    and not segment.started
                     and not segment.end_pending
                     and not self._queue
                     and not self._pending
-                    and self._cached_idle_fresh()
+                    and self._last_yielded_frame is not None
                 ):
                     # The first speech frames draw behind the playout
                     # buffer inside one poke; awaiting that poke inline
@@ -1687,11 +1686,20 @@ class LingospeakVideoGenerator(
                     # the first visible speech frame and 343 ms at the
                     # first frame after an interrupt on dev, issue 260).
                     # Draw in the background like the steady-state top-up
-                    # and keep presenting the last rest picture paced
-                    # until the poke queues real frames. No segment audio
-                    # is owed yet, so the repeats cannot desync lip sync,
-                    # and the segment has not started, so no playback
-                    # event or heard count is charged to them.
+                    # and keep presenting the last yielded picture paced
+                    # until the poke queues real frames. The repeats
+                    # carry no audio, and no segment audio is yielded
+                    # while the queue is empty, so audio and video pause
+                    # together and capture-time sync is preserved; no
+                    # playback event or heard count is charged to them.
+                    # This cover applies mid-segment too, not only before
+                    # the first frame: awaiting the poke inline there
+                    # queued a second pump behind the already-running
+                    # top-up poke on the single engine executor, which
+                    # stalled capture for the poke's whole draw (300-850 ms
+                    # behind-schedule lines on prod, 2026-12-18 sweep).
+                    # A poke that lands empty still falls through to the
+                    # segment-end checks and idle path below.
                     self._start_topup_poke()
                     task = self._topup_task
                     if task is not None and await self._wait_poke_lands(task):
@@ -1718,7 +1726,7 @@ class LingospeakVideoGenerator(
                                 time.monotonic(),
                                 segment.seq,
                             )
-                        yield self._repeat_frame()
+                        yield self._repeat_frame(self._last_yielded_frame)
                         continue
                 pumped = await self._pump_pending(reset_idle=True)
                 if pumped is not False:
@@ -2280,18 +2288,6 @@ class LingospeakVideoGenerator(
         except Exception:  # noqa: BLE001 - landed-with-error still counts
             return True
         return True
-
-    def _cached_idle_fresh(self) -> bool:
-        """True when a rest picture was yielded within the last second.
-
-        Repeats must show a current rest pose, never a stale one from an
-        earlier idle stretch; when the cache is older the caller draws a
-        real frame instead.
-        """
-        return (
-            self._cached_idle_frame is not None
-            and time.monotonic() - self._cached_idle_time < 1.0
-        )
 
     def _repeat_frame(
         self, cached: tuple[bytes, int, int] | None = None

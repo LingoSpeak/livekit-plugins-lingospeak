@@ -45,7 +45,10 @@ def _frame(tag, *, speech=False, idle=False, ends=False):
 class SlowTransitionEngine:
     """Helper-shaped fake: slow first draws of a reply, slow first closing poke."""
 
-    def __init__(self):
+    def __init__(self, *, slow_mid: bool = False):
+        # slow_mid draws stay slow after the first frames of the reply
+        # have presented (segment started), the mid-segment poke shape.
+        self._slow_mid = slow_mid
         self.helper_version = "0.2.42"
         self.broken = False
         self._fed = 0
@@ -91,7 +94,9 @@ class SlowTransitionEngine:
         while not frames:
             if not self._drawable():
                 break
-            slow = self._reply_index == 0 and self._drawn < PLAYOUT
+            slow = self._reply_index == 0 and (
+                self._drawn < PLAYOUT or self._slow_mid
+            )
             time.sleep(SLOW_DRAW if slow else 0.005)
             index = self._drawn
             self._drawn += 1
@@ -120,8 +125,9 @@ def _tone(seconds):
     )
 
 
-async def _run_scenario():
-    engine = SlowTransitionEngine()
+async def _run_scenario(engine=None):
+    if engine is None:
+        engine = SlowTransitionEngine()
     config = LingospeakAvatarConfig(
         avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
     )
@@ -182,6 +188,27 @@ def test_first_speech_frames_do_not_stall_capture():
     gap = _max_gap(video_times, marks["push1"], marks["push1"] + 3.0)
     assert gap < 0.2, f"first-speech transition gap {gap:.3f}s"
     assert audio_count > 0
+
+
+def test_midsegment_slow_poke_does_not_stall_capture():
+    # Every draw of the first reply is slow, including the ones after
+    # the segment has started presenting. Awaiting the poke inline in
+    # that state queued a second pump behind the running top-up poke
+    # on the single executor and left a ~0.7 s hole in the yields
+    # (300-850 ms behind-schedule lines on prod, 2026-12-18 sweep);
+    # the producer branch must keep presenting paced repeats until
+    # the background poke queues real frames.
+    video_times, video_tags, audio_count, marks = asyncio.run(
+        _run_scenario(SlowTransitionEngine(slow_mid=True))
+    )
+    gap = _max_gap(video_times, marks["push1"] + 1.5, marks["push1"] + 3.5)
+    assert gap < 0.2, f"mid-segment slow-poke gap {gap:.3f}s"
+    assert audio_count > 0
+    presented_speech = {
+        tag for t, tag in zip(video_times, video_tags)
+        if marks["push1"] + 1.5 <= t <= marks["push1"] + 3.5 and tag >= 12
+    }
+    assert presented_speech, "no real speech frames presented in window"
 
 
 def test_interrupt_closing_frames_do_not_stall_capture():
