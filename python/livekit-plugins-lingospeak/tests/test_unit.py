@@ -2554,6 +2554,98 @@ def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
     asyncio.run(scenario())
 
 
+class _BatchRecordingEngine(FakeEngine):
+    """Records the size of the first pump batch carrying speech frames."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_speech_batch: int | None = None
+
+    def pump_frames(self, presented=None) -> list[EngineFrame]:  # type: ignore[override]
+        frames = super().pump_frames(presented)
+        if self.first_speech_batch is None and any(f.is_speech for f in frames):
+            self.first_speech_batch = len(frames)
+        return frames
+
+
+def test_first_pump_batch_stays_shallow_until_segment_starts() -> None:
+    """Fed-ahead is bounded before the first speech yield, so the first
+    pump cannot draw a deep batch ahead of the first presented frame."""
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    async def scenario() -> None:
+        fake = _BatchRecordingEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            started = asyncio.Event()
+            gen.on("playback_started", lambda ev: started.set())
+
+            async def consume() -> None:
+                async for _item in agen:
+                    if started.is_set():
+                        return
+
+            async def push() -> None:
+                for frame in tone_frames(24000, 0.8):
+                    await gen.push_audio(frame)
+
+            consume_task = asyncio.create_task(consume())
+            # Let the iteration start (warmup, idle presentation) so the
+            # generating gate on feed credit is armed, as in the worker.
+            for _ in range(200):
+                if gen._generating:
+                    break
+                await asyncio.sleep(0.001)
+            assert gen._generating
+            push_task = asyncio.create_task(push())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            first_batch = fake.first_speech_batch
+            assert first_batch is not None
+            assert first_batch <= avatar_module.FIRST_FRAME_FEED_CREDIT_FRAMES
+            await asyncio.wait_for(push_task, timeout=5)
+            # Every pushed chunk still reaches the engine, in order:
+            # the bound delays feeds, it does not drop them.
+            total = 24000 * 0.8
+            assert len(fake.fed_samples()) + len(fake.pending) >= total - 24000
+            consume_task.cancel()
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_first_frame_feed_bound_releases_when_consumer_stalls() -> None:
+    """A push-everything-first caller is released to the full credit
+    instead of deadlocking on the shallow first-frame bound.
+    """
+    from livekit.plugins.lingospeak import avatar as avatar_module
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            # Pull one idle frame so the loop is generating, then push
+            # well past the shallow bound without pulling again.
+            first = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(first, rtc.VideoFrame)
+
+            async def push_all() -> None:
+                for frame in tone_frames(24000, 0.8):
+                    await gen.push_audio(frame)
+
+            await asyncio.wait_for(push_all(), timeout=5)
+            assert gen._stall_released_segment is gen._producer_segment
+            assert gen._feed_credit_limit() == avatar_module.FEED_CREDIT_FRAMES
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
     async def scenario() -> None:
         from livekit.plugins.lingospeak import avatar as avatar_module

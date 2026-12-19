@@ -229,6 +229,15 @@ POKE_TOPUP_FRAMES = 25
 # mirror with an older helper self-corrects within
 # MIDSEGMENT_PUMP_WAIT_MAX_FRAMES pace intervals.
 ENGINE_LOOKAHEAD_FRAMES = 4
+# Fed-ahead bound until a segment's first speech frame has yielded. A
+# pump returns every drawable frame, so with the full credit already
+# fed the first pump draws a deep batch before any frame releases and
+# the first presented frame waits for the whole batch (measured: a
+# 16-frame first batch locally). Holding fed-ahead to the engine
+# look-ahead plus one chunk until the segment starts caps that first
+# batch at a frame or two; the engine sees the identical sample
+# sequence, only the release timing moves.
+FIRST_FRAME_FEED_CREDIT_FRAMES = ENGINE_LOOKAHEAD_FRAMES + 1
 # Bounded producer-branch wait/retry while fed-ahead frames are merely in
 # flight (see the producer branch in `_generate_loop`): at most this many
 # pace intervals with no yield, under the 5-identical-pair frozen floor
@@ -998,6 +1007,8 @@ class LingospeakVideoGenerator(
         self._credit_yielded = 0
         self._credit_event: asyncio.Event | None = None
         self._generating = False
+        self._loop_turns = 0
+        self._stall_released_segment: _SegmentState | None = None
         self.stats = {
             "frames_yielded": 0,
             "frames_dropped": 0,
@@ -1376,7 +1387,7 @@ class LingospeakVideoGenerator(
         self._inbuf.extend(samples)
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
         while len(self._inbuf) >= chunk:
-            if self._generating and self._fed_ahead() >= FEED_CREDIT_FRAMES:
+            if self._generating and self._fed_ahead() >= self._feed_credit_limit():
                 await self._wait_feed_credit(chunk)
                 if self._closed or len(self._inbuf) < chunk:
                     return
@@ -1405,6 +1416,29 @@ class LingospeakVideoGenerator(
         """Fed 40 ms chunks whose frames the iterator has not yielded yet."""
         return max(0, self._fed_chunks - self._credit_yielded)
 
+    def _feed_credit_limit(self) -> int:
+        """The fed-ahead bound for the current producer segment.
+
+        Until the segment's first speech frame has yielded the bound
+        is `FIRST_FRAME_FEED_CREDIT_FRAMES`, so the first pump batch
+        stays shallow (see the constant); afterwards the full
+        `FEED_CREDIT_FRAMES` bound applies. A segment whose feed wait
+        stalled with the loop not turning (a consumer that pushes
+        everything before pulling anything) is released to the full
+        bound by `_wait_feed_credit`, so the shallow bound can never
+        deadlock such a caller.
+        """
+        producer = self._producer_segment
+        if (
+            producer is not None
+            and producer is not self._stall_released_segment
+            and not producer.started
+            and not producer.flushed
+            and not producer.end_pending
+        ):
+            return FIRST_FRAME_FEED_CREDIT_FRAMES
+        return FEED_CREDIT_FRAMES
+
     def _release_feed_credit(self) -> None:
         event = self._credit_event
         if event is not None:
@@ -1424,23 +1458,36 @@ class LingospeakVideoGenerator(
         if self._credit_event is None:
             self._credit_event = asyncio.Event()
         event = self._credit_event
+        turns_at_wait = self._loop_turns
         while (
             not self._closed
             and self._generating
             and len(self._inbuf) >= chunk
-            and self._fed_ahead() >= FEED_CREDIT_FRAMES
+            and self._fed_ahead() >= self._feed_credit_limit()
         ):
             event.clear()
             if (
                 self._closed
                 or not self._generating
-                or self._fed_ahead() < FEED_CREDIT_FRAMES
+                or self._fed_ahead() < self._feed_credit_limit()
             ):
                 break
             try:
                 await asyncio.wait_for(event.wait(), timeout=0.25)
             except TimeoutError:
-                pass
+                if self._loop_turns == turns_at_wait and (
+                    self._feed_credit_limit() < FEED_CREDIT_FRAMES
+                ):
+                    # The loop did not turn at all during the recheck:
+                    # nobody is pulling frames (a push-everything-first
+                    # caller), so yields will never release this wait.
+                    # Release this segment to the full bound instead of
+                    # deadlocking; a continuously pulled loop (the
+                    # runner) turns every pace interval and never
+                    # trips this.
+                    self._stall_released_segment = self._producer_segment
+                    break
+                turns_at_wait = self._loop_turns
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
@@ -1714,6 +1761,7 @@ class LingospeakVideoGenerator(
                     self._queue_pumped(frames)
         idle_failures = 0
         while not self._closed:
+            self._loop_turns += 1
             self._top_up_queue()
             segment = self._yield_segment()
             if (
