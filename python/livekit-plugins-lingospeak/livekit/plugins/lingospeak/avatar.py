@@ -1815,6 +1815,18 @@ class LingospeakVideoGenerator(
                     if self._tap is not None:
                         self._tap.audio(audio, segment_seq=segment.seq)
                     yield audio
+                elif segment.started and not segment.end_pending:
+                    # An idle-fallback frame yielded mid-segment carries
+                    # no audio; without a paired silence frame it
+                    # advances only the video track's cumulative time
+                    # and shifts every later paired mouth shape late
+                    # by one frame period (see `_repeat_frame_paced`).
+                    silence = self._silence_frame()
+                    self.stats["audio_frames_yielded"] += 1
+                    self.stats["audio_samples_yielded"] += silence.samples_per_channel
+                    if self._tap is not None:
+                        self._tap.audio(silence, segment_seq=segment.seq)
+                    yield silence
                 video_frame = self._to_video_frame(frame)
                 if self._tap is not None:
                     self._tap.video(
@@ -1845,11 +1857,14 @@ class LingospeakVideoGenerator(
                     # first frame after an interrupt on dev, issue 260).
                     # Draw in the background like the steady-state top-up
                     # and keep presenting the last yielded picture paced
-                    # until the poke queues real frames. The repeats
-                    # carry no audio, and no segment audio is yielded
-                    # while the queue is empty, so audio and video pause
-                    # together and capture-time sync is preserved; no
-                    # playback event or heard count is charged to them.
+                    # until the poke queues real frames. Each repeat is
+                    # paired with a silence frame (see
+                    # `_repeat_frame_paced`): repeat-only yields would
+                    # advance the video track's cumulative capture time
+                    # while the audio track's pauses and shift every
+                    # later paired mouth shape late by the wait. No
+                    # playback event or heard count is charged to the
+                    # repeats themselves.
                     # This cover applies mid-segment too, not only before
                     # the first frame: awaiting the poke inline there
                     # queued a second pump behind the already-running
@@ -1867,11 +1882,13 @@ class LingospeakVideoGenerator(
                         stop, item = await self._repeat_frame_paced(
                             self._last_yielded_frame,
                             f"repeat-speech-start seg={segment.seq}",
+                            pair_silence=True,
                         )
                         if item is not None:
-                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
-                                self._tap.video(item, idle=True, segment_seq=None)
-                            yield item
+                            for _paired in item if isinstance(item, tuple) else (item,):
+                                if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                    self._tap.video(_paired, idle=True, segment_seq=None)
+                                yield _paired
                         if stop:
                             return
                         continue
@@ -1889,12 +1906,15 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(pump_task):
                             break
                         stop, item = await self._repeat_frame_paced(
-                            self._last_yielded_frame, "repeat-pump-wait"
+                            self._last_yielded_frame,
+                            "repeat-pump-wait",
+                            pair_silence=True,
                         )
                         if item is not None:
-                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
-                                self._tap.video(item, idle=True, segment_seq=None)
-                            yield item
+                            for _paired in item if isinstance(item, tuple) else (item,):
+                                if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                    self._tap.video(_paired, idle=True, segment_seq=None)
+                                yield _paired
                         if stop:
                             return
                     pumped = await pump_task
@@ -1949,12 +1969,15 @@ class LingospeakVideoGenerator(
                             if await self._wait_poke_lands(idle_task):
                                 break
                             stop, item = await self._repeat_frame_paced(
-                                self._last_yielded_frame, "repeat-idle-draw"
+                                self._last_yielded_frame,
+                                "repeat-idle-draw",
+                                pair_silence=True,
                             )
                             if item is not None:
-                                if self._tap is not None and isinstance(item, rtc.VideoFrame):
-                                    self._tap.video(item, idle=True, segment_seq=None)
-                                yield item
+                                for _paired in item if isinstance(item, tuple) else (item,):
+                                    if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                        self._tap.video(_paired, idle=True, segment_seq=None)
+                                    yield _paired
                             if stop:
                                 return
                         idle = await idle_task
@@ -2530,16 +2553,35 @@ class LingospeakVideoGenerator(
             return True
         return True
 
-    async def _repeat_frame_paced(self, cached, kind: str):
+    def _silence_frame(self) -> rtc.AudioFrame:
+        """One frame period of silence at the published audio rate."""
+        rate = self._config.audio_rate
+        channels = self._config.audio_channels or 1
+        fps = self._config.fps
+        spc = max(1, round(rate / fps)) if fps and fps > 0 else int(rate * FRAME_SECONDS)
+        frame = rtc.AudioFrame(bytes(2 * channels * spc), rate, channels, spc)
+        setattr(frame, "_lingospeak_silence", True)
+        return frame
+
+    async def _repeat_frame_paced(self, cached, kind: str, *, pair_silence: bool = False):
         """Paces one repeat of `cached` while an engine draw runs.
 
         Returns `(lease_stopped, item)`: item is the repeat VideoFrame,
-        or the interrupted AudioSegmentEnd (or None) when the hosted
-        lease stopped the generator mid-repeat, in which case the
-        caller yields the item if present and returns. Repeats carry
-        no audio and charge no playback or heard counts; metering
+        a `(silence, repeat)` tuple when `pair_silence` is set, or the
+        interrupted AudioSegmentEnd (or None) when the hosted lease
+        stopped the generator mid-repeat, in which case the caller
+        yields the item if present and returns. Repeats carry no
+        speech audio and charge no playback or heard counts; metering
         records them as idle frames, like every other repeat site.
         Callers guard on a picture existing to repeat.
+
+        `pair_silence` is set once a segment has started presenting:
+        repeat-only yields advance the video track's cumulative
+        capture time while the audio track's pauses, so every repeat
+        mid-segment permanently shifts the segment's presented mouth
+        later than its paired audio by one frame period. Pairing one
+        silence frame per repeat keeps both tracks' cumulative times
+        advancing together through the draw wait.
         """
         await self._pace()
         self.stats["idle_frames"] += 1
@@ -2557,7 +2599,13 @@ class LingospeakVideoGenerator(
                 time.monotonic(),
                 kind,
             )
-        return False, self._repeat_frame(cached)
+        repeat = self._repeat_frame(cached)
+        if pair_silence:
+            silence = self._silence_frame()
+            self.stats["audio_frames_yielded"] += 1
+            self.stats["audio_samples_yielded"] += silence.samples_per_channel
+            return False, (silence, repeat)
+        return False, repeat
 
     def _repeat_frame(
         self, cached: tuple[bytes, int, int] | None = None
