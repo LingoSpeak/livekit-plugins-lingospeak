@@ -16,3 +16,10 @@ See [README.md](README.md) for the product description.
 This repository uses no GitHub Actions. Before pushing or merging, run
 the Python unit suite and the Node checks in README.md "Checks (run
 locally)" and RELEASE.md (Python 3.12 + uv; Node >= 22 + npm).
+
+## Offline quality gate (avatar-path PRs)
+
+Every PR touching the avatar path must attach a passing
+`lingospeak-eval gate offline --repo plugins --repo-root . --candidate-ref HEAD --baseline-ref origin/main`
+verdict. Reviewers: do not approve an avatar-path PR without it, and
+never accept a loosened band as a fix.

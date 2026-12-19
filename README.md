@@ -65,3 +65,20 @@ need a companion renderer program or avatar package likewise skip
 when their environment variables are unset. The manual live script
 `tests/live_integration.py` is not collected by pytest and is not
 part of the gate; see the Python package README.
+
+## Avatar-path changes: run the offline quality gate
+
+Before opening a PR that touches the avatar path, run the offline
+quality gate from this repo checkout (or pass `--repo-root` for this
+repo when running it from elsewhere):
+
+    lingospeak-eval gate offline --repo plugins --repo-root . --candidate-ref HEAD --baseline-ref origin/main
+
+It renders the standard corpus clip through this component at both
+refs, scores both with the defect metrics, and fails when any metric
+is worse beyond its band, any required arm is blocked, or the
+reply-end ghosting detector regresses. Attach the verdict line to the
+PR; reviewers must check it. Environment: LINGOSPEAK_AVATAR_CORPUS,
+LINGOSPEAK_FACE_LANDMARKER_MODEL, LINGOSPEAK_AVATAR_PACKAGE,
+LINGOSPEAK_AVATAR_ENCODER_RESOURCE, plus the eval syncnet and gate
+extras (see the eval README).
