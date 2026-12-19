@@ -53,6 +53,13 @@ def test_bitrate_invalid_raises(monkeypatch, raw):
         _video_encoding_from_env(25.0)
 
 
+@pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "-inf", "Infinity"])
+def test_bitrate_nonfinite_raises(monkeypatch, raw):
+    monkeypatch.setenv(BITRATE_VAR, raw)
+    with pytest.raises(ValueError, match="LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE"):
+        _video_encoding_from_env(25.0)
+
+
 def test_framerate_override(monkeypatch):
     monkeypatch.setenv(FRAMERATE_VAR, "25")
     assert _video_encoding_from_env(60.0).max_framerate == 25.0
@@ -60,6 +67,13 @@ def test_framerate_override(monkeypatch):
 
 @pytest.mark.parametrize("raw", ["soon", "0", "-25"])
 def test_framerate_invalid_raises(monkeypatch, raw):
+    monkeypatch.setenv(FRAMERATE_VAR, raw)
+    with pytest.raises(ValueError, match="LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE"):
+        _video_encoding_from_env(25.0)
+
+
+@pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "-inf", "Infinity"])
+def test_framerate_nonfinite_raises(monkeypatch, raw):
     monkeypatch.setenv(FRAMERATE_VAR, raw)
     with pytest.raises(ValueError, match="LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE"):
         _video_encoding_from_env(25.0)
@@ -86,5 +100,7 @@ def test_preference_names(monkeypatch, raw, expected):
 
 def test_preference_unknown_raises(monkeypatch):
     monkeypatch.setenv(PREFERENCE_VAR, "quality-first")
-    with pytest.raises(ValueError, match="degradation preference"):
+    with pytest.raises(
+        ValueError, match="LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE"
+    ):
         _video_degradation_preference_from_env()
