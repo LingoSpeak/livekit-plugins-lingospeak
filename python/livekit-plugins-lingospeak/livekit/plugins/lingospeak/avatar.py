@@ -475,23 +475,39 @@ def _start_generator_creation(
     Only the generator is created in the thread: its construction
     creates the subprocess engine and blocks until the helper reports
     ready (package and encoder load), and that part is thread-safe.
-    Receiver construction, RPC registration, and runner assembly touch
-    the room and the event loop, so they stay on the caller after the
-    connect (see `_make_runner(..., generator=...)`). A supplied
-    engine needs no creation wait, so the caller builds the generator
-    itself. Returns the task, or None. On failure the caller discards
-    any generator the thread did create before re-raising (see
-    `_discard_generator_task`)."""
-    if engine is not None:
-        return None
-    return asyncio.create_task(
-        asyncio.to_thread(
-            LingospeakVideoGenerator,
+    The thread then runs the first pump batch itself, which loads and
+    warms the models: that cold cost used to land at the first
+    iteration, after the connect, so starting it here overlaps it with
+    the connect instead. Receiver construction, RPC registration, and
+    runner assembly touch the room and the event loop, so they stay on
+    the caller after the connect (see `_make_runner(..., generator=...)`).
+    A supplied engine needs no creation wait, so the caller builds the
+    generator itself. Returns the task, or None. On failure the caller
+    discards any generator the thread did create before re-raising
+    (see `_discard_generator_task`)."""
+
+    def _create_and_warm() -> LingospeakVideoGenerator:
+        generator = LingospeakVideoGenerator(
             config,
             engine=None,
             on_engine_fatal=on_engine_fatal,
         )
-    )
+        # No audio can arrive before the runner starts (the receiver is
+        # assembled after the connect), so this pump only loads and warms
+        # the models; frames are not expected, but any drawn are handed
+        # to the iteration warm-up instead of dropped, and a failure is
+        # replayed through its handling there.
+        try:
+            frames = generator._engine.pump_frames()
+        except EngineError as exc:
+            generator._pre_warm_error = exc
+        else:
+            generator._pre_warm_frames = list(frames)
+        return generator
+
+    if engine is not None:
+        return None
+    return asyncio.create_task(asyncio.to_thread(_create_and_warm))
 
 
 async def _discard_generator_task(task: asyncio.Task | None) -> None:
@@ -1038,6 +1054,10 @@ class LingospeakVideoGenerator(
         self._yield_log_count = 0
         self._yield_log_suppressed = 0
         self._warmed = False
+        # Set by the creation thread when it pre-warmed the engine (see
+        # `_start_generator_creation`); None on the synchronous path.
+        self._pre_warm_frames: list | None = None
+        self._pre_warm_error: EngineError | None = None
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
@@ -1627,8 +1647,17 @@ class LingospeakVideoGenerator(
         `(frames, idle_or_None)`; a pump failure propagates as
         EngineError for the loop's warmup handling, an idle failure is
         counted there and the pump frames still warm the loop.
+
+        A creation-thread pre-warm (see `_start_generator_creation`) may
+        already have run the pump batch off-loop while the room connected;
+        its frames (or failure) are replayed here instead of pumping again.
         """
-        frames = await self._run_engine(self._engine.pump_frames)
+        if self._pre_warm_error is not None:
+            raise self._pre_warm_error
+        if self._pre_warm_frames is not None:
+            frames = self._pre_warm_frames
+        else:
+            frames = await self._run_engine(self._engine.pump_frames)
         idle = None
         try:
             idle = await self._run_engine(

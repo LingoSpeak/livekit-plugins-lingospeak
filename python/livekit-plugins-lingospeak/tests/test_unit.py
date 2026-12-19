@@ -1721,6 +1721,37 @@ def test_warmup_frames_after_interrupt_are_not_enqueued() -> None:
     asyncio.run(scenario())
 
 
+def test_creation_thread_prewarm_frames_skip_the_first_pump() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            warm_frame = fake._frame(array("f", [0.3] * 640), ends=False)
+            gen._pre_warm_frames = [warm_frame]
+            frames, _idle = await gen._warmup()
+            assert frames == [warm_frame]
+            assert fake.pump_presented == []
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_creation_thread_prewarm_error_replays_through_warmup() -> None:
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        try:
+            gen._pre_warm_error = EngineError("helper died")
+            with pytest.raises(EngineError, match="helper died"):
+                await gen._warmup()
+            assert fake.pump_presented == []
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 class GatedPumpEngine(FakeEngine):
     """Pump returns nothing until released, then the normal frames."""
 
