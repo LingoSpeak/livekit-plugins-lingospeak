@@ -184,6 +184,7 @@ from .metering import (
     LeaseGuard,
     MeteringSession,
 )
+from ._frame_tap import FrameTap, frame_tap_dir_from_env
 from ._resample import Resampler, float_to_int16_bytes, int16_to_float
 
 if TYPE_CHECKING:
@@ -879,6 +880,7 @@ class LingospeakVideoGenerator(
         engine: Engine | None = None,
         metering: MeteringSession | None = None,
         on_engine_fatal: Callable[[], None] | None = None,
+        frame_tap_dir: str | Path | None = None,
     ) -> None:
         """Starts the generator for `config`.
 
@@ -898,6 +900,13 @@ class LingospeakVideoGenerator(
             config.validate_hosted_start()
             self.metering = config.create_metering_session()
         self._engine = engine if engine is not None else config.create_engine()
+        # Dev-only frame tap (P1 capture): off unless explicitly given a
+        # directory or LSW_DEBUG_FRAME_TAP_DIR is set. See _frame_tap.py.
+        tap_root = frame_tap_dir if frame_tap_dir is not None else frame_tap_dir_from_env()
+        self._tap: FrameTap | None = None
+        if tap_root:
+            tap = FrameTap(tap_root)
+            self._tap = tap if tap.enabled else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
         self._on_engine_fatal = on_engine_fatal
         self._consecutive_engine_errors = 0
@@ -968,6 +977,11 @@ class LingospeakVideoGenerator(
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
+
+    @property
+    def frame_tap_dir(self) -> Path | None:
+        """The dev frame-tap subfolder for this generator, or None when off."""
+        return self._tap.dir if self._tap is not None else None
 
     @property
     def current_state(self) -> AvatarState:
@@ -1505,6 +1519,8 @@ class LingospeakVideoGenerator(
         self._queue.clear()
         self._pending.clear()
         self._release_feed_credit()
+        if self._tap is not None:
+            self._tap.close()
         try:
             if self.metering is not None:
                 try:
@@ -1524,10 +1540,28 @@ class LingospeakVideoGenerator(
         """Iterates published frames and segment ends (see the class docstring)."""
         return self._generate()
 
+    def _tap_item(self, item) -> None:
+        """Copies one item handed to the publisher into the frame tap.
+
+        Runs at the single yield choke point, so speech, idle, paced-repeat
+        and closing frames are all captured exactly once, in yield order.
+        Segment attribution is the current yield segment at handoff; the
+        idle flag is not known at this point and is recorded as null.
+        """
+        assert self._tap is not None
+        segment = self._yield_segment()
+        segment_seq = segment.seq if segment is not None else None
+        if isinstance(item, rtc.VideoFrame):
+            self._tap.video(item, idle=None, segment_seq=segment_seq)
+        elif isinstance(item, rtc.AudioFrame):
+            self._tap.audio(item, segment_seq=segment_seq)
+
     async def _generate(self):
         self._generating = True
         try:
             async for item in self._generate_loop():
+                if self._tap is not None:
+                    self._tap_item(item)
                 yield item
         finally:
             # No top-up cancellation here: this finally also runs when an
