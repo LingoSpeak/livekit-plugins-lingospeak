@@ -153,7 +153,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, TypeAlias, overload
 
 from livekit import rtc
 from livekit.agents.voice.avatar import (
@@ -1629,7 +1629,7 @@ class LingospeakVideoGenerator(
         """Iterates published frames and segment ends (see the class docstring)."""
         return self._generate()
 
-    async def _generate(self):
+    async def _generate(self) -> AsyncIterator[rtc.VideoFrame | rtc.AudioFrame | AudioSegmentEnd]:
         self._generating = True
         try:
             async for item in self._generate_loop():
@@ -1676,7 +1676,7 @@ class LingospeakVideoGenerator(
             log.debug("lingospeak warmup idle draw failed: %s", exc)
         return frames, idle
 
-    async def _generate_loop(self):
+    async def _generate_loop(self) -> AsyncIterator[rtc.VideoFrame | rtc.AudioFrame | AudioSegmentEnd]:
         if self.metering is not None and self.metering.enabled:
             await self.metering.start()
             if not self.metering.guard.check():
@@ -2361,7 +2361,7 @@ class LingospeakVideoGenerator(
 
         self._topup_task = asyncio.ensure_future(_topup())
 
-    async def _drain_closing_frames(self):
+    async def _drain_closing_frames(self) -> AsyncIterator[rtc.VideoFrame]:
         """Yields the engine's post-interrupt closing frames as video-only frames.
 
         The helper answers an interrupt with closing frames: its last
@@ -2619,7 +2619,19 @@ class LingospeakVideoGenerator(
         setattr(frame, "_lingospeak_silence", True)
         return frame
 
-    async def _repeat_frame_paced(self, cached, kind: str, *, pair_silence: bool = False):
+    @overload
+    async def _repeat_frame_paced(
+        self, cached, kind: str, *, pair_silence: Literal[True]
+    ) -> tuple[bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None]: ...
+
+    @overload
+    async def _repeat_frame_paced(
+        self, cached, kind: str, *, pair_silence: Literal[False] = ...
+    ) -> tuple[bool, rtc.VideoFrame | AudioSegmentEnd | None]: ...
+
+    async def _repeat_frame_paced(
+        self, cached, kind: str, *, pair_silence: bool = False
+    ) -> tuple[bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None]:
         """Paces one repeat of `cached` while an engine draw runs.
 
         Returns `(lease_stopped, item)`: item is the repeat VideoFrame,

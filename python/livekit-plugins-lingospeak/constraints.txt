@@ -83,7 +83,7 @@ livekit==1.2.1
     # via
     #   livekit-plugins-lingospeak (pyproject.toml)
     #   livekit-agents
-livekit-agents==1.9.2
+livekit-agents==1.9.6
     # via livekit-plugins-lingospeak (pyproject.toml)
 livekit-api==2.0.1
     # via livekit-agents
@@ -208,6 +208,7 @@ types-protobuf==7.35.1.20261215
     #   livekit-protocol
 typing-extensions==4.16.0
     # via
+    #   anyio
     #   grpcio
     #   livekit-agents
     #   openai

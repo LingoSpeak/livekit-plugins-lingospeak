@@ -39,6 +39,7 @@ import threading
 import time
 import zlib
 from pathlib import Path
+from typing import Any
 
 from livekit import rtc
 
@@ -75,7 +76,11 @@ def frame_tap_max_bytes_from_env() -> int:
 
 def _frame_type_name(value) -> str:
     try:
-        return rtc.VideoBufferType(value).name
+        # The rtc stub types VideoBufferType as a plain class, so route the
+        # construction through Any; at runtime it is an enum whose member
+        # for `value` carries the name.
+        buffer_type: Any = rtc.VideoBufferType
+        return str(buffer_type(value).name)
     except Exception:
         return str(value)
 

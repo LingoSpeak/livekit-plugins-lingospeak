@@ -1,6 +1,6 @@
 {
   "name": "@lingospeak/livekit-plugin-lingospeak",
-  "version": "0.2.20",
+  "version": "0.2.21",
   "description": "LingoSpeak avatar plugin for LiveKit Agents (Node) - send speech audio in, get a lip-synced talking avatar participant out.",
   "license": "MIT",
   "author": "SHi-ON",
@@ -32,7 +32,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@livekit/agents": "1.11.0",
+    "@livekit/agents": "1.12.1",
     "@livekit/rtc-node": "1.2.4"
   },
   "devDependencies": {
