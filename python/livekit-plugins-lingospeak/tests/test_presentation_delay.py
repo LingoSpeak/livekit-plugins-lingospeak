@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from array import array
 from collections import deque
+from types import SimpleNamespace
 
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
@@ -525,6 +526,83 @@ def test_presented_fade_completes_before_rest_after_interrupt() -> None:
         # or dropped between the speech frame and rest.
         assert presented[fade_at - 1] < 200
         assert presented[fade_at + 5] == 255
+
+    asyncio.run(scenario())
+
+
+def test_runner_clear_names_last_pushed_serial_not_last_yielded() -> None:
+    """A runner clear names the last serial pushed to the synchronizer.
+
+    The generator has already yielded frames the runner still holds (and
+    one more is blocked inside its synchronizer push) when the clear
+    lands: the held and blocked frames are dropped unseen, so the
+    anchored interrupt must close from the last pushed picture — what
+    the viewer last saw — not the last yielded one.
+    """
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.19"
+        fake.closing_frames = _closing_frames(5)
+        gen = make_generator(fake)
+        sync = _CapturingSynchronizer()
+        runner = _presented_runner(gen, sync)
+        forward = asyncio.create_task(runner._forward_video())
+        try:
+            for frame in tone_frames(24000, 1.0):
+                await gen.push_audio(frame)
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3
+            )
+            sync.capture_pending()
+            sync.arm_push_gate()
+            await _wait_until(lambda: sync.blocked_pushes >= 1)
+            pushed_serials = [
+                getattr(frame, "_lingospeak_serial", None)
+                for frame in sync.pushed
+                if isinstance(frame, rtc.VideoFrame)
+            ]
+            runner._on_clear_buffer()
+            await _wait_for_engine_interrupt(fake)
+            sync.release_push_gate()
+            assert pushed_serials[-1] is not None, "pushed frames carry serials"
+            assert fake.interrupt_presented[-1] == pushed_serials[-1]
+            assert gen._last_yielded_serial is not None
+            assert fake.interrupt_presented[-1] < gen._last_yielded_serial
+        finally:
+            sync.release_push_gate()
+            forward.cancel()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_presented_serial_wins_over_last_yielded_when_runner_noted_it() -> None:
+    """`note_presented_frame` (the runner push note) is what an anchored
+    interrupt and idle draw name, ahead of the last yielded serial."""
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        fake.helper_version = "0.2.19"
+        gen = make_generator(fake)
+        try:
+            gen._last_yielded_serial = 41
+            presented = rtc.VideoFrame(2, 2, rtc.VideoBufferType.BGRA, bytes(16))
+            presented._lingospeak_serial = 37
+            gen.note_presented_frame(presented)
+            assert gen._interrupt_serial() == 37
+            assert gen._idle_serial() == 37
+            assert gen._last_presented_frame is not None
+            assert bytes(gen._last_presented_frame[0]) == bytes(16)
+            # A frame yielded before the current epoch (pre-interrupt) is
+            # dropped unseen, so repeats hold the presented picture; a
+            # frame yielded in this epoch repeats itself.
+            gen._last_yielded_frame = (b"y" * 16, 2, 2)
+            assert gen._repeat_source() is gen._last_presented_frame
+            gen._note_yielded(SimpleNamespace(_lingospeak_serial=41))
+            assert gen._repeat_source() is gen._last_yielded_frame
+        finally:
+            await gen.aclose()
 
     asyncio.run(scenario())
 
