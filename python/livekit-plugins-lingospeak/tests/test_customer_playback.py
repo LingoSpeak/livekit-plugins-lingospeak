@@ -82,7 +82,7 @@ async def consume_to_segment_end(agen, log: list | None = None) -> list:
 def test_scheduled_play_at_arithmetic_is_exact() -> None:
     anchor_epoch = 1_700_000_000_000
     hold_ms = avatar_module.PRESENTATION_AUDIO_HOLD_MS
-    assert hold_ms == 20
+    assert hold_ms == 0
     # Agreement with published mode by construction: a frame yielded at
     # anchor + 1250 ms is presented as published audio at that time plus
     # the presentation hold, and the customer schedule is that presented
@@ -676,16 +676,15 @@ def test_forward_video_customer_mode_interrupted_flag() -> None:
         assert recv.finished[0][0] == pytest.approx(0.04)
         assert recv.finished[0][1] is True
 
-        # Published mode goes through the 20 ms hold (480 samples at
-        # 24 kHz): only the samples beyond the hold were presented
-        # before the interrupted end dropped the held tail, so the
-        # presented total and the counted position are 0.02 s, and the
-        # finished notify still reports interrupted=False.
+        # Published mode has a zero presentation hold, so the full
+        # frame was presented before the interrupted end, the presented
+        # total and the counted position are 0.04 s, and the finished
+        # notify still reports interrupted=False.
         recv, pushes = await scenario_for(True)
         audio_pushes = [p for p in pushes if isinstance(p, rtc.AudioFrame)]
-        assert sum(p.duration for p in audio_pushes) == pytest.approx(0.02)
+        assert sum(p.duration for p in audio_pushes) == pytest.approx(0.04)
         assert len(recv.finished) == 1
-        assert recv.finished[0][0] == pytest.approx(0.02)
+        assert recv.finished[0][0] == pytest.approx(0.04)
         assert recv.finished[0][1] is False
 
     asyncio.run(scenario())

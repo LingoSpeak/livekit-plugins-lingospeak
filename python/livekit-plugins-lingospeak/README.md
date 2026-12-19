@@ -252,7 +252,7 @@ In this mode the generator, `AvatarSession`, and `AvatarWorker` emit a
 `playback_scheduled` event per yielded speech frame. Each event carries
 `play_at_ms` (absolute epoch milliseconds): the frame's presented-audio
 time minus `play_at_lead_ms` (200 ms by default), where presented-audio
-time is the yield time plus the same 20 ms presentation hold applied to
+time is the yield time plus the same presentation audio hold applied to
 published audio, so your audio stays in sync with the held video exactly
 as published audio does. Plus `segment_seq`, `frame_index`,
 `sample_rate`, and `samples_per_frame` to slice your own audio buffer
