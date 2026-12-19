@@ -2908,6 +2908,7 @@ class _CodecAvatarRunner(AvatarRunner):
         # __init__ but start()/aclose() use `_read_audio_atask`, so aclose()
         # before start() raises AttributeError and masks cancellation.
         self._read_audio_atask = None
+        self._publish_task: asyncio.Task | None = None
         self._held_video_frames: deque = deque()
         self._held_audio = bytearray()
         self._held_audio_rate = 0
@@ -3216,8 +3217,50 @@ class _CodecAvatarRunner(AvatarRunner):
         clear_task.add_done_callback(self._tasks.discard)
         super()._on_clear_buffer()
 
+    async def start(self) -> None:
+        """Framework start, with track publication begun eagerly.
+
+        This repeats the pinned framework `start` (livekit-agents 1.9.6,
+        see the class docstring) with one change: `_publish_track` runs
+        as a background task from the start instead of being awaited at
+        the first yielded frame (`_lazy_publish`) or serially before the
+        read/forward tasks (`_lazy_publish=False`). Publication overlaps
+        the generator warm-up, so the sender's wait for the remote video
+        track unblocks as early as the room allows; the forward loop's
+        lazy publish call stays as the retry/fallback and is a no-op
+        once the eager publish lands (`_publish_track` rechecks under
+        the lock).
+        """
+        await self._audio_recv.start()
+        self._audio_recv.on("clear_buffer", self._on_clear_buffer)
+        self._room.on("connection_state_changed", self._on_connection_state_changed)
+        if self._room.isconnected():
+            self._room_connected_fut.set_result(None)
+        if self._video_publication is None and getattr(self, "_publish_task", None) is None:
+            publish_task = asyncio.ensure_future(self._publish_track())
+            self._publish_task = publish_task
+            self._tasks.add(publish_task)
+            publish_task.add_done_callback(self._publish_task_done)
+        self._read_audio_atask = asyncio.create_task(self._read_audio())
+        self._forward_video_atask = asyncio.create_task(self._forward_video())
+
+    def _publish_task_done(self, task: asyncio.Task) -> None:
+        """Clears the eager publish task, logging (not raising) failure.
+
+        The forward loop's lazy publish retries a failed eager publish,
+        so the task only reports here; retrieving the exception also
+        keeps the loop from warning about an unretrieved failure.
+        """
+        if getattr(self, "_publish_task", None) is task:
+            self._publish_task = None
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("lingospeak eager track publish failed: %s", task.exception())
+
     async def _publish_track(self) -> None:
         async with self._lock:
+            if self._video_publication is not None:
+                return
             await self._room_connected_fut
             if self._publish_audio:
                 audio_track = rtc.LocalAudioTrack.create_audio_track("avatar_audio", self._audio_source)

@@ -452,6 +452,63 @@ def test_runner_publishes_no_audio_track_in_customer_mode(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
+class _NeverYieldingGenerator(LingospeakVideoGenerator):
+    """Generator whose iteration never yields a frame."""
+
+    def __aiter__(self):
+        async def _never():
+            await asyncio.Event().wait()
+            yield  # pragma: no cover - unreachable by construction
+
+        return _never()
+
+
+def test_runner_start_publishes_tracks_before_first_frame(monkeypatch) -> None:
+    fake_rtc = types.ModuleType("fake_rtc")
+    fake_rtc.__dict__.update(vars(rtc))
+    fake_rtc.LocalAudioTrack = types.SimpleNamespace(
+        create_audio_track=lambda name, source: ("audio-track", name)
+    )
+    fake_rtc.LocalVideoTrack = types.SimpleNamespace(
+        create_video_track=lambda name, source: ("video-track", name)
+    )
+    monkeypatch.setattr(avatar_module, "rtc", fake_rtc)
+
+    async def scenario() -> None:
+        published: list = []
+        both_published = asyncio.Event()
+
+        async def fake_publish(track, options=None):
+            published.append(track)
+            if len(published) == 2:
+                both_published.set()
+            return _FakePublication()
+
+        room = FakeRoom()
+        room.local_participant.publish_track = fake_publish
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", sender_identity=BOUND
+        )
+        gen = _NeverYieldingGenerator(config, engine=FakeEngine())
+        runner, receiver, _gen = _make_runner(room, config, generator=gen)
+        try:
+            await runner.start()
+            # No frame was ever yielded, so only the eager publish at
+            # start can have published both tracks.
+            await asyncio.wait_for(both_published.wait(), timeout=5)
+            assert runner._video_publication is not None
+            # The forward loop's lazy publish is a no-op afterwards:
+            # still exactly one audio and one video publication.
+            await runner._publish_track()
+            assert len(published) == 2
+        finally:
+            await runner.aclose()
+            await receiver.aclose()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 class _RecordingAVSync:
     def __init__(self) -> None:
         self.pushes: list = []
