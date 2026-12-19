@@ -43,6 +43,7 @@ from .metering import (
     StopReason,
 )
 
+from ._frame_tap import FRAME_TAP_ENV_VAR, FRAME_TAP_MAX_BYTES_ENV_VAR
 from .version import __version__
 
 # Short name for `LingospeakAvatarSession`, kept for existing imports.
@@ -53,6 +54,8 @@ __all__: list[str] = [
     "AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE",
     "AUDIO_STREAM_TOPIC",
     "AvatarState",
+    "FRAME_TAP_ENV_VAR",
+    "FRAME_TAP_MAX_BYTES_ENV_VAR",
     "AvatarSession",
     "AvatarWorker",
     "HostedLease",

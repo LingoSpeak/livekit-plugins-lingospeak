@@ -177,6 +177,7 @@ from ._engine import (
     SubprocessEngine,
     _parse_version_tuple,
 )
+from ._frame_tap import FrameTap, frame_tap_dir_from_env
 from .metering import (
     HostedLease,
     HttpServiceReporter,
@@ -879,6 +880,7 @@ class LingospeakVideoGenerator(
         engine: Engine | None = None,
         metering: MeteringSession | None = None,
         on_engine_fatal: Callable[[], None] | None = None,
+        frame_tap_dir: str | Path | None = None,
     ) -> None:
         """Starts the generator for `config`.
 
@@ -898,6 +900,11 @@ class LingospeakVideoGenerator(
             config.validate_hosted_start()
             self.metering = config.create_metering_session()
         self._engine = engine if engine is not None else config.create_engine()
+        tap_root = frame_tap_dir if frame_tap_dir is not None else frame_tap_dir_from_env()
+        self._tap: FrameTap | None = None
+        if tap_root:
+            tap = FrameTap(tap_root)
+            self._tap = tap if tap.enabled else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
         self._on_engine_fatal = on_engine_fatal
         self._consecutive_engine_errors = 0
@@ -968,6 +975,11 @@ class LingospeakVideoGenerator(
         self._desired_state: AvatarState = "idle"
         self._sent_state: AvatarState = "idle"
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
+
+    @property
+    def frame_tap_dir(self) -> Path | None:
+        """The dev frame-tap subfolder for this generator, or None when off."""
+        return self._tap.dir if self._tap is not None else None
 
     @property
     def current_state(self) -> AvatarState:
@@ -1505,6 +1517,8 @@ class LingospeakVideoGenerator(
         self._queue.clear()
         self._pending.clear()
         self._release_feed_credit()
+        if self._tap is not None:
+            self._tap.close()
         try:
             if self.metering is not None:
                 try:
@@ -1628,6 +1642,10 @@ class LingospeakVideoGenerator(
                 # the end they present in full before the next idle frame.
                 if interrupted and self._closing_drain_pending:
                     async for closing_frame in self._drain_closing_frames():
+                        if self._tap is not None:
+                            self._tap.video(
+                                closing_frame, idle=False, segment_seq=segment.seq
+                            )
                         yield closing_frame
                 if self._closing_lease_stopped:
                     return
@@ -1699,8 +1717,15 @@ class LingospeakVideoGenerator(
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
                     self.stats["audio_samples_yielded"] += audio.samples_per_channel
+                    if self._tap is not None:
+                        self._tap.audio(audio, segment_seq=segment.seq)
                     yield audio
-                yield self._to_video_frame(frame)
+                video_frame = self._to_video_frame(frame)
+                if self._tap is not None:
+                    self._tap.video(
+                        video_frame, idle=bool(frame.idle), segment_seq=segment.seq
+                    )
+                yield video_frame
                 if frame.ends_reply:
                     segment.ends_reply_yielded = True
                     if segment.flushed:
@@ -1749,6 +1774,8 @@ class LingospeakVideoGenerator(
                             f"repeat-speech-start seg={segment.seq}",
                         )
                         if item is not None:
+                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
+                                self._tap.video(item, idle=True, segment_seq=None)
                             yield item
                         if stop:
                             return
@@ -1770,6 +1797,8 @@ class LingospeakVideoGenerator(
                             self._last_yielded_frame, "repeat-pump-wait"
                         )
                         if item is not None:
+                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
+                                self._tap.video(item, idle=True, segment_seq=None)
                             yield item
                         if stop:
                             return
@@ -1828,6 +1857,8 @@ class LingospeakVideoGenerator(
                                 self._last_yielded_frame, "repeat-idle-draw"
                             )
                             if item is not None:
+                                if self._tap is not None and isinstance(item, rtc.VideoFrame):
+                                    self._tap.video(item, idle=True, segment_seq=None)
                                 yield item
                             if stop:
                                 return
@@ -1896,6 +1927,8 @@ class LingospeakVideoGenerator(
                             self._last_yielded_frame, "repeat-pump-wait"
                         )
                         if item is not None:
+                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
+                                self._tap.video(item, idle=True, segment_seq=None)
                             yield item
                         if stop:
                             return
@@ -1935,6 +1968,8 @@ class LingospeakVideoGenerator(
                         self._last_yielded_frame, "repeat-idle"
                     )
                     if item is not None:
+                        if self._tap is not None and isinstance(item, rtc.VideoFrame):
+                            self._tap.video(item, idle=True, segment_seq=None)
                         yield item
                     if stop:
                         return
@@ -1960,6 +1995,8 @@ class LingospeakVideoGenerator(
                             self._last_yielded_frame, "repeat-idle-draw"
                         )
                         if item is not None:
+                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
+                                self._tap.video(item, idle=True, segment_seq=None)
                             yield item
                         if stop:
                             return

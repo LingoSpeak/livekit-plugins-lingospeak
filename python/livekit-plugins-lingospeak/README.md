@@ -390,6 +390,19 @@ material to the customer, with no Agents framework on the customer side:
   room and A/V sync is kept.
 - Close is deterministic: runner, generator, companion program and room
   connection are released in that order, and `aclose()` is idempotent.
+- Debug frame tap (development only, off by default): when the
+  `LSW_DEBUG_FRAME_TAP_DIR` environment variable names a folder, each
+  generator also copies every video and audio frame it is about to hand to
+  the publisher into a fresh subfolder of that folder, losslessly:
+  `video.bin` holds zlib-compressed I420 video payloads, `audio.pcm` holds
+  raw int16 audio, `index.jsonl` indexes each frame with its sequence,
+  wall-clock and monotonic handoff timestamps and a SHA-256 of the
+  uncompressed payload, and `manifest.json` records counts and drops.
+  `LSW_DEBUG_FRAME_TAP_MAX_BYTES` overrides the hard per-session cap
+  (2 GiB by default); reaching the cap, a full tap queue or a disk error
+  drops tap records and logs once, never affecting publishing. With the
+  variable unset there is no tap object and nothing is written. The same
+  opt-in is available per generator as `frame_tap_dir=`.
 
 ## API
 
