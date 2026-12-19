@@ -581,6 +581,23 @@ def _video_frame() -> rtc.VideoFrame:
     return rtc.VideoFrame(16, 16, rtc.VideoBufferType.RGBA, bytes(16 * 16 * 4))
 
 
+def test_receiver_frames_audio_at_engine_chunk_size() -> None:
+    async def scenario() -> None:
+        config = LingospeakAvatarConfig(
+            avatar_package="unused",
+            sender_identity=BOUND,
+        )
+        runner, receiver, gen = _make_runner(FakeRoom(), config, engine=FakeEngine())
+        try:
+            assert receiver._frame_size_ms == 40
+        finally:
+            await runner.aclose()
+            await receiver.aclose()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_forward_video_drops_audio_but_counts_position() -> None:
     async def scenario_for(publish_audio: bool):
         config = LingospeakAvatarConfig(

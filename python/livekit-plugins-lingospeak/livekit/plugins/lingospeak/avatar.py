@@ -3517,8 +3517,13 @@ def _make_runner(
     _validate_lead_ms(config.play_at_lead_ms)
     _validate_publish_audio(config)
     _require_bound_sender(config)
+    # 40 ms receiver frames feed the engine's 40 ms chunks directly;
+    # the framework default (100 ms) holds the first audio back by the
+    # remainder of its first chunk. The generator re-buffers to the
+    # same 40 ms engine chunks either way, so the engine sees an
+    # identical sample sequence; only first-audio availability moves.
     receiver = _BoundedDataStreamAudioReceiver(
-        room, sender_identity=config.sender_identity
+        room, sender_identity=config.sender_identity, frame_size_ms=40
     )
     if generator is None:
         generator = LingospeakVideoGenerator(
