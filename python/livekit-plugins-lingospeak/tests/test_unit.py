@@ -266,6 +266,38 @@ def test_segment_ends_when_idle_draws_fail_after_drain():
     asyncio.run(scenario())
 
 
+def test_no_clean_segment_end_when_idle_draws_fail_with_no_audio():
+    class IdleThenFailingEngine(FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.idle_calls = 0
+
+        def idle_frame(self, presented=None) -> EngineFrame:
+            self.idle_calls += 1
+            if self.idle_calls <= 5:
+                return super().idle_frame(presented)
+            raise EngineError("idle draw timed out")
+
+    async def scenario() -> None:
+        gen = make_generator(IdleThenFailingEngine())
+        agen = gen.__aiter__()
+        ends = []
+        try:
+            for _ in range(120):
+                try:
+                    item = await asyncio.wait_for(agen.__anext__(), timeout=10)
+                except (StopAsyncIteration, asyncio.TimeoutError):
+                    break
+                if isinstance(item, AudioSegmentEnd):
+                    ends.append(item)
+                    break
+        finally:
+            await gen.aclose()
+        assert all(item.interrupted for item in ends)
+
+    asyncio.run(scenario())
+
+
 def test_a_segment_yields_paired_frames_then_a_clean_segment_end():
     async def scenario() -> None:
         fake = FakeEngine()

@@ -2089,6 +2089,7 @@ class LingospeakVideoGenerator(
                 if (
                     segment is not None
                     and not segment.end_pending
+                    and segment.flushed
                     and idle_failures >= 3
                 ):
                     segment.end_pending = True
