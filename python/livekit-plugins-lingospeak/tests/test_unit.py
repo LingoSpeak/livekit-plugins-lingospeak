@@ -1834,6 +1834,11 @@ def test_flush_after_ends_reply_yield_ends_the_segment() -> None:
             video = await asyncio.wait_for(agen.__anext__(), timeout=5)
             assert isinstance(audio, rtc.AudioFrame)
             assert isinstance(video, rtc.VideoFrame)
+            # The post-reply idle frame is paired with a silence frame so
+            # the audio track's cumulative time advances with the video.
+            silence = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(silence, rtc.AudioFrame)
+            assert not any(silence.data)
             idle = await asyncio.wait_for(agen.__anext__(), timeout=5)
             assert isinstance(idle, rtc.VideoFrame)
             assert bytes(idle.data)[0] == 255
@@ -1930,9 +1935,12 @@ def test_idle_frames_keep_yielding_while_segment_pending_without_producer() -> N
         agen = gen.__aiter__()
         try:
             items = []
-            for _ in range(6):
-                items.append(await asyncio.wait_for(agen.__anext__(), timeout=5))
-            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            videos = []
+            while len(videos) < 4:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                items.append(item)
+                if isinstance(item, rtc.VideoFrame):
+                    videos.append(item)
             assert len(videos) == 4
             assert bytes(videos[0].data)[0] != 255
             assert bytes(videos[1].data)[0] != 255

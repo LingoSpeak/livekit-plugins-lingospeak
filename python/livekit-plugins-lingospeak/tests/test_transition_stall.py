@@ -227,6 +227,69 @@ def test_midsegment_slow_poke_does_not_stall_capture():
     assert presented_speech, "no real speech frames presented in window"
 
 
+def test_slow_draws_do_not_shift_speech_pairing():
+    # Cumulative pairing: a speech video frame's position on the video
+    # track since the segment's first audio must match its paired audio
+    # position within one frame period, however many paced repeats or
+    # idle-fallback frames the slow draws inserted. Repeat-only yields
+    # (and idle-fallback frames with no audio) advance only the video
+    # track's cumulative capture time, shifting every later mouth shape
+    # late by the accumulated wait (measured +760 ms over one greeting
+    # at the generator yields, 2026-12-19). Paired silence frames keep
+    # the two tracks' cumulative times advancing together.
+    async def scenario():
+        engine = SlowTransitionEngine(slow_mid=True)
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        events = []
+
+        async def consume():
+            async for item in gen:
+                events.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    return
+
+        async def produce():
+            await asyncio.sleep(0.3)
+            await gen.push_pcm(_tone(1.0), RATE)
+            await gen.flush_segment()
+
+        consumer = asyncio.create_task(consume())
+        producer = asyncio.create_task(produce())
+        try:
+            await asyncio.wait_for(producer, timeout=20)
+            await asyncio.wait_for(consumer, timeout=20)
+        finally:
+            await gen.aclose()
+            await asyncio.gather(consumer, producer, return_exceptions=True)
+        return events
+
+    events = asyncio.run(scenario())
+    frame_ms = 1000.0 / 25.0
+    cum_v = 0.0
+    cum_a = 0.0
+    cum_v_at_first_audio = None
+    worst = 0.0
+    speech_videos = 0
+    for item in events:
+        if isinstance(item, AudioSegmentEnd):
+            break
+        if isinstance(item, rtc.AudioFrame):
+            cum_a += item.samples_per_channel * 1000.0 / item.sample_rate
+            if cum_v_at_first_audio is None:
+                cum_v_at_first_audio = cum_v
+        elif isinstance(item, rtc.VideoFrame):
+            if cum_v_at_first_audio is not None and item.data and 10 <= item.data[0] < 200:
+                speech_videos += 1
+                worst = max(worst, abs((cum_v - cum_a) - cum_v_at_first_audio))
+            cum_v += frame_ms
+    assert cum_v_at_first_audio is not None, "no audio yielded"
+    assert speech_videos >= 10, f"only {speech_videos} speech videos presented"
+    assert worst <= frame_ms, f"speech pairing drifted {worst:.0f} ms from paired audio"
+
+
 async def _run_idle_scenario(engine):
     config = LingospeakAvatarConfig(
         avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
