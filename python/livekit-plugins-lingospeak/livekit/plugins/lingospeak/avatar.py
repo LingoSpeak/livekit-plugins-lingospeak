@@ -1945,6 +1945,16 @@ class LingospeakVideoGenerator(
                         segment.end_interrupted = False
                         segment.end_after_frame = True
                         continue
+                    # Idle draws keep failing without ever turning fatal
+                    # (successful empty pumps reset the error budget), so
+                    # the grace counter above never accrues. The segment
+                    # is flushed and drained: end it anyway instead of
+                    # presenting repeats forever with no segment end.
+                    if segment.flushed and idle_failures >= 3:
+                        segment.end_pending = True
+                        segment.end_interrupted = False
+                        segment.end_after_frame = True
+                        continue
                 # Never idle mid-segment while audio is merely in flight:
                 # fed-ahead at or past the engine lookahead means frames
                 # are drawable modulo draw latency, so wait one pace
@@ -2071,6 +2081,15 @@ class LingospeakVideoGenerator(
                     segment is not None
                     and not segment.end_pending
                     and segment.idle_after_reply_end >= SEGMENT_END_IDLE_GRACE_FRAMES
+                ):
+                    segment.end_pending = True
+                    segment.end_interrupted = False
+                    segment.end_after_frame = True
+                    continue
+                if (
+                    segment is not None
+                    and not segment.end_pending
+                    and idle_failures >= 3
                 ):
                     segment.end_pending = True
                     segment.end_interrupted = False
