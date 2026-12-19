@@ -1031,6 +1031,14 @@ class LingospeakVideoGenerator(
         # an anchored interrupt names (see `_interrupt_serial`).
         self._next_serial = 0
         self._last_yielded_serial: int | None = None
+        # The last serial the runner actually pushed to the synchronizer
+        # (see `note_presented_frame`): presentation lags yielding by the
+        # runner hold and the synchronizer queue, and a clear drops both,
+        # so an anchored interrupt names this serial, and the closing
+        # drain repeats this picture, instead of the last yielded one.
+        self._last_presented_serial: int | None = None
+        self._last_presented_frame: tuple | None = None
+        self._last_yielded_epoch = -1
         self._closing_lease_stopped = False
         self._topup_task: asyncio.Task | None = None
         self._closing_poke_task: asyncio.Future | None = None
@@ -1877,7 +1885,7 @@ class LingospeakVideoGenerator(
                             continue
                     elif task is not None:
                         stop, item = await self._repeat_frame_paced(
-                            self._last_yielded_frame,
+                            self._repeat_source(),
                             f"repeat-speech-start seg={segment.seq}",
                             pair_silence=True,
                         )
@@ -1905,7 +1913,7 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(pump_task):
                             break
                         stop, item = await self._repeat_frame_paced(
-                            self._last_yielded_frame,
+                            self._repeat_source(),
                             "repeat-pump-wait",
                             pair_silence=True,
                         )
@@ -1970,7 +1978,7 @@ class LingospeakVideoGenerator(
                             if await self._wait_poke_lands(idle_task):
                                 break
                             stop, item = await self._repeat_frame_paced(
-                                self._last_yielded_frame,
+                                self._repeat_source(),
                                 "repeat-idle-draw",
                                 pair_silence=True,
                             )
@@ -2045,7 +2053,7 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(pump_task):
                             break
                         stop, item = await self._repeat_frame_paced(
-                            self._last_yielded_frame, "repeat-pump-wait"
+                            self._repeat_source(), "repeat-pump-wait"
                         )
                         if item is not None:
                             if self._tap is not None and isinstance(item, rtc.VideoFrame):
@@ -2086,7 +2094,7 @@ class LingospeakVideoGenerator(
                         continue
                 elif task is not None:
                     stop, item = await self._repeat_frame_paced(
-                        self._last_yielded_frame, "repeat-idle"
+                        self._repeat_source(), "repeat-idle"
                     )
                     if item is not None:
                         if self._tap is not None and isinstance(item, rtc.VideoFrame):
@@ -2113,7 +2121,7 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(idle_task):
                             break
                         stop, item = await self._repeat_frame_paced(
-                            self._last_yielded_frame, "repeat-idle-draw"
+                            self._repeat_source(), "repeat-idle-draw"
                         )
                         if item is not None:
                             if self._tap is not None and isinstance(item, rtc.VideoFrame):
@@ -2174,6 +2182,45 @@ class LingospeakVideoGenerator(
         serial = getattr(frame, "_lingospeak_serial", None)
         if serial is not None:
             self._last_yielded_serial = serial
+        self._last_yielded_epoch = self._epoch
+
+    def _repeat_source(self):
+        """The picture a paced repeat holds.
+
+        A frame yielded before the latest interrupt sits in queues the
+        clear drops, so the viewer never sees it: repeats before the
+        first post-interrupt yield hold the last presented picture
+        instead, and the closing morph then continues from it. Frames
+        yielded in the current epoch repeat as before (they present in
+        order after the repeat-freeze), as does everything when no
+        runner has presented a frame yet.
+        """
+        if (
+            self._last_presented_frame is not None
+            and self._last_yielded_epoch != self._epoch
+        ):
+            return self._last_presented_frame
+        return self._last_yielded_frame
+
+    def note_presented_frame(self, video_frame) -> None:
+        """Records a video frame the runner pushed to the synchronizer.
+
+        The runner calls this on every synchronizer push, so the serial
+        and picture kept here lag the last yielded frame by exactly the
+        runner hold and synchronizer queue that a clear drops: what the
+        viewer last saw, which is what an anchored interrupt closes from
+        and what the closing drain repeats while its poke draws. Repeat
+        frames carry no serial stamp and leave both unchanged.
+        """
+        serial = getattr(video_frame, "_lingospeak_serial", None)
+        if serial is None:
+            return
+        self._last_presented_serial = serial
+        self._last_presented_frame = (
+            video_frame.data,
+            video_frame.width,
+            video_frame.height,
+        )
 
     def _yield_kind(self, frame) -> str:
         if getattr(frame, "_lingospeak_direct_idle", False):
@@ -2234,21 +2281,25 @@ class LingospeakVideoGenerator(
     def _interrupt_serial(self) -> int | None:
         """The presented serial an interrupt sends, or None when unanchored.
 
-        Anchored helpers close from the last picture this generator actually
-        yielded instead of the newest handed out, which presentation lags
-        by the whole queue depth; that lag is what turned a clear into a
-        pose jump in the diag52 captures. Older helpers get the legacy
-        empty payload and keep the preserved-tail behaviour.
+        Anchored helpers close from the last picture the runner actually
+        presented (its synchronizer push), or the last picture this
+        generator yielded when no runner has presented yet, instead of
+        the newest handed out, which presentation lags by the whole
+        queue depth; that lag is what turned a clear into a pose jump in
+        the diag52 captures. Older helpers get the legacy empty payload
+        and keep the preserved-tail behaviour.
         """
         if not self._helper_anchored():
             return None
+        if self._last_presented_serial is not None:
+            return self._last_presented_serial
         return self._last_yielded_serial
 
     def _idle_serial(self) -> int | None:
         """The presented serial an idle draw sends, or None when unanchored.
 
         Helpers from 0.2.19 anchor a direct idle draw at the last picture
-        this generator actually yielded, instead of the newest handed
+        presented (see `_interrupt_serial`), instead of the newest handed
         out, which presentation lags by the whole queue depth. Pokes
         send the empty payload instead: a poke's idle-fallback frame
         queues behind any speech still buffered, so it must fade from
@@ -2258,6 +2309,8 @@ class LingospeakVideoGenerator(
         """
         if not self._helper_anchored((0, 2, 19)):
             return None
+        if self._last_presented_serial is not None:
+            return self._last_presented_serial
         return self._last_yielded_serial
 
     def _queue_pumped(self, frames: list) -> None:
@@ -2402,7 +2455,7 @@ class LingospeakVideoGenerator(
                             "lingospeak frame yield t=%.3f kind=repeat-closing",
                             time.monotonic(),
                         )
-                    yield self._repeat_frame(self._last_yielded_frame)
+                    yield self._repeat_frame(self._repeat_source())
                 if not poke.done() and self._last_yielded_frame is not None:
                     poke.add_done_callback(_queue_late_poke)
                     return
@@ -2637,6 +2690,9 @@ class LingospeakVideoGenerator(
             # runner tell these apart from stale speech when a clear
             # lands after this generator already yielded them.
             setattr(video, "_lingospeak_fade_tail", True)
+        serial = getattr(frame, "_lingospeak_serial", None)
+        if serial is not None:
+            setattr(video, "_lingospeak_serial", serial)
         return video
 
     def _to_audio_frame(self, frame) -> rtc.AudioFrame | None:
@@ -2791,7 +2847,7 @@ class _CodecAvatarRunner(AvatarRunner):
                 self._held_video_frames.append(frame)
                 self._debug_count("video_received")
                 while len(self._held_video_frames) > PRESENTATION_VIDEO_DELAY_FRAMES:
-                    await self._av_sync.push(self._held_video_frames.popleft())
+                    await self._push_video_frame(self._held_video_frames.popleft())
                     self._debug_count("video_pushed")
                 continue
 
@@ -2894,10 +2950,23 @@ class _CodecAvatarRunner(AvatarRunner):
         self._held_audio_rate = 0
         self._held_audio_channels = 0
 
+    async def _push_video_frame(self, frame) -> None:
+        """Pushes one video frame to the synchronizer and notes it presented.
+
+        The note is what an anchored interrupt names and what the closing
+        drain repeats: the last frame the viewer could have seen, lagging
+        the last yielded frame by the runner hold and synchronizer queue
+        that a clear drops.
+        """
+        await self._av_sync.push(frame)
+        note = getattr(self._video_gen, "note_presented_frame", None)
+        if callable(note):
+            note(frame)
+
     async def _flush_held_video(self) -> None:
         """Pushes every held video frame to the synchronizer, in order."""
         while self._held_video_frames:
-            await self._av_sync.push(self._held_video_frames.popleft())
+            await self._push_video_frame(self._held_video_frames.popleft())
             self._debug_count("video_flushed")
 
     def _cleared_tail_frames_stash(self) -> deque:
@@ -2956,7 +3025,7 @@ class _CodecAvatarRunner(AvatarRunner):
         frames = list(stash)
         stash.clear()
         for frame in frames:
-            await self._av_sync.push(frame)
+            await self._push_video_frame(frame)
             self._debug_count("video_pushed")
 
     def _debug_count(self, key: str, delta: int = 1) -> None:
