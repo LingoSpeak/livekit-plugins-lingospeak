@@ -66,8 +66,11 @@ different content. `v0.1.0` in particular must never be reused.
 
 ## Dependency pinning
 
-Direct Python dependencies are exact-pinned in `pyproject.toml`, the build
-backend is exact-pinned there as well (`hatchling==...`), and every
+Direct Python dependencies declare supported ranges in `pyproject.toml`
+(`livekit-agents>=1.9.2,<2`, `livekit>=1.2.1,<2`), so an end-user install
+resolves beside whatever current release the customer's own agent stack
+already carries instead of forcing that stack back to one exact version.
+The build backend is exact-pinned there (`hatchling==...`), and every
 transitive version is pinned in
 `python/livekit-plugins-lingospeak/constraints.txt` (not shipped). The
 plugin install in the preflight, test and audit environments resolves
@@ -78,7 +81,7 @@ versions too, compiled against `constraints.txt` so shared packages keep
 the plugin-tree versions. The Step 2 build venv likewise installs only
 exact-pinned `build`/`twine`; the wheel build itself uses the backend
 pinned in `pyproject.toml` in its isolated environment. Regenerate the
-constraints after changing a direct pin or a tooling pin, from
+constraints after changing a direct range or a tooling pin, from
 `python/livekit-plugins-lingospeak/`:
 
 ```sh
@@ -86,9 +89,12 @@ uv pip compile pyproject.toml --universal -o constraints.txt
 uv pip compile requirements-dev.txt --universal --python-version 3.11 -c constraints.txt -o constraints-dev.txt
 ```
 
-End-user installs still resolve from the direct pins alone; the
+End-user installs still resolve from the direct ranges alone; the
 constraints file governs this repository's own environments only. The
-Node tree is pinned the same way by `package-lock.json` (`npm ci`).
+Node package likewise declares its two framework dependencies as peer
+ranges (`@livekit/agents` `^1.11.0`, `@livekit/rtc-node` `^1.2.4`) so the
+app and the plugin share one copy; its own development tree stays
+exact-pinned through `devDependencies` and `package-lock.json` (`npm ci`).
 
 ## Preflight
 
@@ -117,7 +123,7 @@ uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/co
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
 
 # Node (nodejs/livekit-plugins-lingospeak/)
-npm install                       # exact pins in package.json
+npm install                       # exact devDependency pins in package.json
 npm run typecheck                 # tsc --noEmit, src + tests
 npm test                          # vitest run
 npm run build                     # tsc -> dist/
