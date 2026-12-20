@@ -240,8 +240,18 @@ describe("avatar-only boundary (Node)", () => {
   it("declared dependencies match product src imports exactly", () => {
     const manifest = JSON.parse(
       readFileSync(join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/package.json"), "utf8"),
-    ) as { dependencies?: Record<string, string> };
-    const declared = Object.keys(manifest.dependencies ?? {}).sort();
+    ) as {
+      dependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+    };
+    // Runtime imports are satisfied by regular or peer dependencies; the
+    // framework packages are peers so the app and the plugin share one
+    // copy. Dev-only imports would belong in devDependencies, which this
+    // product-src check deliberately does not count.
+    const declared = [
+      ...Object.keys(manifest.dependencies ?? {}),
+      ...Object.keys(manifest.peerDependencies ?? {}),
+    ].sort();
     const imported = new Set<string>();
     for (const file of productFiles()) {
       const text = readFileSync(file, "utf8");
