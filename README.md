@@ -1,38 +1,101 @@
 # livekit-plugins-lingospeak
 
-LingoSpeak avatar plugin for LiveKit Agents: push speech audio in, get a
-lip-synced talking avatar participant out, with synchronized video and speech
-audio tracks.
+Give your voice agent a talking avatar participant: push speech audio in
+and get a lip-synced avatar out, with synchronized video and speech audio
+tracks. The plugin is avatar-only. It includes no speech-to-text, language
+model, text-to-speech or voice activity detection, so bring your own
+providers, or push speech audio directly.
 
-The plugin is avatar-only: it includes no speech-to-text, language model, text-to-speech or voice activity detection. Bring your own providers, or push speech audio directly.
+This repository holds two packages on one shared version:
 
-The package lives in [`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak);
-its README covers install, usage, credential rules, and how the companion
-renderer program is installed separately and selected by config. The
-[Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)
-covers audio formats, microphone input, interruption, playback events,
-and latency rules, with runnable samples in
+- **Python** ([`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak)),
+  published to PyPI as `livekit-plugins-lingospeak`. It carries both the
+  sender side and the avatar worker. Requires Python 3.11 or later. Its
+  [README](python/livekit-plugins-lingospeak/README.md) covers install,
+  the full quickstart, usage, and the credential rules.
+- **Node** ([`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak)),
+  published to npm as
+  [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak).
+  It is sender-only, because rendering stays in the Python worker.
+  Requires Node 22 or later. Its
+  [README](nodejs/livekit-plugins-lingospeak/README.md) covers install,
+  usage, options, and defaults.
+
+Use matching versions of the two packages. They are released together and
+tested against each other.
+
+## Install
+
+Python, with `livekit-api` for minting room tokens on your server:
+
+```sh
+pip install livekit-plugins-lingospeak livekit-api
+```
+
+Requires a LiveKit Agents version in the supported range (declared in
+[`pyproject.toml`](python/livekit-plugins-lingospeak/pyproject.toml); the
+install resolves compatible versions beside the stack you already run).
+
+Node, with the peer packages your app shares with the plugin:
+
+```sh
+npm install @lingospeak/livekit-plugin-lingospeak @livekit/agents @livekit/rtc-node
+```
+
+The supported peer ranges are declared in
+[`package.json`](nodejs/livekit-plugins-lingospeak/package.json).
+
+A companion renderer program renders the avatar. It is installed
+separately for your platform and pointed to by config, environment
+variable, or `PATH`. The packages never download or embed it. See
+[Companion renderer program](python/livekit-plugins-lingospeak/README.md#companion-renderer-program)
+in the Python README, and the
+[platforms guide](https://docs.lingospeak.ai/platforms/livekit) for the
+current download.
+
+## Quickstart
+
+The full worked quickstart lives in the
+[Python package README](python/livekit-plugins-lingospeak/README.md#quickstart)
+and at <https://docs.lingospeak.ai/platforms/livekit>. In outline:
+
+1. **Mint the avatar token on your server.** Keep every API key and
+   secret on your server. The browser never receives a secret. Your
+   server mints one publish-only token per room for the avatar
+   participant and passes it to the plugin as config or as `LIVEKIT_TOKEN`.
+   Browsers join with a separate subscribe-only viewer token.
+2. **Start the avatar beside your agent session.** The avatar joins the
+   room as its own participant and publishes lip-synced video and voice.
+   Stream your agent's speech to the avatar instead of publishing it as
+   your own room audio track, so the voice plays exactly once. In Node,
+   pass your connected room to `LingospeakAvatarSession.start()` before
+   `session.start()`; see the
+   [Node usage section](nodejs/livekit-plugins-lingospeak/README.md#usage).
+3. **Close the avatar when the conversation ends.** Interruption and
+   close behavior, raw PCM input, customer playback, and the standalone
+   worker mode are covered in the Python README's
+   [Usage](python/livekit-plugins-lingospeak/README.md#usage) sections.
+
+Runnable samples are in
 [`python/livekit-plugins-lingospeak/examples`](python/livekit-plugins-lingospeak/examples).
+The [Audio sources guide](https://docs.lingospeak.ai/build/audio-sources)
+covers audio formats, microphone input, interruption, playback events,
+and latency rules.
 
-The Python package is on PyPI:
-`pip install livekit-plugins-lingospeak` — see the Install section of the
-[Python package README](python/livekit-plugins-lingospeak/README.md#install).
+## License and security
 
-The Node sender package lives in
-[`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak). It
-is sender-only (rendering stays in the Python worker) and is published to
-npm as [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak):
-install it with `npm install @lingospeak/livekit-plugin-lingospeak`. Its
-README covers install, usage, options, and defaults.
+MIT. See [LICENSE](LICENSE). Dependency advisory notes are in
+[SECURITY.md](SECURITY.md). Changes per release are in
+[CHANGELOG.md](CHANGELOG.md).
 
-Node `0.2.0` is published to npm from the tagged `v0.2.0` cut, the first
-tagged release to include the Node package, per the pairing rules in
-`RELEASE.md`.
+## Development
 
-## Checks (run locally)
+### Checks (run locally)
 
-This repository uses no GitHub Actions and never had a CI workflow.
-Run every check locally before pushing or merging:
+Run every check locally before pushing or merging. The compat workflow
+in [`.github/workflows/compat.yml`](.github/workflows/compat.yml)
+additionally resolves against the newest published framework releases on
+every push and pull request, and daily.
 
 ```sh
 # Python (from the repository root; see RELEASE.md for the release gates;
@@ -54,7 +117,8 @@ npm run build
 npm pack --dry-run
 ```
 
-Prerequisites: Python 3.12 and uv; Node >= 22 and npm. The
+Prerequisites: Python 3.12 and uv for the checks above (the packages
+themselves support Python 3.11 or later); Node >= 22 and npm. The
 `uv venv` creation is for a fresh checkout: skip it when `.venv`
 already exists (re-running it fails). The Python command runs the
 whole `tests/` suite, including the version-sync tests and the
@@ -66,19 +130,4 @@ when their environment variables are unset. The manual live script
 `tests/live_integration.py` is not collected by pytest and is not
 part of the gate; see the Python package README.
 
-## Avatar-path changes: run the offline quality gate
-
-Before opening a PR that touches the avatar path, run the offline
-quality gate from this repo checkout (or pass `--repo-root` for this
-repo when running it from elsewhere):
-
-    lingospeak-eval gate offline --repo plugins --repo-root . --candidate-ref HEAD --baseline-ref origin/main
-
-It renders the standard corpus clip through this component at both
-refs, scores both with the defect metrics, and fails when any metric
-is worse beyond its band, any required arm is blocked, or the
-reply-end ghosting detector regresses. Attach the verdict line to the
-PR; reviewers must check it. Environment: LINGOSPEAK_AVATAR_CORPUS,
-LINGOSPEAK_FACE_LANDMARKER_MODEL, LINGOSPEAK_AVATAR_PACKAGE,
-LINGOSPEAK_AVATAR_ENCODER_RESOURCE, plus the eval syncnet and gate
-extras (see the eval README).
+The release procedure for maintainers is in [RELEASE.md](RELEASE.md).
