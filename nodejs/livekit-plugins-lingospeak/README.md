@@ -13,9 +13,6 @@ Status: published to npm as
 npm install @lingospeak/livekit-plugin-lingospeak
 ```
 
-Node `0.2.3` shipped via npm from the tagged `v0.2.3` cut, per the
-pairing rules in `RELEASE.md` at the repository root.
-
 Requires Node `>=22`. The package declares `@livekit/agents` (^1.11.0)
 and `@livekit/rtc-node` (^1.2.4) as peer dependencies, so install them
 beside it and your app and the plugin share one copy of each:

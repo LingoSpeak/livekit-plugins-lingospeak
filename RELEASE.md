@@ -7,10 +7,12 @@ read-only reference) and the install/development sections of the package
 READMEs in this repository. Anything not directly evidenced in those sources
 or in the published `v0.1.0` GitHub Release is marked `[INFERENCE]`.
 
-There is no release script and no CI workflow in this repository; every step
-below is run by hand from a clean checkout. The one exception is
-`scripts/sync_version.py`, which derives and checks the Node version
-surfaces from `version.py` (see "Single version source" below).
+There is no release script in this repository. Every release step below
+is run by hand from a clean checkout; the compat workflow
+(`.github/workflows/compat.yml`) separately checks resolution against
+the newest published framework releases, and does not publish anything.
+`scripts/sync_version.py` derives and checks the Node version surfaces
+from `version.py` (see "Single version source" below).
 
 ## Artifacts in one cut
 
@@ -19,7 +21,7 @@ surfaces from `version.py` (see "Single version source" below).
 | Python wheel | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>-py3-none-any.whl` |
 | Python sdist | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>.tar.gz` |
 | macOS helper tarball | `lingospeak-runtime` `scripts/build-helper-macos.sh` at the helper tag commit | `lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz` |
-| Linux helper tarball | `lingospeak-runtime` `scripts/build-helper-linux-vvps.sh <HELPER_VERSION>` (remote build host, from the helper tag) | `lingospeak-avatar-helper-linux-x86_64.tar.gz` |
+| Linux helper tarball | `lingospeak-runtime` `scripts/build-helper-linux-<build-host>.sh <HELPER_VERSION>` (linux helper build script; remote build host, from the helper tag) | `lingospeak-avatar-helper-linux-x86_64.tar.gz` |
 | Node tarball | `nodejs/livekit-plugins-lingospeak/` via `npm pack`; attached to the GitHub Release and published to npm (Step 8) | `@lingospeak/livekit-plugin-lingospeak` scoped tarball name from `npm pack` |
 | `SHA256SUMS` | hashes of the exact files above | `SHA256SUMS` |
 
@@ -233,13 +235,13 @@ before this step):
 
 ```sh
 cd <RUNTIME>
-/tmp/lingospeak-quiet-run scripts/build-helper-linux-vvps.sh <HELPER_VERSION>
+/tmp/lingospeak-quiet-run scripts/build-helper-linux-<build-host>.sh <HELPER_VERSION>
 tar -czf lingospeak-avatar-helper-linux-x86_64.tar.gz -C dist-linux-helper lingospeak-avatar-helper
 tar -tzf lingospeak-avatar-helper-linux-x86_64.tar.gz   # exactly one entry: lingospeak-avatar-helper
 ```
 
-The VVPS script builds from the `helper-<HELPER_VERSION>` tag archive in a
-throwaway container on the build host and stages
+The linux helper build script builds from the `helper-<HELPER_VERSION>`
+tag archive in a throwaway container on the build host and stages
 `dist-linux-helper/lingospeak-avatar-helper` plus its `.sha256`; record
 that inner SHA-256 the same way. Report its BUILD_START/END, MIN_AVAIL_G,
 IMAGE_DIGEST and CLEANUP_OK lines to the build host owner (the script
