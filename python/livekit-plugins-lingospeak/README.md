@@ -12,7 +12,11 @@ Install from PyPI, with `livekit-api` for minting room tokens on your server:
 pip install livekit-plugins-lingospeak livekit-api
 ```
 
-Requires Python 3.11 or later.
+Requires Python 3.11 or later, and a LiveKit Agents version in the
+supported range (`livekit-agents` 1.9.2 or later, below version 2; the
+`livekit` package 1.2.1 or later, below version 2). pip installs
+compatible versions with the plugin, or keeps the versions your own
+agent stack already uses when they are in range.
 A companion renderer program is installed separately and pointed to by
 config; this package never downloads or embeds it.
 

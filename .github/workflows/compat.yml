@@ -1,0 +1,54 @@
+name: compat
+
+# The shipped packages declare supported ranges (Python) and peer ranges
+# (Node) instead of exact framework pins, so this workflow resolves
+# against the newest published framework releases. It runs on every push
+# and pull request, and daily on a schedule so a new framework release
+# that breaks compatibility shows up here within a day. The live-server
+# suites are not part of it: they skip cleanly without a server binary.
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install against the newest published framework releases
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install livekit-plugins-openai pytest
+      - name: Import smoke test
+        run: python -c "import livekit.plugins.lingospeak; print(livekit.plugins.lingospeak.__version__)"
+      - name: Python test suite
+        run: python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+
+  node:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nodejs/livekit-plugins-lingospeak
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
+      - name: Install (exact development tree from the lockfile)
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Node test suite
+        run: npm test

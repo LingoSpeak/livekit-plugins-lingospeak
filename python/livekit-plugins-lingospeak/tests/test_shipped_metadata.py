@@ -5,9 +5,12 @@ stay customer-facing: no internal test infrastructure, no stale release
 guidance and no implementation detail. Contributor-only instructions live
 in DEVELOPMENT.md beside it, which the sdist allowlist excludes.
 
-Direct dependencies and the build backend are exact-pinned in
-pyproject.toml; every transitive version is pinned in constraints.txt so
-test, audit and release environments resolve to the same tree.
+The build backend is exact-pinned in pyproject.toml. Direct dependencies
+declare supported ranges there (a tested floor, below the next major), so
+an end-user install resolves beside the customer's own current stack
+instead of forcing it back to one exact version; every transitive
+version is pinned in constraints.txt so test, audit and release
+environments resolve to the same tree.
 """
 
 from __future__ import annotations
@@ -117,19 +120,45 @@ def test_build_backend_is_exact_pinned() -> None:
     assert requires[0].lower().startswith("hatchling==")
 
 
-def test_direct_dependencies_are_exact_pinned() -> None:
+RANGE_RE = re.compile(r"^([A-Za-z0-9._-]+)>=((?:\d+)\.(?:\d+)\.(?:\d+)),<2$")
+
+# Tested floors for the shipped ranges: the oldest release of each direct
+# dependency the plugin suite passes against. Raising a floor requires
+# re-running the suite on the new floor; lowering one requires the same.
+SUPPORTED_FLOORS = {
+    "livekit-agents": (1, 9, 2),
+    "livekit": (1, 2, 1),
+}
+
+
+def _version_tuple(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split("."))
+
+
+def test_direct_dependencies_declare_supported_ranges() -> None:
+    declared: dict[str, tuple[int, ...]] = {}
     for declaration in _pyproject()["project"]["dependencies"]:
-        assert EXACT_PIN_RE.match(declaration), declaration
+        match = RANGE_RE.match(declaration)
+        assert match, f"direct dependency is not a floor-bounded range: {declaration}"
+        declared[match.group(1).lower()] = _version_tuple(match.group(2))
+    assert declared == SUPPORTED_FLOORS
 
 
 def test_constraints_pin_the_full_transitive_tree() -> None:
     pins = _constraints()
-    # Direct pins must agree with pyproject.toml.
+    # The pinned direct versions must satisfy the shipped ranges (the
+    # reproducible tree resolves inside the ranges end users get).
     for declaration in _pyproject()["project"]["dependencies"]:
-        match = EXACT_PIN_RE.match(declaration)
+        match = RANGE_RE.match(declaration)
         assert match, declaration
         name = match.group(1).lower().replace("_", "-")
-        assert pins.get(name) == match.group(2), f"{name} missing or differs in constraints"
+        pinned = pins.get(name)
+        assert pinned, f"{name} missing in constraints"
+        pinned_tuple = _version_tuple(pinned)
+        assert pinned_tuple >= _version_tuple(match.group(2)), (
+            f"{name} pinned below its shipped floor in constraints"
+        )
+        assert pinned_tuple[0] < 2, f"{name} pinned outside its shipped range in constraints"
     # The tree is far larger than the two direct dependencies; a
     # constraints file with only direct pins would not pin transitives.
     # The exact count and the spot pins below are the staleness guard:
