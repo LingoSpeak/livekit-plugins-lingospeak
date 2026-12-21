@@ -50,7 +50,10 @@ EXEMPT_PATHS = [
 
 SKIP_DIR_NAMES = {".git", ".venv", "__pycache__", "dist", "node_modules"}
 
-EXPECTED_PYPROJECTS = ["python/livekit-plugins-lingospeak/pyproject.toml"]
+EXPECTED_PYPROJECTS = [
+    "python/livekit-plugins-lingospeak/pyproject.toml",
+    "python/pipecat-lingospeak/pyproject.toml",
+]
 EXPECTED_PACKAGE_JSONS = ["nodejs/livekit-plugins-lingospeak/package.json"]
 
 FORBIDDEN_PYTHON_TOP_LEVELS = {
