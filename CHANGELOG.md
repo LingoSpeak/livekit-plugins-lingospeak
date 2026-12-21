@@ -5,6 +5,58 @@ this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+This release installs beside your current LiveKit agent stack. Both
+packages now declare supported version ranges instead of exact pins,
+and playback timing and idle motion were tuned so the picture stays
+smooth through interruptions and pauses.
+
+### Python (`livekit-plugins-lingospeak`)
+
+#### Added
+
+- A Pipecat video service package was added in the repository. It is
+  not published to a registry in this release, so there is nothing new
+  to install from it yet.
+
+#### Changed
+
+- Supported ranges replace exact pins. `livekit-agents` 1.9.2 or
+  later (below version 2) and `livekit` 1.2.1 or later (below
+  version 2) install beside the current releases your own stack
+  already uses, instead of forcing the whole stack back to one exact
+  version.
+- Avatar models now warm up while the room connection is being made,
+  instead of on the first reply, so the first frames are ready sooner.
+- Playback timing was retuned. The avatar video now sits one frame
+  behind its audio, and presented audio is no longer held back.
+- Video encoding settings can now be read from environment variables.
+
+#### Fixed
+
+- Interrupted replies now close from the last picture the audience
+  actually saw, instead of the last frame produced, so the head no
+  longer jumps when an interrupt lands.
+- The picture no longer freezes while idle or transition frames are
+  being prepared. Held idle slots are filled with paired repeats,
+  silence is paired with tail repeats, and the first speech frames
+  are paired with audio at the segment head.
+- A reply segment now ends cleanly when idle frames keep failing to
+  draw, instead of the session waiting on a segment that never
+  finishes.
+- A playback finished message with invalid contents no longer strands
+  the segment it belongs to.
+
+### Node (`@lingospeak/livekit-plugin-lingospeak`)
+
+#### Changed
+
+- `@livekit/agents` and `@livekit/rtc-node` are now peer dependencies
+  (`^1.11.0` and `^1.2.4`) instead of bundled copies, so your app and
+  the plugin share one copy of each framework. Install them beside
+  the plugin, as shown in the README.
+
 ## [0.2.0] - 2026-12-17
 
 This release covers everything merged since the last published builds
