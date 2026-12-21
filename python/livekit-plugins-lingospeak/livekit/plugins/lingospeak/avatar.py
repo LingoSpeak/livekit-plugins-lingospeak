@@ -1931,15 +1931,40 @@ class LingospeakVideoGenerator(
                     self._cached_idle_time = time.monotonic()
                 if frame.idle and not segment.implicit and not segment.started:
                     # Hold an idle-fallback frame queued ahead of a real
-                    # segment's first presented frame: yielding it, with
-                    # or without a paired silence frame, presents a video
-                    # frame for the segment before its first audio frame
-                    # and moves the segment's presented base one frame
-                    # period ahead of the canonical first-pair anchoring.
-                    # The pace slot has run and the picture bookkeeping
-                    # above stands, so cover repeats can hold this idle
-                    # picture; the frame itself is dropped, not yielded,
-                    # so it takes no yielded serial.
+                    # segment's first presented frame: yielding the frame
+                    # itself presents video for the segment before its
+                    # first audio frame and moves the segment's presented
+                    # base one frame period ahead of the canonical
+                    # first-pair anchoring. The frame itself is dropped,
+                    # not yielded, so it takes no yielded serial and the
+                    # bookkeeping above stands (its idle picture is the
+                    # cover source). The pace slot has already run, so
+                    # fill it with a paired cover repeat instead of
+                    # dropping silently: each held frame otherwise burns
+                    # one pace slot with no yield and stalls presentation
+                    # for (held + 1) slots until the first speech pair
+                    # (the 162-204 ms sender-RTP gap at the segment head
+                    # in the ai111 preroll, container frame 79 in 5/5
+                    # calls). Pairing one silence frame with the repeat
+                    # keeps both tracks' cumulative times advancing
+                    # together through the held slots, mirroring the
+                    # producer-branch cover repeats, so the first speech
+                    # pair lands at the same cumulative offset as without
+                    # the fill. No playback event or heard count is
+                    # charged to the repeat.
+                    cached = self._cover_source()
+                    if cached is None:
+                        continue
+                    silence = self._silence_frame()
+                    self.stats["audio_frames_yielded"] += 1
+                    self.stats["audio_samples_yielded"] += silence.samples_per_channel
+                    if self._tap is not None:
+                        self._tap.audio(silence, segment_seq=None)
+                    yield silence
+                    repeat_frame = self._repeat_frame(cached)
+                    if self._tap is not None:
+                        self._tap.video(repeat_frame, idle=True, segment_seq=None)
+                    yield repeat_frame
                     continue
                 self._note_yielded(frame)
                 self._log_frame_yield(self._yield_kind(frame), frame)

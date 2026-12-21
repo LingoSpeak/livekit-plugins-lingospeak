@@ -1933,28 +1933,49 @@ def test_empty_pump_mid_segment_holds_idle_frames_before_speech() -> None:
                 await gen.push_audio(frame)
             consumer = asyncio.create_task(consume())
             # The pump stays gated, so the loop keeps drawing idle frames
-            # for the producer segment. They are held, not yielded: the
-            # segment has not presented its first frame yet, so yielding
-            # one (paired or not) would present a frame for the segment
-            # before its first audio frame.
+            # for the producer segment. The frames themselves are held,
+            # not yielded: the segment has not presented its first frame
+            # yet, so yielding one would present a frame for the segment
+            # before its first audio frame. Each held frame's pace slot
+            # instead fills with a paired cover repeat (silence plus the
+            # idle picture), so presentation keeps its cadence instead
+            # of stalling for the held count until the first speech
+            # pair. No playback event is charged to the repeats.
             deadline = time.monotonic() + 5
             while gen.stats["idle_frames"] < 3 and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
             assert gen.stats["idle_frames"] >= 3
             await asyncio.sleep(0.1)
-            assert received == []
+            snapshot = list(received)
+            assert snapshot, "held pace slots yielded nothing"
+            assert isinstance(snapshot[0], rtc.AudioFrame)
+            audios = [i for i in snapshot if isinstance(i, rtc.AudioFrame)]
+            videos = [i for i in snapshot if isinstance(i, rtc.VideoFrame)]
+            assert all(not any(a.data) for a in audios)
+            assert all(bytes(v.data)[0] == 255 for v in videos)
+            # Pairs land silence-first; a snapshot can catch the last
+            # pair between its two yields.
+            assert len(audios) - len(videos) in (0, 1)
             assert events == []
             fake.released = True
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
             await asyncio.wait_for(consumer, timeout=5)
             consumer = None
             videos = [i for i in received if isinstance(i, rtc.VideoFrame)]
-            assert len(videos) == 5
-            assert all(bytes(v.data)[0] != 255 for v in videos)
-            # Presentation starts at the first speech pair: speech audio
-            # first, with no idle video or paired silence ahead of it.
-            assert isinstance(received[0], rtc.AudioFrame)
-            assert any(received[0].data)
+            speech_videos = [v for v in videos if bytes(v.data)[0] != 255]
+            assert len(speech_videos) == 5
+            # Presentation starts at the first speech pair: the first
+            # speech audio is immediately followed by its speech video,
+            # with no idle video landing between them. The cover repeats
+            # before it pair silence-first, so both tracks advanced
+            # together through the held slots.
+            first_speech_audio = next(
+                i
+                for i, item in enumerate(received)
+                if isinstance(item, rtc.AudioFrame) and any(item.data)
+            )
+            assert isinstance(received[first_speech_audio + 1], rtc.VideoFrame)
+            assert bytes(received[first_speech_audio + 1].data)[0] != 255
             assert events == [("started",), ("finished", False, 0.2)]
         finally:
             await gen.aclose()
@@ -2693,10 +2714,19 @@ def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
             assert 3 <= fake.pump_calls <= 3 + bound
             fake.idle_release.set()
             # The drawn idle frame is held, not yielded: the producer
-            # segment exists but has not started presenting, so nothing
-            # presents while pumps stay empty.
+            # segment exists but has not started presenting, so no real
+            # frame presents while pumps stay empty. Its pace slot fills
+            # with a paired cover repeat (silence plus the idle picture)
+            # instead of dropping silently.
             await asyncio.sleep(0.1)
-            assert received == []
+            snapshot = list(received)
+            assert snapshot, "held pace slot yielded nothing"
+            assert isinstance(snapshot[0], rtc.AudioFrame)
+            audios = [i for i in snapshot if isinstance(i, rtc.AudioFrame)]
+            videos = [i for i in snapshot if isinstance(i, rtc.VideoFrame)]
+            assert all(not any(a.data) for a in audios)
+            assert all(bytes(v.data)[0] == 255 for v in videos)
+            assert len(audios) - len(videos) in (0, 1)
             assert gen.stats["idle_frames"] >= 1
         finally:
             fake.idle_release.set()
