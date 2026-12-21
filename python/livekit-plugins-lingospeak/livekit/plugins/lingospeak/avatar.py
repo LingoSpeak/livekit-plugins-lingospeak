@@ -2180,13 +2180,33 @@ class LingospeakVideoGenerator(
                     while not pump_task.done():
                         if await self._wait_poke_lands(pump_task):
                             break
-                        stop, item = await self._repeat_frame_paced(
-                            self._repeat_source(), "repeat-pump-wait"
-                        )
+                        # A started tail segment still owes its last
+                        # frames and their paired audio: repeats covering
+                        # this pump pair silence like the producer-branch
+                        # repeats, or every later tail mouth shape shifts
+                        # late by the accumulated wait.
+                        tail_segment = self._yield_segment()
+                        if (
+                            tail_segment is not None
+                            and tail_segment.started
+                            and not tail_segment.end_pending
+                        ):
+                            stop, item = await self._repeat_frame_paced(
+                                self._repeat_source(),
+                                "repeat-pump-wait",
+                                pair_silence=True,
+                            )
+                        else:
+                            stop, item = await self._repeat_frame_paced(
+                                self._repeat_source(), "repeat-pump-wait"
+                            )
                         if item is not None:
-                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
-                                self._tap.video(item, idle=True, segment_seq=None)
-                            yield item
+                            for _paired in item if isinstance(item, tuple) else (item,):
+                                if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                    self._tap.video(_paired, idle=True, segment_seq=None)
+                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                    self._tap.audio(_paired, segment_seq=None)
+                                yield _paired
                         if stop:
                             return
                     pumped = await pump_task
@@ -2258,13 +2278,32 @@ class LingospeakVideoGenerator(
                     while not idle_task.done():
                         if await self._wait_poke_lands(idle_task):
                             break
-                        stop, item = await self._repeat_frame_paced(
-                            self._repeat_source(), "repeat-idle-draw"
-                        )
+                        # Same pairing rule as the tail pump above: while
+                        # a started segment is still presenting, idle-draw
+                        # cover repeats pair silence so the video track
+                        # does not advance ahead of its paired audio.
+                        tail_segment = self._yield_segment()
+                        if (
+                            tail_segment is not None
+                            and tail_segment.started
+                            and not tail_segment.end_pending
+                        ):
+                            stop, item = await self._repeat_frame_paced(
+                                self._repeat_source(),
+                                "repeat-idle-draw",
+                                pair_silence=True,
+                            )
+                        else:
+                            stop, item = await self._repeat_frame_paced(
+                                self._repeat_source(), "repeat-idle-draw"
+                            )
                         if item is not None:
-                            if self._tap is not None and isinstance(item, rtc.VideoFrame):
-                                self._tap.video(item, idle=True, segment_seq=None)
-                            yield item
+                            for _paired in item if isinstance(item, tuple) else (item,):
+                                if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                    self._tap.video(_paired, idle=True, segment_seq=None)
+                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                    self._tap.audio(_paired, segment_seq=None)
+                                yield _paired
                         if stop:
                             return
                     idle = await idle_task
