@@ -132,6 +132,12 @@ npm run build                     # tsc -> dist/
 npm pack --dry-run                # tarball allowlist: dist, README.md, LICENSE (+ package.json)
 ```
 
+`bash scripts/check.sh` runs the Python gates above plus the offline
+quality gate for the plugins surface (the Node legs above stay manual).
+The gate needs its corpus and environment configured as listed at the
+top of `scripts/check.sh`, and it fails closed in preflight, naming
+each missing item, when they are not.
+
 Record the runtime commit the helper will be built from:
 `git -C <RUNTIME> rev-parse HEAD` -> `RUNTIME_COMMIT`. The `v0.1.0` notes
 record the runtime commit, the exact build command, and rustc version this
