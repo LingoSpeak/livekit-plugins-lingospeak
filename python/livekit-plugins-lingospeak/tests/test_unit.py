@@ -1912,44 +1912,55 @@ def _record_playback(gen: LingospeakVideoGenerator, events: list) -> None:
     )
 
 
-def test_empty_pump_mid_segment_yields_paced_idle_frames_before_speech() -> None:
+def test_empty_pump_mid_segment_holds_idle_frames_before_speech() -> None:
     async def scenario() -> None:
         fake = GatedPumpEngine()
         gen = make_generator(fake)
         events: list = []
         _record_playback(gen, events)
         agen = gen.__aiter__()
+        received: list = []
+        consumer = None
+
+        async def consume() -> None:
+            async for item in agen:
+                received.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+
         try:
             for frame in tone_frames(24000, 0.2):
                 await gen.push_audio(frame)
-            idle_items = []
-            idle_videos = []
-            while len(idle_videos) < 3:
-                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
-                idle_items.append(item)
-                if isinstance(item, rtc.VideoFrame):
-                    idle_videos.append(item)
-            # Each paced idle frame before speech pairs a silence frame:
-            # the producer segment already exists, so a video-only yield
-            # would shift the segment's presented base by one frame.
-            assert len(idle_items) == 6
-            for audio, video in zip(idle_items[::2], idle_items[1::2]):
-                assert isinstance(audio, rtc.AudioFrame)
-                assert not any(audio.data)
-                assert isinstance(video, rtc.VideoFrame)
-                assert bytes(video.data)[0] == 255
+            consumer = asyncio.create_task(consume())
+            # The pump stays gated, so the loop keeps drawing idle frames
+            # for the producer segment. They are held, not yielded: the
+            # segment has not presented its first frame yet, so yielding
+            # one (paired or not) would present a frame for the segment
+            # before its first audio frame.
+            deadline = time.monotonic() + 5
+            while gen.stats["idle_frames"] < 3 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert gen.stats["idle_frames"] >= 3
+            await asyncio.sleep(0.1)
+            assert received == []
             assert events == []
-            assert gen.stats["idle_frames"] == 3
             fake.released = True
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-            rest = await collect_until_segment_end(agen)
-            videos = [i for i in rest if isinstance(i, rtc.VideoFrame)]
+            await asyncio.wait_for(consumer, timeout=5)
+            consumer = None
+            videos = [i for i in received if isinstance(i, rtc.VideoFrame)]
             assert len(videos) == 5
             assert all(bytes(v.data)[0] != 255 for v in videos)
+            # Presentation starts at the first speech pair: speech audio
+            # first, with no idle video or paired silence ahead of it.
+            assert isinstance(received[0], rtc.AudioFrame)
+            assert any(received[0].data)
             assert events == [("started",), ("finished", False, 0.2)]
         finally:
-            await aclose_quietly(agen)
             await gen.aclose()
+            if consumer is not None:
+                await asyncio.gather(consumer, return_exceptions=True)
+            await aclose_quietly(agen)
 
     asyncio.run(scenario())
 
@@ -2601,6 +2612,28 @@ class _LatePumpEngine(FakeEngine):
         return super().pump_frames(presented)
 
 
+class _BlockingIdleEngine(_LatePumpEngine):
+    """Blocks the first idle draw after warmup until released.
+
+    The engine executor is single-threaded, so while the draw is
+    blocked no pump can advance: the pump-call count at that point is
+    the exact count the wait budget spent before drawing idle.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(empty_pumps=10**9)
+        self.idle_calls = 0
+        self.idle_blocked = threading.Event()
+        self.idle_release = threading.Event()
+
+    def idle_frame(self, presented=None) -> EngineFrame:  # type: ignore[override]
+        self.idle_calls += 1
+        if self.idle_calls == 2:  # warmup drew the first idle frame
+            self.idle_blocked.set()
+            self.idle_release.wait(timeout=10)
+        return super().idle_frame(presented)
+
+
 def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
     async def scenario() -> None:
         from livekit.plugins.lingospeak import avatar as avatar_module
@@ -2633,31 +2666,44 @@ def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
     async def scenario() -> None:
         from livekit.plugins.lingospeak import avatar as avatar_module
 
-        fake = _LatePumpEngine(empty_pumps=10**9)
+        fake = _BlockingIdleEngine()
         gen = make_generator(fake)
         agen = gen.__aiter__()
+        received: list = []
+        consumer = None
+
+        async def consume() -> None:
+            async for item in agen:
+                received.append(item)
+
         try:
             for frame in tone_frames(24000, 0.32):
                 await gen.push_audio(frame)
-            # The first idle frame pairs a silence frame (the producer
-            # segment exists but has not started presenting): yielding
-            # it video-only would shift the segment's presented base.
-            silence = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            assert isinstance(silence, rtc.AudioFrame)
-            assert not any(silence.data)
-            first = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            assert isinstance(first, rtc.VideoFrame)
-            assert bytes(first.data)[0] == 255
+            consumer = asyncio.create_task(consume())
+            deadline = time.monotonic() + 5
+            while not fake.idle_blocked.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert fake.idle_blocked.is_set()
             # Warmup pump + inline pumps: retries happened, bounded by the
             # wait cap, which stays under the 5-identical-pair frozen floor.
-            # One further pump may come from the background top-up poke the
-            # queued idle frame triggers before it yields.
+            # The blocked draw freezes the count: no pump can run on the
+            # single engine executor while the idle draw holds it.
             bound = avatar_module.MIDSEGMENT_PUMP_WAIT_MAX_FRAMES
             assert bound < 5
             assert 3 <= fake.pump_calls <= 3 + bound
+            fake.idle_release.set()
+            # The drawn idle frame is held, not yielded: the producer
+            # segment exists but has not started presenting, so nothing
+            # presents while pumps stay empty.
+            await asyncio.sleep(0.1)
+            assert received == []
+            assert gen.stats["idle_frames"] >= 1
         finally:
-            await aclose_quietly(agen)
+            fake.idle_release.set()
             await gen.aclose()
+            if consumer is not None:
+                await asyncio.gather(consumer, return_exceptions=True)
+            await aclose_quietly(agen)
 
     asyncio.run(scenario())
 
