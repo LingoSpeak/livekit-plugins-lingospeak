@@ -3083,3 +3083,174 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
                     task.cancel()
 
     asyncio.run(scenario())
+
+
+class StreamingEngine(FakeEngine):
+    """FakeEngine whose poke streams each frame to `on_frame` as drawn.
+
+    The first streamed frame of a poke holds the batch open on
+    `batch_gate` until the test releases it, so a test can observe
+    presentation before the poke returns.
+    """
+
+    supports_frame_streaming = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.batch_gate = threading.Event()
+        self.pump_holding = threading.Event()
+        self.pump_returned = threading.Event()
+        self.streamed = 0
+
+    def pump_frames(self, presented=None, on_frame=None):
+        self.pump_presented.append(presented)
+        if self._closing_pending:
+            batch = self._closing_pending
+            self._closing_pending = []
+            return batch
+        frames: list[EngineFrame] = []
+        held = False
+        while self._replies:
+            chunks, closed = self._replies[0]
+            if not chunks:
+                if closed:
+                    self._replies.popleft()
+                    continue
+                break
+            piece = chunks.popleft()
+            ends = closed and not chunks
+            frame = self._frame(piece, ends=ends)
+            frames.append(frame)
+            if on_frame is not None:
+                self.streamed += 1
+                on_frame(frame)
+                if not held:
+                    held = True
+                    self.pump_returned.clear()
+                    self.pump_holding.set()
+                    # Bounded so a failed assert cannot wedge the suite
+                    # on the single engine executor thread.
+                    self.batch_gate.wait(timeout=10)
+            if ends:
+                self._replies.popleft()
+        if not self._replies:
+            self.flushed = False
+        self.pump_returned.set()
+        return frames
+
+
+def _speech_audio(items) -> list:
+    return [
+        item
+        for item in items
+        if isinstance(item, rtc.AudioFrame)
+        and not getattr(item, "_lingospeak_silence", False)
+    ]
+
+
+def test_streaming_poke_yields_first_frame_before_batch_completes():
+    async def scenario() -> None:
+        fake = StreamingEngine()
+        gen = make_generator(fake)
+        items: list = []
+        ended = asyncio.Event()
+
+        async def consume() -> None:
+            async for item in gen:
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    ended.set()
+                    return
+
+        async def push_all() -> None:
+            for frame in tone_frames(16000, 0.4, frame_ms=40):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+        consume_task = asyncio.ensure_future(consume())
+        # Let presentation start (idle yields) before audio arrives, as
+        # in a real call where the mic path takes over a second; pushing
+        # at t=0 races the first idle draw against the first poke for
+        # the single engine executor.
+        for _ in range(200):
+            if items:
+                break
+            await asyncio.sleep(0.005)
+        assert items
+        push_task = asyncio.ensure_future(push_all())
+        try:
+            for _ in range(400):
+                if _speech_audio(items):
+                    break
+                await asyncio.sleep(0.005)
+            # The first speech frame presents while the poke still holds
+            # the rest of its batch open on the engine thread.
+            assert _speech_audio(items)
+            assert fake.pump_holding.is_set()
+            assert not fake.pump_returned.is_set()
+            fake.batch_gate.set()
+            await asyncio.wait_for(push_task, timeout=20)
+            await asyncio.wait_for(ended.wait(), timeout=20)
+            # Every streamed frame presents exactly once: no loss, no
+            # duplicate queueing of the returned batch.
+            assert len(_speech_audio(items)) == 10
+            assert fake.streamed >= 10
+        finally:
+            fake.batch_gate.set()
+            await gen.aclose()
+            for task in (push_task, consume_task):
+                if not task.done():
+                    task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_streaming_poke_interrupt_drops_frames_drawn_after_it():
+    async def scenario() -> None:
+        fake = StreamingEngine()
+        gen = make_generator(fake)
+        items: list = []
+        ended = asyncio.Event()
+
+        async def consume() -> None:
+            async for item in gen:
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    ended.set()
+                    return
+
+        async def push_all() -> None:
+            for frame in tone_frames(16000, 0.4, frame_ms=40):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+        consume_task = asyncio.ensure_future(consume())
+        for _ in range(200):
+            if items:
+                break
+            await asyncio.sleep(0.005)
+        assert items
+        push_task = asyncio.ensure_future(push_all())
+        try:
+            for _ in range(400):
+                if _speech_audio(items):
+                    break
+                await asyncio.sleep(0.005)
+            assert _speech_audio(items)
+            assert fake.pump_holding.is_set()
+            yielded_at_interrupt = len(_speech_audio(items))
+            gen.clear()
+            fake.batch_gate.set()
+            await asyncio.wait_for(ended.wait(), timeout=20)
+            # Frames the held poke drew after the interrupt never
+            # present; the segment ends interrupted.
+            assert len(_speech_audio(items)) <= yielded_at_interrupt + 1
+            assert items[-1].interrupted is True
+        finally:
+            fake.batch_gate.set()
+            await gen.aclose()
+            for task in (push_task, consume_task):
+                if not task.done():
+                    task.cancel()
+
+    asyncio.run(scenario())

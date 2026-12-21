@@ -146,6 +146,7 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 from array import array
 from collections import deque
@@ -1065,6 +1066,15 @@ class LingospeakVideoGenerator(
         self._out_rate: int | None = None
         self._next_due: float | None = None
         self._epoch = 0
+        # Guards serial assignment and the queue append a streaming poke
+        # makes from the engine executor thread against the event-loop
+        # thread's interrupt drop: the epoch check plus append in the
+        # streaming callback and the epoch bump plus queue clear in
+        # `_interrupt_local` must be atomic against each other, or a
+        # stale frame can land in the queues after an interrupt cleared
+        # them. Re-entrant because the callback tags under the lock and
+        # `_tag_received` locks itself.
+        self._stream_lock = threading.RLock()
         self._closing_drain_pending = False
         self._closing_tail: deque = deque()
         # Handed-out frame serials for anchored interrupts: every frame the
@@ -1558,6 +1568,10 @@ class LingospeakVideoGenerator(
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
+        with self._stream_lock:
+            self._interrupt_local_locked()
+
+    def _interrupt_local_locked(self) -> None:
         self._epoch += 1
         self._closing_drain_pending = True
         # A reply flushed before this interrupt has its cross-fade tail
@@ -2046,6 +2060,11 @@ class LingospeakVideoGenerator(
                     if task is not None and await self._wait_poke_lands(task):
                         if self._queue or self._pending:
                             continue
+                    elif task is not None and (self._queue or self._pending):
+                        # A streaming poke queues each frame as it draws:
+                        # present the queued frame instead of a repeat
+                        # while the rest of the batch still draws.
+                        continue
                     elif task is not None:
                         stop, item = await self._repeat_frame_paced(
                             self._cover_source(),
@@ -2072,8 +2091,15 @@ class LingospeakVideoGenerator(
                     pump_task = asyncio.ensure_future(
                         self._pump_pending(reset_idle=True)
                     )
+                    streamed_yield = False
                     while not pump_task.done():
                         if await self._wait_poke_lands(pump_task):
+                            break
+                        if self._queue or self._pending:
+                            # A streaming poke queues each frame as it
+                            # draws: present the queued frame below and
+                            # let the poke keep queueing behind it.
+                            streamed_yield = True
                             break
                         stop, item = await self._repeat_frame_paced(
                             self._cover_source(),
@@ -2089,7 +2115,14 @@ class LingospeakVideoGenerator(
                                 yield _paired
                         if stop:
                             return
-                    pumped = await pump_task
+                    if streamed_yield:
+                        # The poke keeps queueing in the background; its
+                        # bookkeeping runs when it lands, and only an
+                        # unexpected failure needs logging here.
+                        pump_task.add_done_callback(_log_pump_task_error)
+                        pumped = True
+                    else:
+                        pumped = await pump_task
                 else:
                     pumped = await self._pump_pending(reset_idle=True)
                 if pumped is not False:
@@ -2402,10 +2435,11 @@ class LingospeakVideoGenerator(
         consume theirs, so serials stay aligned with the helper's count of
         handed-out frames.
         """
-        for frame in frames:
-            if getattr(frame, "_lingospeak_serial", None) is None:
-                frame._lingospeak_serial = self._next_serial
-                self._next_serial += 1
+        with self._stream_lock:
+            for frame in frames:
+                if getattr(frame, "_lingospeak_serial", None) is None:
+                    frame._lingospeak_serial = self._next_serial
+                    self._next_serial += 1
 
     def _note_yielded(self, frame) -> None:
         """Records `frame`'s serial as the last one yielded downstream."""
@@ -2785,8 +2819,28 @@ class LingospeakVideoGenerator(
         frames and segments for the queue-empty poke to handle.
         """
         epoch = self._epoch
+        streamed = getattr(self._engine, "supports_frame_streaming", False)
+
+        def _on_frame(frame, _epoch=epoch):
+            # Runs on the engine executor thread as each frame is drawn:
+            # tag and queue it now so presentation can start on the
+            # first frame while the rest of the batch still draws. The
+            # epoch check and the append share the interrupt lock, so a
+            # frame drawn across an interrupt is dropped, never queued
+            # behind the interrupt's clear.
+            with self._stream_lock:
+                self._tag_received([frame])
+                if _epoch == self._epoch and not self._closed:
+                    self._pending.append(frame)
+                    self._top_up_queue()
+
         try:
-            frames = await self._run_engine(self._engine.pump_frames)
+            if streamed:
+                frames = await self._run_engine(
+                    self._engine.pump_frames, None, _on_frame
+                )
+            else:
+                frames = await self._run_engine(self._engine.pump_frames)
         except EngineError as exc:
             self._note_engine_error(exc, "pump")
             if clear_on_error:
@@ -2812,7 +2866,12 @@ class LingospeakVideoGenerator(
             if segment is not None:
                 segment.idle_after_reply_end = 0
         self._midsegment_waits = 0
-        self._queue_pumped(frames)
+        # A streaming batch already queued each frame as it was drawn;
+        # queueing the returned list again would duplicate it. Frames
+        # drawn before an error under `clear_on_error=False` likewise
+        # stay queued: they were validly handed out before the failure.
+        if not streamed:
+            self._queue_pumped(frames)
         return True
 
     async def _pace(self) -> None:
@@ -2985,6 +3044,14 @@ def _log_future_error(future) -> None:
     error = future.exception()
     if error is not None:
         log.warning("lingospeak engine interrupt failed: %s", error)
+
+
+def _log_pump_task_error(task) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        log.warning("lingospeak background pump failed: %s", error)
 
 
 def _log_play_at_future_error(future) -> None:

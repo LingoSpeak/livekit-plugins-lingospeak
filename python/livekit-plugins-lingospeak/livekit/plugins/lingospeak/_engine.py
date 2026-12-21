@@ -163,8 +163,15 @@ class Engine(Protocol):
         """Interrupts the current reply, closing from `presented`."""
         ...
 
-    def pump_frames(self, presented: int | None = None) -> list[EngineFrame]:
-        """Pokes the engine until it has nothing drawn; returns every frame drawn."""
+    def pump_frames(
+        self, presented: int | None = None, on_frame=None
+    ) -> list[EngineFrame]:
+        """Pokes the engine until it has nothing drawn; returns every frame drawn.
+
+        Engines with `supports_frame_streaming` also invoke `on_frame`
+        with each frame as it is drawn, before the batch completes, so
+        a caller can present the first frame while the rest still draw.
+        """
         ...
 
     def idle_frame(self, presented: int | None = None) -> EngineFrame:
@@ -220,6 +227,10 @@ class SubprocessEngine:
 
     _broken: bool = False
     _io_timeout: float = DEFAULT_IO_TIMEOUT
+    # Frames stream to the caller's callback as they are drawn (see
+    # `pump_frames`), so the generator can present the first frame of a
+    # batch while the rest still draw instead of after the whole poke.
+    supports_frame_streaming = True
 
     def __init__(
         self,
@@ -435,7 +446,9 @@ class SubprocessEngine:
         with self._lock:
             self._write_message(CMD_INTERRUPT, payload)
 
-    def pump_frames(self, presented: int | None = None) -> list[EngineFrame]:
+    def pump_frames(
+        self, presented: int | None = None, on_frame=None
+    ) -> list[EngineFrame]:
         """Pokes the engine until it has nothing drawn, and returns every frame drawn.
 
         `presented` is the handed-out serial of the last frame this caller
@@ -466,10 +479,13 @@ class SubprocessEngine:
                     break
                 if kind == MSG_FRAME:
                     try:
-                        frames.append(_parse_frame(payload))
+                        frame = _parse_frame(payload)
                     except EngineError:
                         self._broken = True
                         raise
+                    frames.append(frame)
+                    if on_frame is not None:
+                        on_frame(frame)
                 elif kind == MSG_ENGINE_ERROR:
                     error = payload.decode("utf-8", "replace")
                 else:
