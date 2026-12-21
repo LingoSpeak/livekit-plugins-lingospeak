@@ -2003,7 +2003,7 @@ class LingospeakVideoGenerator(
                             continue
                     elif task is not None:
                         stop, item = await self._repeat_frame_paced(
-                            self._repeat_source(),
+                            self._cover_source(),
                             f"repeat-speech-start seg={segment.seq}",
                             pair_silence=True,
                         )
@@ -2031,7 +2031,7 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(pump_task):
                             break
                         stop, item = await self._repeat_frame_paced(
-                            self._repeat_source(),
+                            self._cover_source(),
                             "repeat-pump-wait",
                             pair_silence=True,
                         )
@@ -2106,7 +2106,7 @@ class LingospeakVideoGenerator(
                             if await self._wait_poke_lands(idle_task):
                                 break
                             stop, item = await self._repeat_frame_paced(
-                                self._repeat_source(),
+                                self._cover_source(),
                                 "repeat-idle-draw",
                                 pair_silence=True,
                             )
@@ -2198,7 +2198,7 @@ class LingospeakVideoGenerator(
                             )
                         else:
                             stop, item = await self._repeat_frame_paced(
-                                self._repeat_source(), "repeat-pump-wait"
+                                self._cover_source(), "repeat-pump-wait"
                             )
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
@@ -2252,7 +2252,7 @@ class LingospeakVideoGenerator(
                         continue
                 elif task is not None:
                     stop, item = await self._repeat_frame_paced(
-                        self._repeat_source(), "repeat-idle"
+                        self._cover_source(), "repeat-idle"
                     )
                     if item is not None:
                         if self._tap is not None and isinstance(item, rtc.VideoFrame):
@@ -2295,7 +2295,7 @@ class LingospeakVideoGenerator(
                             )
                         else:
                             stop, item = await self._repeat_frame_paced(
-                                self._repeat_source(), "repeat-idle-draw"
+                                self._cover_source(), "repeat-idle-draw"
                             )
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
@@ -2378,6 +2378,29 @@ class LingospeakVideoGenerator(
         ):
             return self._last_presented_frame
         return self._last_yielded_frame
+
+    def _cover_source(self):
+        """The picture a paced repeat holds while no segment presents.
+
+        Repeats covering a draw wait before the yield segment has
+        started presenting (true silence between segments, or before
+        the first segment) hold the cached idle picture when one
+        exists, not the last yielded frame: the last frame of the
+        previous segment is a speech pose held for the whole wait,
+        mouth open in silence. Once a segment has started
+        presenting, repeats keep holding the last yielded picture so
+        the speech pose does not flash to rest mid-segment; their
+        silence pairing is unchanged. The single engine executor is
+        busy with the draw being covered, so no live idle frame can
+        land during the cover; live idle frames resume the moment a
+        draw lands, as before.
+        """
+        segment = self._yield_segment()
+        if segment is not None and segment.started:
+            return self._repeat_source()
+        if self._cached_idle_frame is not None:
+            return self._cached_idle_frame
+        return self._repeat_source()
 
     def note_presented_frame(self, video_frame) -> None:
         """Records a video frame the runner pushed to the synchronizer.

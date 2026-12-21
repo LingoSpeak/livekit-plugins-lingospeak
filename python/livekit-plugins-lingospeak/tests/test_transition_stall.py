@@ -356,6 +356,78 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
     assert worst <= frame_ms, f"speech pairing drifted {worst:.0f} ms from paired audio"
 
 
+def test_true_silence_gap_does_not_repeat_speech_picture():
+    # True silence between segments: no segment is presenting and no
+    # audio is owed, so paced repeats covering a slow idle draw must
+    # hold the idle picture, not the previous segment's last speech
+    # frame. Holding the speech frame freezes an open mouth in
+    # digital silence for the whole draw. Tail-debt repeats
+    # while a segment presents are the pairing case above and keep
+    # holding the last yielded picture.
+    async def scenario():
+        engine = SlowTransitionEngine(slow_idle=True)
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        events = []
+        first_end = asyncio.Event()
+
+        async def consume():
+            ends = 0
+            async for item in gen:
+                if isinstance(item, AudioSegmentEnd):
+                    events.append(("END", -1))
+                    ends += 1
+                    if ends == 1:
+                        first_end.set()
+                elif isinstance(item, rtc.VideoFrame):
+                    events.append(("V", item.data[0] if item.data else -1))
+
+        async def produce():
+            await asyncio.sleep(0.3)
+            await gen.push_pcm(_tone(1.0), RATE)
+            await gen.flush_segment()
+            await asyncio.wait_for(first_end.wait(), timeout=20)
+            await asyncio.sleep(1.0)
+            await gen.push_pcm(_tone(0.8), RATE)
+            await gen.flush_segment()
+
+        consumer = asyncio.create_task(consume())
+        producer = asyncio.create_task(produce())
+        try:
+            await asyncio.wait_for(producer, timeout=30)
+            deadline = time.monotonic() + 20
+            while sum(1 for kind, _ in events if kind == "END") < 2:
+                if time.monotonic() > deadline:
+                    break
+                await asyncio.sleep(0.1)
+        finally:
+            await gen.aclose()
+            await asyncio.gather(consumer, producer, return_exceptions=True)
+        return events
+
+    events = asyncio.run(scenario())
+    end_indexes = [i for i, (kind, _) in enumerate(events) if kind == "END"]
+    assert len(end_indexes) >= 2, f"only {len(end_indexes)} segment ends presented"
+    after_first_end = [tag for kind, tag in events[end_indexes[0] + 1:] if kind == "V"]
+    # The second reply's first presented speech frame carries tag 11
+    # (its first drawn frame is held for the playout buffer); the true
+    # silence gap is everything presented before it.
+    gap = []
+    for tag in after_first_end:
+        if tag == 11:
+            break
+        gap.append(tag)
+    # A 1.0 s tone feeds 25 chunks, so the first segment's last speech
+    # frame carries tag 34; it must never present after the segment end.
+    assert 34 not in gap, "speech picture repeated into the true-silence gap"
+    idle_in_gap = sum(1 for tag in gap if tag >= 200)
+    assert idle_in_gap >= 8, f"only {idle_in_gap} idle pictures presented in the gap"
+    seg2_speech = sum(1 for tag in after_first_end if 10 <= tag < 200)
+    assert seg2_speech >= 10, f"only {seg2_speech} second-reply speech videos presented"
+
+
 async def _run_idle_scenario(engine):
     config = LingospeakAvatarConfig(
         avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
