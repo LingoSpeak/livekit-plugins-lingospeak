@@ -3155,10 +3155,13 @@ def test_streaming_poke_yields_first_frame_before_batch_completes():
         items: list = []
         ended = asyncio.Event()
 
+        drained_at_end: list[tuple[int, int]] = []
+
         async def consume() -> None:
             async for item in gen:
                 items.append(item)
                 if isinstance(item, AudioSegmentEnd):
+                    drained_at_end.append((len(gen._queue), len(gen._pending)))
                     ended.set()
                     return
 
@@ -3192,9 +3195,13 @@ def test_streaming_poke_yields_first_frame_before_batch_completes():
             await asyncio.wait_for(push_task, timeout=20)
             await asyncio.wait_for(ended.wait(), timeout=20)
             # Every streamed frame presents exactly once: no loss, no
-            # duplicate queueing of the returned batch.
+            # duplicate queueing of the returned batch. The drained
+            # queues at segment end are the guard a re-queued batch
+            # would trip (it would sit behind the ends-reply frame,
+            # still queued when the end presents).
             assert len(_speech_audio(items)) == 10
-            assert fake.streamed >= 10
+            assert fake.streamed == 10
+            assert drained_at_end == [(0, 0)]
         finally:
             fake.batch_gate.set()
             await gen.aclose()
@@ -3242,9 +3249,15 @@ def test_streaming_poke_interrupt_drops_frames_drawn_after_it():
             gen.clear()
             fake.batch_gate.set()
             await asyncio.wait_for(ended.wait(), timeout=20)
-            # Frames the held poke drew after the interrupt never
-            # present; the segment ends interrupted.
+            # Frames the held poke drew across the interrupt never
+            # present; the segment ends interrupted. The poke did go
+            # on to stream more frames after the gate released (the
+            # interrupt discards unfed audio, so not all ten draw),
+            # but only the pre-interrupt yield (plus at most one
+            # frame already popped and pacing) presents.
             assert len(_speech_audio(items)) <= yielded_at_interrupt + 1
+            assert len(_speech_audio(items)) < 10
+            assert fake.streamed > len(_speech_audio(items))
             assert items[-1].interrupted is True
         finally:
             fake.batch_gate.set()
@@ -3254,3 +3267,90 @@ def test_streaming_poke_interrupt_drops_frames_drawn_after_it():
                     task.cancel()
 
     asyncio.run(scenario())
+
+
+class _GatedPopleftDeque(deque):
+    """Deque whose first loop-role `popleft` pauses mid-move until released.
+
+    Holds the interleaving open at exactly the point where an unlocked
+    `_top_up_queue` has popped a frame but not yet appended it, which
+    is where a concurrent streaming callback moving the next frame
+    swaps adjacent frames in `_queue`.
+    """
+
+    def __init__(self, *args, entered, gate):
+        super().__init__(*args)
+        self._entered = entered
+        self._gate = gate
+        self._armed = True
+
+    def popleft(self):
+        result = super().popleft()
+        if self._armed and threading.current_thread().name == "loop-role":
+            self._armed = False
+            self._entered.set()
+            self._gate.wait(timeout=5)
+        return result
+
+
+def test_top_up_queue_never_swaps_frames_under_streaming_callback():
+    class Sentinel:
+        pass
+
+    def scenario(initial, loop_call, extra, expected):
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        entered = threading.Event()
+        gate = threading.Event()
+        gen._pending = _GatedPopleftDeque(
+            list(initial), entered=entered, gate=gate
+        )
+        gen._queue = deque()
+        outcome: dict = {}
+
+        def loop_role():
+            try:
+                loop_call(gen)
+            except Exception as exc:  # noqa: BLE001 - surfaced below
+                outcome["loop_error"] = exc
+
+        def callback_role():
+            entered.wait(timeout=5)
+            with gen._stream_lock:
+                gen._pending.append(extra)
+                gen._top_up_queue()
+
+        loop_thread = threading.Thread(
+            target=loop_role, name="loop-role", daemon=True
+        )
+        loop_thread.start()
+        assert entered.wait(timeout=5)
+        callback_thread = threading.Thread(
+            target=callback_role, name="callback-role", daemon=True
+        )
+        callback_thread.start()
+        # Give the callback its chance to move its frame while the loop
+        # thread is paused between popleft and append. With the lock
+        # held across the loop thread's move, the callback waits and
+        # its frame lands behind, never ahead.
+        time.sleep(0.3)
+        gate.set()
+        loop_thread.join(timeout=5)
+        callback_thread.join(timeout=5)
+        assert not loop_thread.is_alive()
+        assert not callback_thread.is_alive()
+        assert "loop_error" not in outcome
+        assert list(gen._queue) == expected
+
+    first, second, third = Sentinel(), Sentinel(), Sentinel()
+    # Loop-top top-up over already-pending frames.
+    scenario(
+        [first, second], lambda gen: gen._top_up_queue(), third, [first, second, third]
+    )
+    # Pumped-batch extend plus top-up (`_queue_pumped`).
+    scenario(
+        [first],
+        lambda gen: gen._queue_pumped([second]),
+        third,
+        [first, second, third],
+    )

@@ -1095,6 +1095,11 @@ class LingospeakVideoGenerator(
         self._closing_lease_stopped = False
         self._topup_task: asyncio.Task | None = None
         self._closing_poke_task: asyncio.Future | None = None
+        # A pump backgrounded after a streamed yield (see the producer
+        # and tail pump waits in `_generate_loop`): tracked so `aclose`
+        # cancels it like the top-up task and an unexpected failure
+        # counts through `_note_engine_error` instead of only logging.
+        self._background_pump_task: asyncio.Task | None = None
         self._midsegment_waits = 0
         # The last yielded non-speech picture (BGRA bytes, width, height),
         # repeated paced while a transition poke draws in the background
@@ -1751,6 +1756,11 @@ class LingospeakVideoGenerator(
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            task = self._background_pump_task
+            self._background_pump_task = None
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             await self._run_engine(self._engine.close)
         finally:
             self._executor.shutdown(wait=True)
@@ -2116,10 +2126,12 @@ class LingospeakVideoGenerator(
                         if stop:
                             return
                     if streamed_yield:
-                        # The poke keeps queueing in the background; its
-                        # bookkeeping runs when it lands, and only an
-                        # unexpected failure needs logging here.
-                        pump_task.add_done_callback(_log_pump_task_error)
+                        # The poke keeps queueing in the background,
+                        # tracked like the top-up task so `aclose`
+                        # cancels it and an unexpected failure counts
+                        # through `_note_engine_error`.
+                        self._background_pump_task = pump_task
+                        pump_task.add_done_callback(self._background_pump_done)
                         pumped = True
                     else:
                         pumped = await pump_task
@@ -2255,8 +2267,15 @@ class LingospeakVideoGenerator(
                     # iteration, so a slow host draw stalled presentation
                     # for its whole duration even before any reply.
                     pump_task = asyncio.ensure_future(self._pump_pending())
+                    streamed_yield = False
                     while not pump_task.done():
                         if await self._wait_poke_lands(pump_task):
+                            break
+                        if self._queue or self._pending:
+                            # A streaming poke queues each frame as it
+                            # draws: present the queued frame below and
+                            # let the poke keep queueing behind it.
+                            streamed_yield = True
                             break
                         # A presenting or head-pending tail segment still
                         # owes its frames and their paired audio: repeats
@@ -2292,7 +2311,12 @@ class LingospeakVideoGenerator(
                                 yield _paired
                         if stop:
                             return
-                    pumped = await pump_task
+                    if streamed_yield:
+                        self._background_pump_task = pump_task
+                        pump_task.add_done_callback(self._background_pump_done)
+                        pumped = True
+                    else:
+                        pumped = await pump_task
                 else:
                     pumped = await self._pump_pending()
                 if pumped is not False:
@@ -2333,6 +2357,10 @@ class LingospeakVideoGenerator(
                 if task is not None and await self._wait_poke_lands(task):
                     if self._queue or self._pending:
                         continue
+                elif task is not None and (self._queue or self._pending):
+                    # A streaming poke queued a frame while this poke
+                    # is still drawing: present it instead of a repeat.
+                    continue
                 elif task is not None:
                     stop, item = await self._repeat_frame_paced(
                         self._cover_source(), "repeat-idle"
@@ -2608,15 +2636,29 @@ class LingospeakVideoGenerator(
         `_queue` as it drains, so no speech frame is dropped to make
         room.
         """
-        self._tag_received(frames)
-        self._pending.extend(frames)
-        self._top_up_queue()
+        # Tag, extend and top-up are atomic against a streaming
+        # callback appending concurrently: frames land in `_pending`
+        # in draw order and move to `_queue` in that order.
+        with self._stream_lock:
+            self._tag_received(frames)
+            self._pending.extend(frames)
+            self._top_up_queue()
 
     def _top_up_queue(self) -> None:
-        """Moves pending frames into the yield queue up to its cap."""
+        """Moves pending frames into the yield queue up to its cap.
+
+        The move loop runs on the event-loop thread (loop top,
+        `_queue_pumped`) and on the engine executor thread (the
+        streaming callback). The lock makes each popleft-append pair
+        atomic against the other thread's move: without it, a thread
+        switched out between its popleft and append lets the other
+        move the next frame in first, landing adjacent frames in
+        `_queue` opposite to their drawn and serial order.
+        """
         cap = max(1, self._config.max_queued_frames)
-        while self._pending and len(self._queue) < cap:
-            self._queue.append(self._pending.popleft())
+        with self._stream_lock:
+            while self._pending and len(self._queue) < cap:
+                self._queue.append(self._pending.popleft())
 
     def _start_topup_poke(self) -> None:
         """Starts a background top-up poke when none is running.
@@ -2647,6 +2689,23 @@ class LingospeakVideoGenerator(
                 self._note_engine_error(exc, "top-up poke")  # type: ignore[arg-type]
 
         self._topup_task = asyncio.ensure_future(_topup())
+
+    def _background_pump_done(self, task) -> None:
+        """Closes out a pump backgrounded after a streamed yield.
+
+        Mirrors the top-up poke wrapper: `_pump_pending` handles
+        `EngineError` itself, so only an unexpected failure lands
+        here, counted through `_note_engine_error` like inline
+        failures instead of only logging.
+        """
+        if self._background_pump_task is task:
+            self._background_pump_task = None
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            log.warning("lingospeak background pump failed", exc_info=error)
+            self._note_engine_error(error, "background pump")  # type: ignore[arg-type]
 
     async def _drain_closing_frames(self) -> AsyncIterator[rtc.VideoFrame]:
         """Yields the engine's post-interrupt closing frames as video-only frames.
@@ -2888,7 +2947,7 @@ class LingospeakVideoGenerator(
 
     def _running_poke_task(self) -> asyncio.Future | None:
         """The background poke currently holding the engine executor, if any."""
-        for task in (self._closing_poke_task, self._topup_task):
+        for task in (self._closing_poke_task, self._topup_task, self._background_pump_task):
             if task is not None and not task.done():
                 return task
         return None
@@ -3044,14 +3103,6 @@ def _log_future_error(future) -> None:
     error = future.exception()
     if error is not None:
         log.warning("lingospeak engine interrupt failed: %s", error)
-
-
-def _log_pump_task_error(task) -> None:
-    if task.cancelled():
-        return
-    error = task.exception()
-    if error is not None:
-        log.warning("lingospeak background pump failed: %s", error)
 
 
 def _log_play_at_future_error(future) -> None:
