@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pipecat-lingospeak"
+dynamic = ["version"]
+description = "LingoSpeak avatar video service for Pipecat - send your agent's speech audio in, stream a lip-synced talking avatar out."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "SHi-ON" },
+]
+keywords = ["pipecat", "avatar", "video-service"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "pipecat-ai>=1.19,<2",
+    "livekit-plugins-lingospeak>=0.2.30,<0.3",
+    "numpy>=1.26,<3",
+]
+
+[project.urls]
+Homepage = "https://docs.lingospeak.ai"
+Repository = "https://github.com/LingoSpeak/livekit-plugins-lingospeak"
+
+[tool.pyright]
+include = ["lingospeak_pipecat"]
+pythonVersion = "3.11"
+
+[tool.hatch.version]
+path = "../livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["lingospeak_pipecat"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/lingospeak_pipecat", "/LICENSE", "/README.md", "/examples"]
