@@ -16,6 +16,15 @@ uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/co
 .venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
 ```
 
+`bash scripts/check.sh` runs the version-surface check, the type check
+and the test suite above, then the offline quality gate for this
+surface. The gate renders the pinned corpus clip at a candidate ref and
+a baseline ref, so commit before running it. It needs the corpus,
+avatar package, encoder resource and runtime checkout named by the
+environment variables listed at the top of `scripts/check.sh`; a missing
+corpus or environment fails in preflight, naming each missing item,
+before any render runs.
+
 `constraints.txt` pins every transitive dependency of the two direct
 dependencies declared in `pyproject.toml`, so the plugin install in
 test, audit and release environments resolves to the same tree.
