@@ -1923,10 +1923,21 @@ def test_empty_pump_mid_segment_yields_paced_idle_frames_before_speech() -> None
             for frame in tone_frames(24000, 0.2):
                 await gen.push_audio(frame)
             idle_items = []
-            for _ in range(3):
-                idle_items.append(await asyncio.wait_for(agen.__anext__(), timeout=5))
-            assert all(isinstance(i, rtc.VideoFrame) for i in idle_items)
-            assert all(bytes(i.data)[0] == 255 for i in idle_items)
+            idle_videos = []
+            while len(idle_videos) < 3:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                idle_items.append(item)
+                if isinstance(item, rtc.VideoFrame):
+                    idle_videos.append(item)
+            # Each paced idle frame before speech pairs a silence frame:
+            # the producer segment already exists, so a video-only yield
+            # would shift the segment's presented base by one frame.
+            assert len(idle_items) == 6
+            for audio, video in zip(idle_items[::2], idle_items[1::2]):
+                assert isinstance(audio, rtc.AudioFrame)
+                assert not any(audio.data)
+                assert isinstance(video, rtc.VideoFrame)
+                assert bytes(video.data)[0] == 255
             assert events == []
             assert gen.stats["idle_frames"] == 3
             fake.released = True
@@ -2628,6 +2639,12 @@ def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
         try:
             for frame in tone_frames(24000, 0.32):
                 await gen.push_audio(frame)
+            # The first idle frame pairs a silence frame (the producer
+            # segment exists but has not started presenting): yielding
+            # it video-only would shift the segment's presented base.
+            silence = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            assert isinstance(silence, rtc.AudioFrame)
+            assert not any(silence.data)
             first = await asyncio.wait_for(agen.__anext__(), timeout=5)
             assert isinstance(first, rtc.VideoFrame)
             assert bytes(first.data)[0] == 255

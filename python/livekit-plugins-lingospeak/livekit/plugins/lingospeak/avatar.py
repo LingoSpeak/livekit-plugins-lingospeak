@@ -1938,12 +1938,19 @@ class LingospeakVideoGenerator(
                     if self._tap is not None:
                         self._tap.audio(audio, segment_seq=segment.seq)
                     yield audio
-                elif segment.started and not segment.end_pending:
-                    # An idle-fallback frame yielded mid-segment carries
-                    # no audio; without a paired silence frame it
-                    # advances only the video track's cumulative time
-                    # and shifts every later paired mouth shape late
-                    # by one frame period (see `_repeat_frame_paced`).
+                elif (
+                    segment.started or not segment.implicit
+                ) and not segment.end_pending:
+                    # An idle-fallback frame yielded while a segment is
+                    # presenting or a real segment waits at its head
+                    # carries no audio; without a paired silence frame
+                    # it advances only the video track's cumulative
+                    # time, leaving video one frame period ahead of
+                    # audio for the rest of the segment. At the head,
+                    # landing between the segment's first audio frame
+                    # and its first speech pair shifts the whole
+                    # segment's presented base by one frame, depending
+                    # on pump timing (see `_repeat_frame_paced`).
                     silence = self._silence_frame()
                     self.stats["audio_frames_yielded"] += 1
                     self.stats["audio_samples_yielded"] += silence.samples_per_channel
@@ -2180,19 +2187,24 @@ class LingospeakVideoGenerator(
                     while not pump_task.done():
                         if await self._wait_poke_lands(pump_task):
                             break
-                        # A started tail segment still owes its last
-                        # frames and their paired audio: repeats covering
-                        # this pump pair silence like the producer-branch
-                        # repeats, or every later tail mouth shape shifts
-                        # late by the accumulated wait.
+                        # A presenting or head-pending tail segment still
+                        # owes its frames and their paired audio: repeats
+                        # covering this pump pair silence like the
+                        # producer-branch repeats, or every later mouth
+                        # shape shifts by the accumulated wait, and a
+                        # repeat landing between the segment's first
+                        # audio and its first speech pair shifts the
+                        # whole segment's presented base by one frame.
                         tail_segment = self._yield_segment()
                         if (
                             tail_segment is not None
-                            and tail_segment.started
+                            and (tail_segment.started or not tail_segment.implicit)
                             and not tail_segment.end_pending
                         ):
                             stop, item = await self._repeat_frame_paced(
-                                self._repeat_source(),
+                                self._repeat_source()
+                                if tail_segment.started
+                                else self._cover_source(),
                                 "repeat-pump-wait",
                                 pair_silence=True,
                             )
@@ -2279,17 +2291,20 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(idle_task):
                             break
                         # Same pairing rule as the tail pump above: while
-                        # a started segment is still presenting, idle-draw
-                        # cover repeats pair silence so the video track
-                        # does not advance ahead of its paired audio.
+                        # a real segment is presenting or waiting at its
+                        # head, idle-draw cover repeats pair silence so
+                        # the video track does not advance ahead of its
+                        # paired audio.
                         tail_segment = self._yield_segment()
                         if (
                             tail_segment is not None
-                            and tail_segment.started
+                            and (tail_segment.started or not tail_segment.implicit)
                             and not tail_segment.end_pending
                         ):
                             stop, item = await self._repeat_frame_paced(
-                                self._repeat_source(),
+                                self._repeat_source()
+                                if tail_segment.started
+                                else self._cover_source(),
                                 "repeat-idle-draw",
                                 pair_silence=True,
                             )
@@ -2843,13 +2858,16 @@ class LingospeakVideoGenerator(
         records them as idle frames, like every other repeat site.
         Callers guard on a picture existing to repeat.
 
-        `pair_silence` is set once a segment has started presenting:
-        repeat-only yields advance the video track's cumulative
-        capture time while the audio track's pauses, so every repeat
-        mid-segment permanently shifts the segment's presented mouth
-        later than its paired audio by one frame period. Pairing one
-        silence frame per repeat keeps both tracks' cumulative times
-        advancing together through the draw wait.
+        `pair_silence` is set while a segment is presenting or a
+        real segment waits at its head: repeat-only yields advance
+        the video track's cumulative capture time while the audio
+        track's pauses, so every repeat mid-segment permanently
+        shifts the segment's presented mouth from its paired audio
+        by one frame period, and a repeat at the head shifts the
+        whole segment's presented base when it lands before the
+        first speech pair. Pairing one silence frame per repeat
+        keeps both tracks' cumulative times advancing together
+        through the draw wait.
         """
         await self._pace()
         self.stats["idle_frames"] += 1

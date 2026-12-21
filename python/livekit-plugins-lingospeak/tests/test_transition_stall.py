@@ -356,6 +356,95 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
     assert worst <= frame_ms, f"speech pairing drifted {worst:.0f} ms from paired audio"
 
 
+def test_first_speech_pairing_does_not_depend_on_pump_timing():
+    # Segment-head anchoring: once a segment's first audio frame has
+    # yielded, no video-only frame may yield before its first speech
+    # pair. One such frame (a cover repeat or an idle-fallback frame
+    # landing between the first audio and the first speech video)
+    # advances only the video track, shifting the whole segment's
+    # presented mouth by one frame period, and whether it lands
+    # depends on pump timing: with the default engine the head paired
+    # exactly, with every poke slow one video-only repeat slipped in
+    # and the first-speech offset moved by 40 ms for the segment.
+    # The offset is measured the way the pairing tests above measure
+    # it (audio counted before its paired video, base at the segment's
+    # first audio), so a paired head reads exactly -one frame period
+    # at the first speech video in every pump timing.
+    async def scenario(engine):
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        events = []
+
+        async def consume():
+            async for item in gen:
+                events.append(item)
+
+        async def produce():
+            await asyncio.sleep(0.3)
+            await gen.push_pcm(_tone(0.6), RATE)
+            await gen.flush_segment()
+
+        consumer = asyncio.create_task(consume())
+        producer = asyncio.create_task(produce())
+        try:
+            await asyncio.wait_for(producer, timeout=60)
+            deadline = time.monotonic() + 60
+            while (
+                sum(1 for item in events if isinstance(item, AudioSegmentEnd)) < 1
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.1)
+        finally:
+            await gen.aclose()
+            await asyncio.gather(consumer, producer, return_exceptions=True)
+        return events
+
+    frame_ms = 1000.0 / 25.0
+    for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_pump=True)):
+        events = asyncio.run(scenario(engine))
+        ends = 0
+        cum_v = 0.0
+        cum_a = 0.0
+        base = None
+        prev_was_audio = False
+        first_offsets = []
+        seen_first_segments = set()
+        for item in events:
+            if isinstance(item, AudioSegmentEnd):
+                ends += 1
+                cum_v = 0.0
+                cum_a = 0.0
+                base = None
+                prev_was_audio = False
+                continue
+            if isinstance(item, rtc.AudioFrame):
+                cum_a += item.samples_per_channel * 1000.0 / item.sample_rate
+                if base is None:
+                    base = cum_v
+                prev_was_audio = True
+            elif isinstance(item, rtc.VideoFrame):
+                is_speech = bool(item.data and 10 <= item.data[0] < 200)
+                if base is not None and ends not in seen_first_segments:
+                    assert prev_was_audio, (
+                        "video-only yield after first audio and before "
+                        f"first speech pair in segment {ends}: {item.data[0]}"
+                    )
+                    if is_speech:
+                        seen_first_segments.add(ends)
+                        first_offsets.append((ends, (cum_v - cum_a) - base))
+                cum_v += frame_ms
+                prev_was_audio = False
+        assert ends >= 1, f"only {ends} segment ends presented"
+        assert len(first_offsets) >= 1, f"first speech offsets: {first_offsets}"
+        for seg, offset in first_offsets:
+            assert abs(offset + frame_ms) <= 2.0, (
+                f"segment {seg} first speech offset {offset:.1f} ms, "
+                "expected one paired frame period before its video"
+            )
+
+
 def test_true_silence_gap_does_not_repeat_speech_picture():
     # True silence between segments: no segment is presenting and no
     # audio is owed, so paced repeats covering a slow idle draw must
