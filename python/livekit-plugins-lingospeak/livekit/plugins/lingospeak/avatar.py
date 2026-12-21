@@ -230,12 +230,12 @@ FEED_CREDIT_FRAMES = 25
 POKE_TOPUP_FRAMES = 25
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
 # once this many fed frames are ahead of it (runtime LOOKAHEAD_FRAMES is
-# 4 on current helpers; a two-frame look-ahead was measured offline and
+# 3 on current helpers; a two-frame look-ahead was measured offline and
 # closed without landing). The mid-segment wait below only decides
 # between waiting for the pump and drawing a direct idle, so a stale
 # mirror with an older helper self-corrects within
 # MIDSEGMENT_PUMP_WAIT_MAX_FRAMES pace intervals.
-ENGINE_LOOKAHEAD_FRAMES = 4
+ENGINE_LOOKAHEAD_FRAMES = 3
 # Segment-start feed frontier, in fed 40 ms chunks: until a segment's
 # first speech frame yields, the producer feeds the engine only this
 # many chunks ahead. A poke draws every drawable frame before returning
@@ -245,7 +245,7 @@ ENGINE_LOOKAHEAD_FRAMES = 4
 # on dev 2026-12-19: push to playback_started 349 ms realtime and
 # 373 ms burst-fed, indistinguishable, which puts the wait in the draw
 # batch, not in audio arrival). Capping the start feed at lookahead
-# plus two bounds the first batch to the first few drawable frames;
+# plus two bounds the first batch to the first three drawable frames;
 # the first yield lifts the gate and the normal feed credit applies
 # while presentation runs from the queue. The gate is sticky-off per
 # segment after SEGMENT_START_GATE_MAX_S (see `_wait_segment_start_gate`)
