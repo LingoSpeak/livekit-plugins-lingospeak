@@ -1929,6 +1929,18 @@ class LingospeakVideoGenerator(
                 if frame.idle or not frame.is_speech:
                     self._cached_idle_frame = (frame.bgra, frame.width, frame.height)
                     self._cached_idle_time = time.monotonic()
+                if frame.idle and not segment.implicit and not segment.started:
+                    # Hold an idle-fallback frame queued ahead of a real
+                    # segment's first presented frame: yielding it, with
+                    # or without a paired silence frame, presents a video
+                    # frame for the segment before its first audio frame
+                    # and moves the segment's presented base one frame
+                    # period ahead of the canonical first-pair anchoring.
+                    # The pace slot has run and the picture bookkeeping
+                    # above stands, so cover repeats can hold this idle
+                    # picture; the frame itself is dropped, not yielded,
+                    # so it takes no yielded serial.
+                    continue
                 self._note_yielded(frame)
                 self._log_frame_yield(self._yield_kind(frame), frame)
                 audio = self._to_audio_frame(frame)
@@ -1938,19 +1950,14 @@ class LingospeakVideoGenerator(
                     if self._tap is not None:
                         self._tap.audio(audio, segment_seq=segment.seq)
                     yield audio
-                elif (
-                    segment.started or not segment.implicit
-                ) and not segment.end_pending:
-                    # An idle-fallback frame yielded while a segment is
-                    # presenting or a real segment waits at its head
-                    # carries no audio; without a paired silence frame
-                    # it advances only the video track's cumulative
-                    # time, leaving video one frame period ahead of
-                    # audio for the rest of the segment. At the head,
-                    # landing between the segment's first audio frame
-                    # and its first speech pair shifts the whole
-                    # segment's presented base by one frame, depending
-                    # on pump timing (see `_repeat_frame_paced`).
+                elif segment.started and not segment.end_pending:
+                    # An idle-fallback frame yielded mid-segment carries
+                    # no audio; without a paired silence frame it
+                    # advances only the video track's cumulative time
+                    # and shifts every later paired mouth shape late
+                    # by one frame period (see `_repeat_frame_paced`).
+                    # Idle fallbacks ahead of the first presented frame
+                    # never reach here: they are held above.
                     silence = self._silence_frame()
                     self.stats["audio_frames_yielded"] += 1
                     self.stats["audio_samples_yielded"] += silence.samples_per_channel
