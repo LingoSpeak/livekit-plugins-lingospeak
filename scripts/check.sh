@@ -53,7 +53,8 @@ if [ -z "$EVAL_PYTHON" ]; then
   if [ -x "$EVAL_ROOT/.venv/bin/python" ]; then
     EVAL_PYTHON="$EVAL_ROOT/.venv/bin/python"
   else
-    EVAL_PYTHON="python3"
+    echo "check: G1 blocked: no python in the evaluation checkout at $EVAL_ROOT/.venv/bin/python; create the evaluation environment or set LINGOSPEAK_EVAL_PYTHON" >&2
+    exit 3
   fi
 fi
 corpus_status=0
