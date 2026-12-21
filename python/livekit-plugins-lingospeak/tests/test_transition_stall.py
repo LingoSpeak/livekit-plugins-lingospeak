@@ -206,6 +206,27 @@ def test_first_speech_frames_do_not_stall_capture():
     assert audio_count > 0
 
 
+def test_held_idle_fallbacks_do_not_stall_segment_head_capture():
+    # Segment-head stall (ai111 preroll, sender-RTP gap at container
+    # frame 79 in 5/5 calls): idle-fallback frames queued ahead of a
+    # real segment's first presented frame are held, not yielded, so
+    # the segment's presented base stays at the canonical first-pair
+    # anchoring. Each held frame used to burn its pace slot with no
+    # yield, stalling presentation for (held + 1) slots until the first
+    # speech pair (162-204 ms hosted gaps; 121-122 ms in these two fake
+    # scenarios, under the 200 ms transition bound above). The held
+    # slot fills with a paired cover repeat instead, so video yields
+    # stay on cadence through the head. The bound is tighter than the
+    # transition bound above because the unfixed gap sits under it.
+    for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_mid=True)):
+        video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine))
+        first_speech = next(
+            t for t, tag in zip(video_times, video_tags) if 10 <= tag < 200
+        )
+        gap = _max_gap(video_times, marks["push1"], first_speech)
+        assert gap < 0.09, f"segment-head yield gap {gap:.3f}s"
+
+
 def test_midsegment_slow_poke_does_not_stall_capture():
     # Every draw of the first reply is slow, including the ones after
     # the segment has started presenting. Awaiting the poke inline in
