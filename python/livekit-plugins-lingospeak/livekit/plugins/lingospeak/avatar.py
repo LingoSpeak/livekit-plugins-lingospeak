@@ -202,10 +202,16 @@ _REPORTER_NOT_CONFIGURED = (
 
 FRAME_SECONDS = 0.04
 # Video frames are held back this many frames behind their paired audio in
-# the runner. Presented-output measurement (issue 69 P3.4) puts the mouth
-# about 70 ms ahead of the presented voice once recorder stamp bias is
-# removed, so two frames (80 ms) centres the presented lead near zero.
-PRESENTATION_VIDEO_DELAY_FRAMES = 2
+# the runner. The two-frame hold was tuned by presented-output
+# measurement (issue 69 P3.4: the mouth about 70 ms ahead of the
+# presented voice) under the helper and hold stack of that day. The
+# sealed 0.5.32 preroll captures (item 901) measure the presented
+# envelope subframe lag at -41.5/-28.2/-47.9/-15.1/-11.5 ms on the dev
+# path (mean -28.8 ms) against -16..+22 ms (mean +3.4 ms) on the prod
+# captures: the presented mouth sits one frame late, so one frame
+# (40 ms) comes off the hold. Retune only together with a presented
+# capture measurement like that one, never from the draw path alone.
+PRESENTATION_VIDEO_DELAY_FRAMES = 1
 # Audio frames are held back this many milliseconds in the runner before
 # they are pushed beside their video, shifting presented audio later
 # against the held video. The hold is zero while the helper carries its
