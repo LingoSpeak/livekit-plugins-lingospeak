@@ -117,7 +117,7 @@ def _make_runner(frames) -> tuple[_CodecAvatarRunner, _FakeSynchronizer, _FakeAu
     return runner, runner._av_sync, runner._audio_recv
 
 
-def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end(
+def test_video_is_held_one_frame_behind_audio_and_flushed_at_segment_end(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
@@ -132,9 +132,10 @@ def test_video_is_held_two_frames_behind_audio_and_flushed_at_segment_end(
     asyncio.run(runner._forward_video())
 
     expected = [
-        audios[0], audios[1], videos[0],
-        audios[2], videos[1],
-        audios[3], videos[2], videos[3],
+        audios[0], videos[0],
+        audios[1], videos[1],
+        audios[2], videos[2],
+        audios[3], videos[3],
     ]
     assert sync.pushed == expected
     assert runner._held_video_frames == deque()
@@ -157,9 +158,10 @@ def test_interrupted_segment_end_drops_held_video(monkeypatch) -> None:
 
     asyncio.run(runner._forward_video())
 
-    # The held first two video frames are dropped at the interrupt; the
-    # next segment's frame is flushed at its normal end.
-    assert sync.pushed == [audios[0], audios[1], audios[2], videos[2]]
+    # The still-held second video frame is dropped at the interrupt
+    # (the first already pushed); the next segment's frame is flushed
+    # at its normal end.
+    assert sync.pushed == [audios[0], videos[0], audios[1], audios[2], videos[2]]
 
 
 def test_clear_buffer_drops_held_video() -> None:
@@ -375,8 +377,11 @@ def test_to_video_frame_passes_bgra_through_unswapped() -> None:
     )
 
 
-def test_delay_is_two_frames() -> None:
-    assert PRESENTATION_VIDEO_DELAY_FRAMES == 2
+def test_delay_is_one_frame() -> None:
+    # One frame (40 ms), retuned from two by the item 901 sealed
+    # preroll captures: dev presented subframe lags centred at
+    # -28.8 ms against prod at +3.4 ms (see the constant's comment).
+    assert PRESENTATION_VIDEO_DELAY_FRAMES == 1
 
 
 class _CapturingSynchronizer:
@@ -658,8 +663,8 @@ def test_forward_debug_counts_only_when_debug_enabled() -> None:
     asyncio.run(runner2._forward_video())
     assert runner2._debug_forward_counts == {
         "video_received": 3,
-        "video_pushed": 1,
-        "video_flushed": 2,
+        "video_pushed": 2,
+        "video_flushed": 1,
         "video_dropped_held": 0,
     }
 
@@ -668,7 +673,7 @@ def test_audio_hold_is_zero_ms_so_it_does_not_stack_with_runtime_compensation() 
     assert PRESENTATION_AUDIO_HOLD_MS == 0
 
 
-def test_audio_hold_default_pushes_audio_as_yielded_video_two_frames_behind() -> None:
+def test_audio_hold_default_pushes_audio_as_yielded_video_one_frame_behind() -> None:
     videos = [_video_frame(fill) for fill in (1, 2, 3)]
     audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
     frames = []
@@ -681,10 +686,10 @@ def test_audio_hold_default_pushes_audio_as_yielded_video_two_frames_behind() ->
 
     assert sync.pushed == [
         audios[0],
-        audios[1],
         videos[0],
-        audios[2],
+        audios[1],
         videos[1],
+        audios[2],
         videos[2],
     ]
     assert b"".join(bytes(frame.data) for frame in _pushed_audio(sync)) == b"".join(
@@ -712,17 +717,18 @@ def test_audio_hold_flushes_before_held_video_at_a_normal_segment_end(
     pushed = sync.pushed
     assert [type(frame) for frame in pushed] == [
         rtc.AudioFrame,
+        rtc.VideoFrame,
         rtc.AudioFrame,
         rtc.VideoFrame,
         rtc.AudioFrame,
         rtc.AudioFrame,
-        rtc.VideoFrame,
         rtc.VideoFrame,
     ]
-    tail = pushed[-3]
+    tail = pushed[-2]
     assert isinstance(tail, rtc.AudioFrame)
     assert bytes(tail.data) == bytes(audios[2].data)[-640:]
-    assert pushed[-2:] == videos[1:]
+    assert pushed[-1] == videos[2]
+    assert pushed[3] == videos[1]
     assert b"".join(bytes(frame.data) for frame in _pushed_audio(sync)) == b"".join(
         bytes(frame.data) for frame in audios
     )
