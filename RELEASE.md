@@ -226,7 +226,7 @@ macOS (local, shipped script, no feature flags):
 ```sh
 cd <RUNTIME>                      # lingospeak-runtime checkout at RUNTIME_COMMIT
 git rev-parse HEAD                # must equal recorded RUNTIME_COMMIT
-/tmp/lingospeak-quiet-run scripts/build-helper-macos.sh
+scripts/quiet-run scripts/build-helper-macos.sh
 lipo -archs dist-macos-helper/lingospeak-avatar-helper   # must list both: arm64 x86_64
 shasum -a 256 dist-macos-helper/lingospeak-avatar-helper  # record: inner binary SHA-256
 tar -czf lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz -C dist-macos-helper lingospeak-avatar-helper
@@ -241,7 +241,7 @@ before this step):
 
 ```sh
 cd <RUNTIME>
-/tmp/lingospeak-quiet-run scripts/build-helper-linux-<build-host>.sh <HELPER_VERSION>
+scripts/quiet-run scripts/build-helper-linux-<build-host>.sh <HELPER_VERSION>
 tar -czf lingospeak-avatar-helper-linux-x86_64.tar.gz -C dist-linux-helper lingospeak-avatar-helper
 tar -tzf lingospeak-avatar-helper-linux-x86_64.tar.gz   # exactly one entry: lingospeak-avatar-helper
 ```
