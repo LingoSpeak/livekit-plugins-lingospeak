@@ -26,7 +26,8 @@ pip install ./python/livekit-plugins-lingospeak ./python/pipecat-lingospeak
 
 Requires a Pipecat AI version in the supported range (declared in
 [`pyproject.toml`](pyproject.toml); the install resolves compatible versions
-beside the stack you already run) and Python 3.11 or later.
+beside the stack you already run) and Python 3.11 or later. Tested with
+`pipecat-ai` 1.19.0 on Python 3.12.
 
 ## Usage
 
@@ -88,8 +89,8 @@ provider API key in the environment of your server process only.
 type as the LiveKit plugin: avatar package, helper binary, dimensions,
 frame rate, output audio rate), a pre-built `LingospeakVideoGenerator` when
 you need one, or no arguments to use defaults and the environment. See the
-[LiveKit plugin README](../livekit-plugins-lingospeak/README.md) for config
-fields, credential rules, and hosted metering.
+`livekit-plugins-lingospeak` plugin README for config fields, credential
+rules, and hosted metering.
 
 ## Checks (run locally)
 
@@ -104,3 +105,20 @@ python3 -m venv .venv
 
 The tests drive the service through Pipecat's pipeline test harness against
 a fake renderer, so they need no helper binary, avatar package, or network.
+
+## Building distributions
+
+The package version comes from `lingospeak_pipecat/version.py` inside this
+directory, so the sdist builds standalone with no path outside the package:
+
+```sh
+pip install build==1.6.1
+python -m build
+```
+
+This writes an sdist and a wheel to `dist/`. The wheel installs against
+`pipecat-ai` and `livekit-plugins-lingospeak` from a registry:
+
+```sh
+pip install dist/*.whl
+```

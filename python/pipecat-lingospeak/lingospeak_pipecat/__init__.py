@@ -7,8 +7,8 @@ video and voice into the pipeline. The package version always matches the
 `livekit-plugins-lingospeak` version it builds on.
 """
 
+from .version import __version__
 from .video import LingospeakVideoService, LingospeakVideoSettings
-from livekit.plugins.lingospeak.version import __version__
 
 __all__: list[str] = [
     "LingospeakVideoService",
