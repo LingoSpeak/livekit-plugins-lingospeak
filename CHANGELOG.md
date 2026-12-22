@@ -20,6 +20,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fixed the missing helper binary message and a stall when closing
+  the avatar iterator on Python 3.11.
 - Removed internal build details from shipped engine documentation
   and hardened helper frame parsing.
 - Corrected the Node lockfile entry for `@jridgewell/trace-mapping`
