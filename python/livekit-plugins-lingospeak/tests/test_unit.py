@@ -347,6 +347,10 @@ def test_interrupt_leaves_no_stale_frames():
             assert len(rest) == 1
             assert isinstance(rest[0], AudioSegmentEnd)
             assert rest[0].interrupted is True
+            for _ in range(200):
+                if fake.interrupts >= 1:
+                    break
+                await asyncio.sleep(0.005)
             assert fake.interrupts >= 1
             assert fake.pump_frames() == []
             idle = await asyncio.wait_for(agen.__anext__(), timeout=5)
@@ -2965,21 +2969,21 @@ def test_segment_start_gate_blocks_only_head_unstarted_frontier():
         gen = make_generator(fake)
         try:
             seg = gen._producer_for_push()
-            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
-            assert gen._segment_start_gate_blocks(seg)
-            seg.fed_chunks -= 1
-            assert not gen._segment_start_gate_blocks(seg)
-            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
+            gen._helper_fed_by_segment[seg.seq] = SEGMENT_START_FEED_FRAMES
+            assert gen._segment_frontier_blocks(seg)
+            gen._helper_fed_by_segment[seg.seq] -= 1
+            assert not gen._segment_frontier_blocks(seg)
+            gen._helper_fed_by_segment[seg.seq] = SEGMENT_START_FEED_FRAMES
             seg.started = True
-            assert not gen._segment_start_gate_blocks(seg)
+            assert not gen._segment_frontier_blocks(seg)
             seg.started = False
             seg.flushed = True
-            assert not gen._segment_start_gate_blocks(seg)
+            assert not gen._segment_frontier_blocks(seg)
             seg.flushed = False
             pipelined = gen._new_segment()
             gen._producer_segment = pipelined
-            pipelined.fed_chunks = SEGMENT_START_FEED_FRAMES
-            assert not gen._segment_start_gate_blocks(pipelined)
+            gen._helper_fed_by_segment[pipelined.seq] = SEGMENT_START_FEED_FRAMES
+            assert not gen._segment_frontier_blocks(pipelined)
         finally:
             await gen.aclose()
 
@@ -2994,14 +2998,14 @@ def test_segment_start_gate_wait_expires_sticky(monkeypatch):
         gen = make_generator(fake)
         try:
             seg = gen._producer_for_push()
-            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
+            gen._helper_fed_by_segment[seg.seq] = SEGMENT_START_FEED_FRAMES
             gen._generating = True
             monkeypatch.setattr(avatar_module, "SEGMENT_START_GATE_MAX_S", 0.15)
             start = time.monotonic()
-            await asyncio.wait_for(gen._wait_segment_start_gate(seg), timeout=5)
+            await asyncio.wait_for(gen._wait_segment_frontier(seg), timeout=5)
             assert time.monotonic() - start >= 0.15
             assert seg.start_gate_expired
-            assert not gen._segment_start_gate_blocks(seg)
+            assert not gen._segment_frontier_blocks(seg)
         finally:
             await gen.aclose()
 
@@ -3016,7 +3020,7 @@ def test_segment_start_gate_wait_releases_on_start():
         gen = make_generator(fake)
         try:
             seg = gen._producer_for_push()
-            seg.fed_chunks = SEGMENT_START_FEED_FRAMES
+            gen._helper_fed_by_segment[seg.seq] = SEGMENT_START_FEED_FRAMES
             gen._generating = True
 
             async def start_later() -> None:
@@ -3026,7 +3030,7 @@ def test_segment_start_gate_wait_releases_on_start():
 
             starter = asyncio.ensure_future(start_later())
             start = time.monotonic()
-            await asyncio.wait_for(gen._wait_segment_start_gate(seg), timeout=5)
+            await asyncio.wait_for(gen._wait_segment_frontier(seg), timeout=5)
             assert time.monotonic() - start < avatar_module.SEGMENT_START_GATE_MAX_S
             assert not seg.start_gate_expired
             await starter
@@ -3037,15 +3041,13 @@ def test_segment_start_gate_wait_releases_on_start():
 
 
 def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
-    """Push-path pin for the frontier gate, deterministic by construction.
+    """Feeder-path pin for the frontier gate, deterministic by construction.
 
     With generation running but the consumer parked (the loop suspended
-    at a yield, so nothing can poke or interleave), a burst producer
-    must stall at the frontier with its push still pending; resuming
-    the consumer lets the first speech frame yield, which lifts the
-    gate and the same push completes at the full reply. Without the
-    gate call in the push path the burst runs to the feed credit
-    (25 fed, push done) while the consumer is still parked. The gate
+    at a yield, so nothing can poke or interleave), a burst producer's
+    pushes all enqueue and return at once (ruling S: push is ungated),
+    while the feeder stalls helper submissions at the frontier until
+    the first speech frame yields and lifts the gate. The gate
     expiry is parked far away so the stall assertion cannot race the
     sticky escape; the frontier itself is untouched.
     """
@@ -3073,6 +3075,10 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
                     await gen.push_audio(frame)
 
             push_task = asyncio.ensure_future(push_all())
+            # Ruling S: push enqueues ungated and returns at once; the
+            # feeder applies the frontier gate to helper submissions.
+            await asyncio.wait_for(push_task, timeout=5)
+            push_task = None
             for _ in range(1000):
                 if fake.fed_total >= SEGMENT_START_FEED_FRAMES:
                     break
@@ -3081,9 +3087,8 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
             await asyncio.sleep(0.2)
             seg = gen._producer_segment
             assert seg is not None
-            assert not push_task.done()
             assert fake.fed_total == SEGMENT_START_FEED_FRAMES
-            assert seg.fed_chunks == SEGMENT_START_FEED_FRAMES
+            assert seg.fed_chunks == 25
             assert not seg.started
 
             async def drain():
@@ -3095,8 +3100,10 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
                 return items
 
             drain_task = asyncio.ensure_future(drain())
-            await asyncio.wait_for(push_task, timeout=20)
-            push_task = None
+            for _ in range(1000):
+                if fake.fed_total >= 25:
+                    break
+                await asyncio.sleep(0.005)
             assert fake.fed_total == 25
             assert seg.started
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
@@ -3110,5 +3117,45 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
             for task in (push_task, drain_task):
                 if task is not None and not task.done():
                     task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_feeder_batch_cap_holds_in_later_reply():
+    """Ruling S credit: pump batches stay small in a later reply.
+
+    The feeder submits only while helper-fed minus drawn-index stays
+    within HELPER_FEED_HEADROOM, so batches drawn per poke stay
+    bounded in the second reply too (drawn-index accounting, not
+    received-frame counting, so lead-in/tail handbacks cannot drift
+    the cap open across replies).
+    """
+
+    async def scenario() -> None:
+        fake = LookaheadEngine(lookahead=3)
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        try:
+            second_reply_mark = None
+            for reply in range(2):
+                if reply == 1:
+                    second_reply_mark = len(fake.pump_log)
+                drain_task = asyncio.ensure_future(
+                    collect_until_segment_end(agen)
+                )
+                for frame in tone_frames(16000, 2.0, frame_ms=40):
+                    await gen.push_audio(frame)
+                await gen.flush_segment()
+                items = await asyncio.wait_for(drain_task, timeout=20)
+                assert isinstance(items[-1], AudioSegmentEnd)
+            assert second_reply_mark is not None
+            batches = [b for _, b in fake.pump_log[second_reply_mark:]]
+            assert batches, "second reply drew nothing"
+            # First batch is the start-frontier burst (13 fed - 3
+            # lookahead); steady-state batches stay within the credit cap.
+            assert batches[0] <= SEGMENT_START_FEED_FRAMES, batches
+            assert max(batches[1:]) <= 7, batches
+        finally:
+            await gen.aclose()
 
     asyncio.run(scenario())

@@ -116,6 +116,7 @@ def test_stereo_int16_is_downmixed_by_averaging() -> None:
             # 16000 frames at 16 kHz stereo: L=16384, R=0, so mono is 0.25.
             interleaved = array("h", [16384, 0] * 16000)
             await gen.push_pcm(interleaved, 16000, num_channels=2)
+            await gen.flush_segment()  # feeder barrier: feeds landed
             fed = fake.fed_samples()
             assert fed
             assert all(abs(v - 0.25) < 1e-6 for v in fed)
@@ -300,6 +301,7 @@ def test_push_audio_downmixes_stereo_frames() -> None:
             interleaved = array("h", [16384, 0] * 3200)
             frame = rtc.AudioFrame(interleaved.tobytes(), 16000, 2, 3200)
             await gen.push_audio(frame)
+            await gen.flush_segment()  # feeder barrier: feeds landed
             fed = fake.fed_samples()
             assert len(fed) == 3200
             assert all(abs(v - 0.25) < 1e-6 for v in fed)
@@ -378,6 +380,7 @@ def test_stereo_splits_at_every_offset_match_one_whole_push() -> None:
         whole = make_generator(whole_fake)
         try:
             await whole.push_pcm(interleaved, 16000, num_channels=2)
+            await whole.flush_segment()  # feeder barrier: feeds landed
             expected = list(whole_fake.fed_samples())
             assert len(expected) == 640
             for offset in range(8):
@@ -386,6 +389,7 @@ def test_stereo_splits_at_every_offset_match_one_whole_push() -> None:
                 try:
                     await split.push_pcm(interleaved[:offset], 16000, num_channels=2)
                     await split.push_pcm(interleaved[offset:], 16000, num_channels=2)
+                    await split.flush_segment()  # feeder barrier
                     assert list(split_fake.fed_samples()) == expected, offset
                 finally:
                     await split.aclose()
@@ -403,6 +407,7 @@ def test_float_memoryviews_are_read_on_their_format() -> None:
             try:
                 samples = array(typecode, [0.25, -0.25] * 3200)
                 await gen.push_pcm(memoryview(samples), 16000)
+                await gen.flush_segment()  # feeder barrier: feeds landed
                 fed = fake.fed_samples()
                 assert len(fed) == 6400
                 assert all(abs(v - 0.25) < 1e-6 or abs(v + 0.25) < 1e-6 for v in fed)
@@ -424,6 +429,7 @@ def test_non_finite_float_samples_become_silence() -> None:
             samples[300] = float("-inf")
             samples[400] = 2.0
             await gen.push_pcm(samples, 16000)
+            await gen.flush_segment()  # feeder barrier: feeds landed
             fed = fake.fed_samples()
             assert fed[100] == 0.0
             assert fed[200] == 0.0
