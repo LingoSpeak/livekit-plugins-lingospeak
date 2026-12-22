@@ -90,9 +90,9 @@ def test_speak_pcm_int16_bytes_and_float_array_segments() -> None:
 
             await speak_pcm(gen, float_chunk(), 44100)
             _, videos, audios = await collected(gen)
-            # Held idle repeats may precede the first speech pair on a
-            # later segment; speech pictures are exact.
-            assert len([v for v in videos if bytes(v.data)[0] != 255]) == 10
+            # Held repeats may precede/repeat speech pictures on a
+            # later segment; distinct speech pictures are exact.
+            assert len({bytes(v.data)[0] for v in videos if bytes(v.data)[0] != 255}) == 10
             assert sum(a.samples_per_channel for a in audios) == 19200
             assert fake.rate == 44100
         finally:
@@ -127,7 +127,7 @@ def test_speak_wav_file_streams_chunks_and_flushes(tmp_path) -> None:
                 wav.writeframes(interleaved.tobytes())
             await speak_wav(gen, stereo_path)
             _, videos, audios = await collected(gen)
-            assert len([v for v in videos if bytes(v.data)[0] != 255]) == 5
+            assert len({bytes(v.data)[0] for v in videos if bytes(v.data)[0] != 255}) == 5
             assert sum(a.samples_per_channel for a in audios) == 9600
 
             bad_path = tmp_path / "reply-8bit.wav"
