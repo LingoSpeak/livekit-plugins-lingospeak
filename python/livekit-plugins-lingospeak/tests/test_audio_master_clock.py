@@ -121,6 +121,36 @@ class TimedDrawEngine:
         )
 
 
+class LeadInEngine(TimedDrawEngine):
+    """Prepends two non-speech lead-in frames to the reply's first batch.
+
+    Mirrors the real helper, whose first handed-out frames of a reply
+    are mouth-lead lead-ins carrying no chunk audio of their own.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._lead_pending = 2
+
+    def pump_frames(self, presented=None):
+        frames = super().pump_frames(presented)
+        if frames and self._lead_pending:
+            leads = [
+                EngineFrame(
+                    bgra=bytes([254]) * (WIDTH * HEIGHT * 4),
+                    width=WIDTH,
+                    height=HEIGHT,
+                    audio_rate=RATE,
+                    audio=array("f", [0.0] * CHUNK),
+                    is_speech=False,
+                )
+                for _ in range(self._lead_pending)
+            ]
+            self._lead_pending = 0
+            return leads + frames
+        return frames
+
+
 def _tone(seconds):
     n = int(RATE * seconds)
     return array(
@@ -200,3 +230,43 @@ def test_slow_engine_and_stall_add_no_silence_and_lag_recovers():
     # The mouth caught up after the stall and kept presenting real shapes.
     assert presented_after_stall >= 10, presented_after_stall
     assert stats["late_video_dropped"] > 0
+
+
+def test_lead_in_frames_do_not_duplicate_voice_chunks():
+    # Regression (live dev proof): non-speech lead-in frames shifted
+    # drawn indexes by their count; the queue-path fallback then yielded
+    # drawn audio while the same chunks stayed queued and presented
+    # again from the voice queue, duplicating speech throughout the
+    # reply. Every fed chunk must present exactly once, in order.
+    async def scenario():
+        engine = LeadInEngine()
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        events = []
+
+        async def consume():
+            async for item in gen:
+                events.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    return
+
+        async def produce():
+            await gen.push_pcm(_tone(SPEECH_S), RATE)
+            await gen.flush_segment()
+
+        consumer = asyncio.create_task(consume())
+        producer = asyncio.create_task(produce())
+        try:
+            await asyncio.wait_for(producer, timeout=30)
+            await asyncio.wait_for(consumer, timeout=60)
+        finally:
+            await gen.aclose()
+            await asyncio.gather(consumer, producer, return_exceptions=True)
+        return events
+
+    events = asyncio.run(scenario())
+    audios = [i for i in events if isinstance(i, rtc.AudioFrame)]
+    assert len(audios) == CHUNKS, f"{len(audios)} audio frames for {CHUNKS} chunks"
+    assert all(any(a.data) for a in audios), "silent audio frame yielded"
