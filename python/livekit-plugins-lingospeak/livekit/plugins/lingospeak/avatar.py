@@ -222,6 +222,12 @@ DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
+# Feeder credit headroom, in 40 ms chunks (ENG-0.15 ruling S): the
+# feeder submits a feed to the helper only while helper-fed minus
+# helper-drawn stays within this, so one pump batch draws at most
+# headroom-minus-lookahead pictures (~3) and never occupies the single
+# engine executor for seconds while voice pushes queue behind it.
+HELPER_FEED_HEADROOM = 6
 POKE_TOPUP_FRAMES = 25
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
 # once this many fed frames are ahead of it (3 on current helpers). The
@@ -1020,6 +1026,14 @@ class LingospeakVideoGenerator(
             tap = FrameTap(tap_root)
             self._tap = tap if tap.enabled else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
+        # Ruling S feeder: push_audio/push_pcm only enqueue voice chunks
+        # here and return; _feed_loop owns the helper feed/flush/interrupt
+        # submissions in FIFO order on the same executor.
+        self._feed_queue: asyncio.Queue | None = None
+        self._feeder_task: asyncio.Task | None = None
+        self._helper_fed_chunks = 0
+        self._helper_drawn_chunks = 0
+        self._helper_fed_by_segment: dict[int, int] = {}
         self._on_engine_fatal = on_engine_fatal
         self._consecutive_engine_errors = 0
         self._fatal = False
@@ -1200,15 +1214,149 @@ class LingospeakVideoGenerator(
     def _note_engine_success(self) -> None:
         self._consecutive_engine_errors = 0
 
-    async def _run_engine_counted(self, what: str, fn, *args) -> bool:
-        """Runs one engine call from a push path; False when it failed."""
-        try:
-            await self._run_engine(fn, *args)
-        except EngineError as exc:
-            self._note_engine_error(exc, what)
-            return False
-        self._note_engine_success()
-        return True
+    def _ensure_feeder(self) -> None:
+        if self._feed_queue is None:
+            self._feed_queue = asyncio.Queue()
+        if self._feeder_task is None or self._feeder_task.done():
+            if not self._closed:
+                self._feeder_task = asyncio.create_task(self._feed_loop())
+
+    def _enqueue_feed(self, piece, rate: int, segment) -> None:
+        """Queues one chunk for the feeder task; never waits."""
+        self._ensure_feeder()
+        if self._feed_queue is not None:
+            self._feed_queue.put_nowait(("feed", self._epoch, piece, rate, segment))
+
+    def _enqueue_interrupt(self) -> None:
+        """Queues the engine interrupt behind already-queued feeds."""
+        self._ensure_feeder()
+        if self._feed_queue is not None:
+            self._feed_queue.put_nowait(
+                ("interrupt", self._epoch, self._interrupt_serial())
+            )
+
+    async def _feed_loop(self) -> None:
+        """Owns every push-path engine feed/flush/interrupt submission, in order.
+
+        Pushes only enqueue and return (ruling S), so a slow drawing
+        batch on the single engine executor delays pictures only,
+        never the voice entrance. Feeds are submitted without awaiting
+        each one; feeding is credit-gated (helper-fed minus
+        helper-drawn within HELPER_FEED_HEADROOM) and the
+        segment-start frontier applies here, not at push. Flush is a
+        barrier: it submits behind every queued feed and is awaited,
+        so later ops land only after the tail flush completes.
+        Stale-epoch ops (after an interrupt) are discarded unsubmitted.
+        """
+        while not self._closed:
+            try:
+                await self._feed_loop_inner()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Never let the feeder die silently: every later flush
+                # would hang on its barrier (and push is already back).
+                log.warning("lingospeak feeder failed", exc_info=True)
+                self._interrupt_local()
+
+    async def _feed_loop_inner(self) -> None:
+        queue = self._feed_queue
+        assert queue is not None
+        while not self._closed:
+            op = await queue.get()
+            kind = op[0]
+            epoch = op[1]
+            if kind == "feed":
+                _, _, piece, rate, segment = op
+                if epoch != self._epoch:
+                    continue
+                if (
+                    self._generating
+                    and segment is not None
+                    and self._segment_start_gate_blocks(segment)
+                ):
+                    await self._wait_segment_start_gate(segment)
+                    if self._closed or epoch != self._epoch:
+                        continue
+                credit_wait_start = None
+                while (
+                    self._generating
+                    and not self._closed
+                    and epoch == self._epoch
+                    # The start frontier (5 chunks) is below the credit
+                    # headroom (6): while the head segment has not
+                    # started, the frontier alone bounds feeding.
+                    and (
+                        segment is None
+                        or segment.started
+                        or self._producer_segment is not segment
+                        or segment is not self._yield_segment()
+                    )
+                    and self._helper_fed_chunks - self._helper_drawn_chunks
+                    > HELPER_FEED_HEADROOM
+                ):
+                    # Watchdog: a consumer parked with no draws must not
+                    # wedge the feeder (and with it the flush barrier)
+                    # forever; the cap is a pacing bound, not correctness.
+                    if credit_wait_start is None:
+                        credit_wait_start = time.monotonic()
+                    elif time.monotonic() - credit_wait_start > 5.0:
+                        break
+                    if self._credit_event is None:
+                        self._credit_event = asyncio.Event()
+                    self._credit_event.clear()
+                    try:
+                        await asyncio.wait_for(
+                            self._credit_event.wait(), timeout=0.25
+                        )
+                    except TimeoutError:
+                        pass
+                if self._closed or epoch != self._epoch:
+                    continue
+                fut = self._run_engine(self._engine.feed, piece, rate)
+                fed = max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
+                self._helper_fed_chunks += fed
+                self._fed_chunks += fed
+                if segment is not None:
+                    segment.fed_chunks += fed
+                    self._helper_fed_by_segment[segment.seq] = (
+                        self._helper_fed_by_segment.get(segment.seq, 0) + fed
+                    )
+
+                def _feed_done(fut, _epoch=epoch):
+                    if fut.cancelled():
+                        return
+                    exc = fut.exception()
+                    if exc is None:
+                        self._note_engine_success()
+                    elif isinstance(exc, EngineError):
+                        self._note_engine_error(exc, "feed")
+                        self._interrupt_local()
+
+                fut.add_done_callback(_feed_done)
+            elif kind == "flush":
+                _, _, done, result = op
+                try:
+                    await self._run_engine(self._engine.flush_tail)
+                    self._note_engine_success()
+                    result.append(True)
+                except EngineError as exc:
+                    self._note_engine_error(exc, "flush")
+                    result.append(False)
+                finally:
+                    done.set()
+            elif kind == "interrupt":
+                serial = op[2]
+                fut = self._run_engine(self._engine.interrupt, serial)
+
+                def _interrupt_done(fut):
+                    if fut.cancelled():
+                        return
+                    exc = fut.exception()
+                    if isinstance(exc, EngineError):
+                        self._note_engine_error(exc, "interrupt")
+
+                fut.add_done_callback(_interrupt_done)
 
     async def _finish_fatal(self) -> None:
         """Flushes the final metered interval, then notifies the owner once.
@@ -1252,15 +1400,21 @@ class LingospeakVideoGenerator(
         An audio frame's `sample_rate` must be an integer of at least 1000
         and at most 384000, or `ValueError` is raised. After close, or
         while a hosted lease is dead, audio is dropped silently instead
-        of raised."""
+        of raised. Audio frames only enqueue voice chunks and return at
+        once (ruling S: push never awaits the engine executor); the
+        feeder task owns helper feeds, and `flush_segment()` is the
+        barrier that waits for queued feeds plus the engine tail flush.
+        The interrupted end marker drops locally and queues the engine
+        interrupt behind already-queued feeds, also without awaiting."""
         if not self._accepting_audio():
             return
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
+                # Ruling S: never await the executor here; the local drop
+                # is synchronous and the engine interrupt follows queued
+                # feeds in the feeder's order.
                 self._interrupt_local()
-                await self._run_engine_counted(
-                    "interrupt", self._engine.interrupt, self._interrupt_serial()
-                )
+                self._enqueue_interrupt()
             else:
                 await self._flush_segment()
             return
@@ -1352,9 +1506,25 @@ class LingospeakVideoGenerator(
         with no audio still owes its segment end here: the Agents runner
         expects one notification per stream segment it opened.
         """
-        if not await self._flush_input_buffer():
-            return
-        if not await self._run_engine_counted("flush", self._engine.flush_tail):
+        self._flush_input_buffer()
+        # Barrier (ruling S): the flush submits behind every queued feed
+        # on the feeder, so the engine tail lands after the segment's
+        # last chunk; awaiting it here is bounded by the feeder credit
+        # cap (one drawing batch), never by a whole reply's drawing.
+        self._ensure_feeder()
+        done = asyncio.Event()
+        result: list[bool] = []
+        flush_epoch = self._epoch
+        if self._feed_queue is not None:
+            self._feed_queue.put_nowait(("flush", flush_epoch, done, result))
+        while not done.is_set():
+            if self._closed or flush_epoch != self._epoch:
+                return
+            try:
+                await asyncio.wait_for(done.wait(), timeout=0.25)
+            except TimeoutError:
+                pass
+        if not result or not result[0]:
             self._interrupt_local()
             if self._yield_segment() is None:
                 empty = self._new_segment(count_stat=False)
@@ -1406,46 +1576,29 @@ class LingospeakVideoGenerator(
                 sample_rate,
             )
             self._interrupt_local()
-            await self._run_engine(self._engine.interrupt, self._interrupt_serial())
+            self._enqueue_interrupt()
             return
         self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
+        # Ruling S: chunk and queue for the feeder synchronously; the
+        # helper feed happens in the feeder task (credit and
+        # segment-start gates live there), so push never waits behind a
+        # drawing batch. Fed-chunk accounting moves to submit time.
         while len(self._inbuf) >= chunk:
-            if self._generating and self._segment_start_gate_blocks(segment):
-                await self._wait_segment_start_gate(segment)
-                if self._closed or len(self._inbuf) < chunk:
-                    return
-                continue
-            if self._generating and self._fed_ahead() >= FEED_CREDIT_FRAMES:
-                await self._wait_feed_credit(chunk)
-                if self._closed or len(self._inbuf) < chunk:
-                    return
-                continue
             piece = self._inbuf[:chunk]
             del self._inbuf[:chunk]
-            self._fed_chunks += 1
-            segment.fed_chunks += 1
-            if not await self._run_engine_counted(
-                "feed", self._engine.feed, piece, sample_rate
-            ):
-                self._interrupt_local()
-                return
+            self._enqueue_feed(piece, sample_rate, segment)
 
-    async def _flush_input_buffer(self) -> bool:
+    def _flush_input_buffer(self) -> None:
         if self._inbuf and self._inbuf_rate is not None:
             piece = self._inbuf[:]
             rate = self._inbuf_rate
             self._inbuf = array("f")
-            fed = max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
-            self._fed_chunks += fed
             producer = self._producer_segment
-            if producer is not None:
-                producer.fed_chunks += fed
-            if not await self._run_engine_counted("feed", self._engine.feed, piece, rate):
-                self._interrupt_local()
-                return False
-        return True
+            # One queued feed for the remainder, as before; a feed
+            # failure is handled by the feeder (it interrupts locally).
+            self._enqueue_feed(piece, rate, producer)
 
     def _fed_ahead(self) -> int:
         """Fed 40 ms chunks whose frames the iterator has not yielded yet."""
@@ -1520,37 +1673,26 @@ class LingospeakVideoGenerator(
     def _reset_feed_credit(self) -> None:
         self._fed_chunks = 0
         self._credit_yielded = 0
+        self._helper_fed_chunks = 0
+        self._helper_drawn_chunks = 0
+        self._helper_fed_by_segment = {}
         self._release_feed_credit()
-
-    async def _wait_feed_credit(self, chunk: int) -> None:
-        """Waits until fed-ahead audio drops below the credit bound.
-
-        Released by frame yields, interrupts and close; the timeout is a
-        recheck fallback so a missed release can never hang a push.
-        """
-        if self._credit_event is None:
-            self._credit_event = asyncio.Event()
-        event = self._credit_event
-        while (
-            not self._closed
-            and self._generating
-            and len(self._inbuf) >= chunk
-            and self._fed_ahead() >= FEED_CREDIT_FRAMES
-        ):
-            event.clear()
-            if (
-                self._closed
-                or not self._generating
-                or self._fed_ahead() < FEED_CREDIT_FRAMES
-            ):
-                break
-            try:
-                await asyncio.wait_for(event.wait(), timeout=0.25)
-            except TimeoutError:
-                pass
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
+        # Ruling S: atomically drop unsubmitted feeder work (event-loop
+        # thread); the epoch bump below invalidates anything in flight.
+        queue = self._feed_queue
+        if queue is not None:
+            while not queue.empty():
+                try:
+                    discarded = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if discarded[0] == "flush":
+                    # Release any flush barrier waiter: a discarded
+                    # flush must never wedge _flush_segment.
+                    discarded[2].set()
         self._epoch += 1
         self._closing_drain_pending = True
         # A reply flushed before this interrupt has its cross-fade tail
@@ -1730,6 +1872,11 @@ class LingospeakVideoGenerator(
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            feeder = self._feeder_task
+            self._feeder_task = None
+            if feeder is not None and not feeder.done():
+                feeder.cancel()
+                await asyncio.gather(feeder, return_exceptions=True)
             await self._run_engine(self._engine.close)
         finally:
             self._executor.shutdown(wait=True)
@@ -1823,6 +1970,16 @@ class LingospeakVideoGenerator(
                 warmed = list(frames)
                 if warmed_idle is not None:
                     warmed.append(warmed_idle)
+                    # Seed the idle cover picture from the warmup draw:
+                    # with feeder pushes (ruling S) speech can present
+                    # before any idle frame has yielded, and gap cover
+                    # repeats must hold the rest picture, never the
+                    # last speech pose frozen in silence.
+                    self._cached_idle_frame = (
+                        warmed_idle.bgra,
+                        warmed_idle.width,
+                        warmed_idle.height,
+                    )
                 self._tag_received(warmed)
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
@@ -2392,10 +2549,20 @@ class LingospeakVideoGenerator(
         consume theirs, so serials stay aligned with the helper's count of
         handed-out frames.
         """
+        drawn = 0
         for frame in frames:
             if getattr(frame, "_lingospeak_serial", None) is None:
                 frame._lingospeak_serial = self._next_serial
                 self._next_serial += 1
+                if not frame.idle:
+                    drawn += 1
+        # Ruling S feeder credit: pictures the helper has actually
+        # drawn (counted once, at first tagging) release feeder
+        # headroom; counting yields or receives would drift across
+        # replies and disable or wedge the cap.
+        if drawn:
+            self._helper_drawn_chunks += drawn
+            self._release_feed_credit()
 
     def _note_yielded(self, frame) -> None:
         """Records `frame`'s serial as the last one yielded downstream."""

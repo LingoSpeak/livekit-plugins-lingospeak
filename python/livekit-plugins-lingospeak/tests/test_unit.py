@@ -50,6 +50,7 @@ from livekit.plugins.lingospeak._engine import (
     _HELPER_STDERR_LOG_WINDOW_S,
 )
 from livekit.plugins.lingospeak.avatar import (
+    HELPER_FEED_HEADROOM,
     SEGMENT_END_IDLE_GRACE_FRAMES,
     SEGMENT_START_FEED_FRAMES,
     _CodecAvatarRunner,
@@ -347,6 +348,12 @@ def test_interrupt_leaves_no_stale_frames():
             assert len(rest) == 1
             assert isinstance(rest[0], AudioSegmentEnd)
             assert rest[0].interrupted is True
+            # The engine interrupt is submitted without awaiting it
+            # (feeder FIFO); poll briefly for it to land on the executor.
+            for _ in range(200):
+                if fake.interrupts >= 1:
+                    break
+                await asyncio.sleep(0.005)
             assert fake.interrupts >= 1
             assert fake.pump_frames() == []
             idle = await asyncio.wait_for(agen.__anext__(), timeout=5)
@@ -2396,6 +2403,132 @@ async def _cancel_quietly(task) -> None:
         pass
 
 
+class _SlowedBatchEngine(SlowPumpEngine):
+    """50 ms per drawn picture, recording every pump batch size."""
+
+    def __init__(self, seconds_per_frame: float = 0.05) -> None:
+        super().__init__(seconds_per_frame)
+        self.batch_sizes: list[int] = []
+
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        frames = FakeEngine.pump_frames(self, presented)
+        self.batch_sizes.append(len(frames))
+        if frames:
+            time.sleep(self.seconds_per_frame * len(frames))
+        return frames
+
+
+def test_slowed_draw_never_blocks_voice_push_and_keeps_mouth_span():
+    """Ruling S at 50 ms/picture: pushes return at once (the feeder owns
+    helper feeds), no pump batch exceeds the feeder headroom, the
+    speech span has no yield hole, idle pictures stay under 2% of the
+    span, and the mouth strip shows every speech picture once, in
+    order."""
+
+    async def scenario() -> None:
+        fake = _SlowedBatchEngine()
+        gen = make_generator(fake, fps=25.0)
+        agen = gen.__aiter__()
+        producer = None
+        try:
+            await gen.push_audio(next(tone_frames(24000, 0.04)))
+            items = [
+                await asyncio.wait_for(agen.__anext__(), timeout=10)
+                for _ in range(2)
+            ]
+
+            push_done: list[float] = []
+
+            async def produce() -> None:
+                for frame in tone_frames(24000, 2.4):
+                    await gen.push_audio(frame)
+                push_done.append(time.monotonic())
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+            producer = asyncio.create_task(produce())
+            producer_started = time.monotonic()
+            stamps = [time.monotonic() for _ in items]
+            seen_end = False
+            idle_after_end = 0
+            while True:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=20)
+                stamps.append(time.monotonic())
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    assert item.interrupted is False
+                    seen_end = True
+                elif seen_end and _is_idle_video(item):
+                    idle_after_end += 1
+                    if idle_after_end >= 2:
+                        break
+                assert len(items) < 900, "segment never ended under slowed draw"
+            await producer
+
+            # Voice pushes never waited behind drawing: the whole
+            # producer push loop (before the flush barrier) finished
+            # far quicker than drawing the reply (61 x 50 ms) takes.
+            assert push_done, "producer never finished pushing"
+            assert push_done[0] - producer_started < 1.0
+
+            # Batch cap: one poke never drew more than the headroom.
+            assert fake.batch_sizes, "no pump batch recorded"
+            assert max(fake.batch_sizes) <= HELPER_FEED_HEADROOM + 1, fake.batch_sizes
+
+            videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
+            end_index = next(
+                index
+                for index, item in enumerate(items)
+                if isinstance(item, AudioSegmentEnd)
+            )
+            # Idle share inside the speech span (first speech picture
+            # to the segment end), by item position.
+            span_items = items[
+                next(
+                    i
+                    for i, item in enumerate(items)
+                    if isinstance(item, rtc.VideoFrame)
+                    and bytes(item.data)[0] != 255
+                ) : end_index + 1
+            ]
+            span_video_items = [
+                i for i in span_items if isinstance(i, rtc.VideoFrame)
+            ]
+            idle_in_span = sum(
+                1 for v in span_video_items if bytes(v.data)[0] == 255
+            )
+            assert idle_in_span / len(span_video_items) < 0.02, (
+                idle_in_span,
+                len(span_video_items),
+            )
+
+            # Mouth strip: distinct speech pictures in order, complete.
+            tags = [
+                bytes(v.data)[0]
+                for v in videos
+                if bytes(v.data)[0] != 255
+            ]
+            distinct = [t for i, t in enumerate(tags) if i == 0 or t != tags[i - 1]]
+            assert distinct == list(range(61)), distinct
+
+            # Span clean: no yield hole over three frame intervals
+            # inside the speech span.
+            first_speech_at = next(
+                i
+                for i, item in enumerate(items)
+                if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+            )
+            span_stamps = stamps[first_speech_at : end_index + 1]
+            gaps = [b - a for a, b in zip(span_stamps, span_stamps[1:])]
+            assert max(gaps) <= 0.16, [round(g, 3) for g in gaps if g > 0.16]
+        finally:
+            if producer is not None:
+                await _cancel_quietly(producer)
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_yield_gap_after_normal_segment_end_stays_within_two_frame_intervals():
     async def scenario() -> None:
         fake = SlowPumpEngine()
@@ -2665,8 +2798,14 @@ def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
         try:
             # Eight 40 ms chunks fed ahead of any yield: at least the
             # engine lookahead, so drawable frames are merely in flight.
+            # Pushes only enqueue (ruling S); poll until the feeder has
+            # submitted them to the helper.
             for frame in tone_frames(24000, 0.32):
                 await gen.push_audio(frame)
+            for _ in range(1000):
+                if gen._fed_ahead() >= avatar_module.ENGINE_LOOKAHEAD_FRAMES:
+                    break
+                await asyncio.sleep(0.005)
             assert gen._fed_ahead() >= avatar_module.ENGINE_LOOKAHEAD_FRAMES
             assert gen._producer_segment is not None
             assert not gen._producer_segment.flushed
@@ -3008,15 +3147,13 @@ def test_segment_start_gate_wait_releases_on_start():
 
 
 def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
-    """Push-path pin for the frontier gate, deterministic by construction.
+    """Feeder-path pin for the frontier gate, deterministic by construction.
 
     With generation running but the consumer parked (the loop suspended
-    at a yield, so nothing can poke or interleave), a burst producer
-    must stall at the frontier with its push still pending; resuming
-    the consumer lets the first speech frame yield, which lifts the
-    gate and the same push completes at the full reply. Without the
-    gate call in the push path the burst runs to the feed credit
-    (25 fed, push done) while the consumer is still parked. The gate
+    at a yield, so nothing can poke or interleave), a burst producer's
+    pushes all enqueue and return at once (ruling S: push is ungated),
+    while the feeder stalls helper submissions at the frontier until
+    the first speech frame yields and lifts the gate. The gate
     expiry is parked far away so the stall assertion cannot race the
     sticky escape; the frontier itself is untouched.
     """
@@ -3044,6 +3181,10 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
                     await gen.push_audio(frame)
 
             push_task = asyncio.ensure_future(push_all())
+            # Ruling S: push enqueues ungated and returns at once; the
+            # feeder applies the frontier gate to helper submissions.
+            await asyncio.wait_for(push_task, timeout=5)
+            push_task = None
             for _ in range(1000):
                 if fake.fed_total >= SEGMENT_START_FEED_FRAMES:
                     break
@@ -3052,7 +3193,6 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
             await asyncio.sleep(0.2)
             seg = gen._producer_segment
             assert seg is not None
-            assert not push_task.done()
             assert fake.fed_total == SEGMENT_START_FEED_FRAMES
             assert seg.fed_chunks == SEGMENT_START_FEED_FRAMES
             assert not seg.started
@@ -3066,8 +3206,10 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
                 return items
 
             drain_task = asyncio.ensure_future(drain())
-            await asyncio.wait_for(push_task, timeout=20)
-            push_task = None
+            for _ in range(1000):
+                if fake.fed_total >= 25:
+                    break
+                await asyncio.sleep(0.005)
             assert fake.fed_total == 25
             assert seg.started
             await gen.push_audio(AudioSegmentEnd(interrupted=False))

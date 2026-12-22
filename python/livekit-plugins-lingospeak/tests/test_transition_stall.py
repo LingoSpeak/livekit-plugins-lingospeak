@@ -331,11 +331,31 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
             async for item in gen:
                 events.append(item)
 
+        def speech_presented() -> int:
+            # Distinct pictures, not repeats: paced repeats of one
+            # speech picture during a slow poke must not satisfy the
+            # presentation-progress precondition.
+            return len(
+                {
+                    item.data[0]
+                    for item in events
+                    if isinstance(item, rtc.VideoFrame)
+                    and item.data
+                    and 10 <= item.data[0] < 200
+                }
+            )
+
         async def produce():
             await asyncio.sleep(0.3)
             await gen.push_pcm(_tone(1.0), RATE)
             await gen.flush_segment()
-            await asyncio.sleep(0.8)
+            # Feeder flush returns once feeds are submitted, not once
+            # frames present: wait for real presentation progress
+            # before the interrupt, instead of a fixed sleep the
+            # feeder's pacing makes meaningless.
+            deadline = time.monotonic() + 30
+            while speech_presented() < 23 and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
             gen.clear_buffer()
             await asyncio.sleep(1.5)
             await gen.push_pcm(_tone(0.8), RATE)
@@ -345,7 +365,17 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
         producer = asyncio.create_task(produce())
         try:
             await asyncio.wait_for(producer, timeout=60)
-            await asyncio.sleep(2.0)
+            # Wait for the second reply's end to present (bounded),
+            # not a fixed sleep the feeder's pacing can outrun.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                ends = sum(
+                    1 for item in events if isinstance(item, AudioSegmentEnd)
+                )
+                if ends >= 2:
+                    break
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.5)
         finally:
             await gen.aclose()
             await asyncio.gather(consumer, producer, return_exceptions=True)
