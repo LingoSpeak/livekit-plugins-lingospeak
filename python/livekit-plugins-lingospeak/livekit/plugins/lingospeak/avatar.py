@@ -1042,6 +1042,10 @@ class _SegmentState:
     idle_after_reply_end: int = 0
     started: bool = False
     fed_chunks: int = 0
+    draw_s: float = 0.0
+    draw_frames: int = 0
+    late_waits: int = 0
+    min_queue: int | None = None
     first_chunk_index: int | None = None
     start_gate_expired: bool = False
     pre_roll_done: bool = False
@@ -2063,6 +2067,16 @@ class LingospeakVideoGenerator(
         """Emits `playback_finished` once per started segment."""
         if segment is None or not segment.started:
             return
+        log.info(
+            "lingospeak reply seg=%d draw_avg_ms=%.2f draw_frames=%d late_input=%d min_queue=%s",
+            segment.seq,
+            segment.draw_s * 1000.0 / segment.draw_frames
+            if segment.draw_frames
+            else 0.0,
+            segment.draw_frames,
+            segment.late_waits,
+            segment.min_queue if segment.min_queue is not None else -1,
+        )
         position_ms = (
             segment.finished_ms
             if segment.finished_ms is not None
@@ -2365,6 +2379,9 @@ class LingospeakVideoGenerator(
                 segment = self._yield_segment()
                 if segment is None:
                     segment = self._new_segment(count_stat=False, implicit=True)
+                _depth = len(self._queue) + len(self._pending)
+                if segment.min_queue is None or _depth < segment.min_queue:
+                    segment.min_queue = _depth
                 # Speech accounting (started, scheduled, heard, feed
                 # credit) runs where the chunk's voice is actually
                 # yielded: the audio-out pop below, or the drawn-frame
@@ -2571,6 +2588,7 @@ class LingospeakVideoGenerator(
                     # or close. The wait is counted separately as late
                     # input - never filled with our silence.
                     self._start_topup_poke()
+                    segment.late_waits += 1
                     wait_started = time.monotonic()
                     late_cached = self._cover_source()
                     if late_cached is not None:
@@ -3386,6 +3404,7 @@ class LingospeakVideoGenerator(
         frames and segments for the queue-empty poke to handle.
         """
         epoch = self._epoch
+        _draw_t0 = time.monotonic()
         try:
             frames = await self._run_engine(self._engine.pump_frames)
         except EngineError as exc:
@@ -3402,6 +3421,12 @@ class LingospeakVideoGenerator(
                 self._producer_segment = None
             return None
         self._note_engine_success()
+        _draw_segment = self._yield_segment()
+        if _draw_segment is not None:
+            _draw_segment.draw_s += time.monotonic() - _draw_t0
+            _draw_segment.draw_frames += sum(
+                1 for f in frames if not getattr(f, "idle", False)
+            )
         # Tag before the epoch check: a batch a racing interrupt discards
         # still consumed handed-out serials on the helper side.
         self._tag_received(frames)
