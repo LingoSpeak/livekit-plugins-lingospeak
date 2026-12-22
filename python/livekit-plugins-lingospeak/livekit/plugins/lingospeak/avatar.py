@@ -2844,13 +2844,20 @@ class LingospeakVideoGenerator(
             1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS,
             0.04,
         )
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=interval)
-        except TimeoutError:
-            return False
-        except Exception:  # noqa: BLE001 - landed-with-error still counts
-            return True
-        return True
+        # `asyncio.wait`, not `wait_for(shield(task), ...)`: on Python
+        # 3.11, cancelling a task that is suspended in
+        # `wait_for(shield(...))` inside an async generator (the
+        # iterator being closed through the runner's forward task)
+        # can swallow the cancellation and leave the generator
+        # looping forever, so runner close never completes. `wait`
+        # leaves the poke task untouched either way, and every caller
+        # still retrieves the poke's result or exception itself (the
+        # inline await after this returns True, `_topup`'s own
+        # handler, or the closing poke's done callback), so a landed
+        # poke counts here whether it succeeded or failed, exactly as
+        # the shielded wait reported it.
+        done, _pending = await asyncio.wait({task}, timeout=interval)
+        return task in done
 
     def _silence_frame(self) -> rtc.AudioFrame:
         """One frame period of silence at the published audio rate."""
