@@ -32,9 +32,11 @@ Repository = "https://github.com/LingoSpeak/livekit-plugins-lingospeak"
 [tool.pyright]
 include = ["lingospeak_pipecat"]
 pythonVersion = "3.11"
+venvPath = "."
+venv = ".venv"
 
 [tool.hatch.version]
-path = "../livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py"
+path = "lingospeak_pipecat/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["lingospeak_pipecat"]
