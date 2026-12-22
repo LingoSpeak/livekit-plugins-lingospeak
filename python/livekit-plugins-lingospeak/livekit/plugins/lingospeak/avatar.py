@@ -3413,7 +3413,12 @@ class LingospeakVideoGenerator(
                 # deadline beats queues its frames when it lands (tagged,
                 # marked idle like deferred frames) so the fade is kept.
                 poke = asyncio.ensure_future(
-                    self._run_engine(self._engine.pump_frames)
+                    self._run_engine(
+                        self._engine.pump_frames,
+                        self._last_presented_serial
+                        if self._helper_anchored((0, 2, 20))
+                        else None,
+                    )
                 )
                 self._closing_poke_task = poke
 
@@ -3544,7 +3549,17 @@ class LingospeakVideoGenerator(
         epoch = self._epoch
         _draw_t0 = time.monotonic()
         try:
-            frames = await self._run_engine(self._engine.pump_frames)
+            # Anchored poke (0.2.20+): the helper's idle fallback still
+            # prefers the stall window/newest handed-out picture; the
+            # serial additionally lets it jump ahead past pictures
+            # presentation has passed. Older helpers get the legacy
+            # empty payload.
+            frames = await self._run_engine(
+                self._engine.pump_frames,
+                self._last_presented_serial
+                if self._helper_anchored((0, 2, 20))
+                else None,
+            )
         except EngineError as exc:
             self._note_engine_error(exc, "pump")
             if clear_on_error:
