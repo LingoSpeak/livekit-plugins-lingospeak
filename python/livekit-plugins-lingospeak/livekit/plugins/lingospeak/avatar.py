@@ -227,6 +227,11 @@ DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
+# HELPER_FEED_HEADROOM chunks (ENG-0.15 ruling S): the feeder submits a
+# feed only while helper-fed minus helper-drawn stays within this, so
+# one pump batch draws at most HEADROOM - ENGINE_LOOKAHEAD_FRAMES
+# pictures (~4) and never occupies the executor for seconds.
+HELPER_FEED_HEADROOM = 6
 # Draw-ahead buffer, in frames (~300 ms at 25 fps): drawn pictures are
 # built up to this level before a reply's first word, and a background
 # poke refills toward it in batches while the reply presents. Audio is
@@ -1108,6 +1113,13 @@ class LingospeakVideoGenerator(
             tap = FrameTap(tap_root)
             self._tap = tap if tap.enabled else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
+        # Ruling S feeder: push_audio only enqueues voice chunks here;
+        # _feed_loop owns engine feed/flush/interrupt submissions.
+        self._feed_queue: asyncio.Queue | None = None
+        self._feeder_task: asyncio.Task | None = None
+        self._helper_fed_chunks = 0
+        self._helper_drawn_chunks = 0
+        self._helper_fed_by_segment: dict[int, int] = {}
         self._on_engine_fatal = on_engine_fatal
         self._consecutive_engine_errors = 0
         self._fatal = False
@@ -1130,6 +1142,8 @@ class LingospeakVideoGenerator(
         self._audio_event: asyncio.Event | None = None
         self._next_chunk_index = 0
         self._next_drawn_index = 0
+        self._draw_pending_s = 0.0
+        self._draw_pending_n = 0
         self._next_audio_index = 0
         self._tail_run = 0
         self._reply_speech_seen = False
@@ -1317,6 +1331,147 @@ class LingospeakVideoGenerator(
         self._note_engine_success()
         return True
 
+    def _ensure_feeder(self) -> None:
+        if self._feed_queue is None:
+            self._feed_queue = asyncio.Queue()
+        if self._feeder_task is None or self._feeder_task.done():
+            if not self._closed:
+                self._feeder_task = asyncio.create_task(self._feed_loop())
+
+    def _enqueue_feed(self, piece, rate: int, segment) -> None:
+        """Queues one chunk for the helper feed task; never waits."""
+        self._ensure_feeder()
+        if self._feed_queue is not None:
+            self._feed_queue.put_nowait(
+                ("feed", self._epoch, piece, rate, segment)
+            )
+
+    def _enqueue_interrupt(self) -> None:
+        """Queues the engine interrupt behind already-queued feeds."""
+        self._ensure_feeder()
+        if self._feed_queue is not None:
+            self._feed_queue.put_nowait(
+                ("interrupt", self._epoch, self._interrupt_serial())
+            )
+
+    async def _feed_loop(self) -> None:
+        """Owns every engine feed/flush/interrupt submission, in order.
+
+        push_audio only enqueues and returns (ruling S): submissions go
+        to the single engine executor without awaiting each feed, so a
+        slow drawing batch delays pictures only, never the voice
+        entrance. Feeding is credit-gated (fed minus drawn within
+        HELPER_FEED_HEADROOM) so one pump batch draws at most about 4
+        pictures; the segment-start gate applies here, not at push.
+        Flush is a barrier: later ops submit only after it completes.
+        Stale-epoch ops (after an interrupt) are discarded unsubmitted.
+        """
+        while not self._closed:
+            try:
+                await self._feed_loop_inner()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Never let the feeder die silently: every later flush
+                # would hang on its barrier (and push is already back).
+                log.warning("lingospeak feeder failed", exc_info=True)
+                self._interrupt_local()
+
+    async def _feed_loop_inner(self) -> None:
+        queue = self._feed_queue
+        while not self._closed:
+            op = await queue.get()
+            kind = op[0]
+            epoch = op[1]
+            if kind == "feed":
+                _, _, piece, rate, segment = op
+                if epoch != self._epoch:
+                    continue
+                if (
+                    self._generating
+                    and segment is not None
+                    and self._segment_frontier_blocks(segment)
+                ):
+                    await self._wait_segment_frontier(segment)
+                    if self._closed or epoch != self._epoch:
+                        continue
+                _credit_wait_start = None
+                while (
+                    self._generating
+                    and not self._closed
+                    and epoch == self._epoch
+                    # The start frontier (13 chunks) exceeds the credit
+                    # headroom (6): while the head segment has not
+                    # started, the frontier alone bounds feeding.
+                    and (
+                        segment is None
+                        or segment.started
+                        or self._producer_segment is not segment
+                        or segment is not self._yield_segment()
+                    )
+                    and self._helper_fed_chunks - self._helper_drawn_chunks
+                    > HELPER_FEED_HEADROOM
+                ):
+                    # Watchdog: a consumer parked with no draws must not
+                    # wedge the feeder (and with it the flush barrier)
+                    # forever; the cap is a pacing bound, not correctness.
+                    if _credit_wait_start is None:
+                        _credit_wait_start = time.monotonic()
+                    elif time.monotonic() - _credit_wait_start > 5.0:
+                        break
+                    if self._credit_event is None:
+                        self._credit_event = asyncio.Event()
+                    self._credit_event.clear()
+                    try:
+                        await asyncio.wait_for(
+                            self._credit_event.wait(), timeout=0.25
+                        )
+                    except TimeoutError:
+                        pass
+                if self._closed or epoch != self._epoch:
+                    continue
+                fut = self._run_engine(self._engine.feed, piece, rate)
+                self._helper_fed_chunks += 1
+                if segment is not None:
+                    self._helper_fed_by_segment[segment.seq] = (
+                        self._helper_fed_by_segment.get(segment.seq, 0) + 1
+                    )
+
+                def _feed_done(fut, _epoch=epoch):
+                    if fut.cancelled():
+                        return
+                    exc = fut.exception()
+                    if exc is None:
+                        self._note_engine_success()
+                    elif isinstance(exc, EngineError):
+                        self._note_engine_error(exc, "feed")
+                        self._interrupt_local()
+
+                fut.add_done_callback(_feed_done)
+            elif kind == "flush":
+                _, _, done, result = op
+                try:
+                    await self._run_engine(self._engine.flush_tail)
+                    self._note_engine_success()
+                    result.append(True)
+                except EngineError as exc:
+                    self._note_engine_error(exc, "flush")
+                    result.append(False)
+                finally:
+                    done.set()
+            elif kind == "interrupt":
+                serial = op[2]
+                fut = self._run_engine(self._engine.interrupt, serial)
+
+                def _interrupt_done(fut):
+                    if fut.cancelled():
+                        return
+                    exc = fut.exception()
+                    if isinstance(exc, EngineError):
+                        self._note_engine_error(exc, "interrupt")
+
+                fut.add_done_callback(_interrupt_done)
+
     async def _finish_fatal(self) -> None:
         """Flushes the final metered interval, then notifies the owner once.
 
@@ -1359,15 +1514,21 @@ class LingospeakVideoGenerator(
         An audio frame's `sample_rate` must be an integer of at least 1000
         and at most 384000, or `ValueError` is raised. After close, or
         while a hosted lease is dead, audio is dropped silently instead
-        of raised."""
+        of raised. Audio frames only enqueue voice chunks and return at
+        once (ruling S: push never awaits the engine executor); the
+        feeder task owns helper feeds, and `flush_segment()` is the
+        barrier that waits for queued feeds plus the engine tail flush.
+        The interrupted end marker drops locally and queues the engine
+        interrupt behind already-queued feeds, also without awaiting."""
         if not self._accepting_audio():
             return
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
+                # Ruling S: never await the executor here; the local drop
+                # is synchronous and the engine interrupt follows queued
+                # feeds in the feeder's order.
                 self._interrupt_local()
-                await self._run_engine_counted(
-                    "interrupt", self._engine.interrupt, self._interrupt_serial()
-                )
+                self._enqueue_interrupt()
             else:
                 await self._flush_segment()
             return
@@ -1387,7 +1548,11 @@ class LingospeakVideoGenerator(
         buffered into 40 ms engine chunks at that rate and the published
         voice is resampled to the configured output rate, exactly as on
         the `push_audio` path. Call `flush_segment()` at the end of a
-        reply, and do not mix both paths inside one segment. Chunking
+        reply, and do not mix both paths inside one segment. Like
+        `push_audio`, this only enqueues voice chunks and returns at
+        once; `flush_segment()` is the barrier that waits until every
+        queued chunk is fed to the helper and the tail is flushed.
+        Chunking
         may split anywhere inside a segment, including mid-sample (odd
         trailing bytes) and mid-frame (partial multi-channel frames):
         remainders carry to the next call, and a trailing partial
@@ -1459,9 +1624,25 @@ class LingospeakVideoGenerator(
         with no audio still owes its segment end here: the Agents runner
         expects one notification per stream segment it opened.
         """
-        if not await self._flush_input_buffer():
-            return
-        if not await self._run_engine_counted("flush", self._engine.flush_tail):
+        self._flush_input_buffer()
+        # Barrier (ruling S): the flush submits behind every queued feed
+        # on the feeder, so the engine tail lands after the segment's
+        # last chunk; awaiting it here is bounded by the feeder credit
+        # cap (one drawing batch), never by a whole reply's drawing.
+        self._ensure_feeder()
+        done = asyncio.Event()
+        result: list[bool] = []
+        flush_epoch = self._epoch
+        if self._feed_queue is not None:
+            self._feed_queue.put_nowait(("flush", flush_epoch, done, result))
+        while not done.is_set():
+            if self._closed or flush_epoch != self._epoch:
+                return
+            try:
+                await asyncio.wait_for(done.wait(), timeout=0.25)
+            except TimeoutError:
+                pass
+        if not result or not result[0]:
             self._interrupt_local()
             if self._yield_segment() is None:
                 empty = self._new_segment(count_stat=False)
@@ -1514,34 +1695,24 @@ class LingospeakVideoGenerator(
                 sample_rate,
             )
             self._interrupt_local()
-            await self._run_engine(self._engine.interrupt, self._interrupt_serial())
+            self._enqueue_interrupt()
             return
         self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
+        # Ruling S: chunk, account and queue for playback synchronously;
+        # the helper feed happens in the feeder task (credit and
+        # segment-start gates live there), so push never waits behind a
+        # drawing batch.
         while len(self._inbuf) >= chunk:
-            if self._generating and self._segment_start_gate_blocks(segment):
-                await self._wait_segment_start_gate(segment)
-                if self._closed or len(self._inbuf) < chunk:
-                    return
-                continue
-            if self._generating and self._fed_ahead() >= FEED_CREDIT_FRAMES:
-                await self._wait_feed_credit(chunk)
-                if self._closed or len(self._inbuf) < chunk:
-                    return
-                continue
             piece = self._inbuf[:chunk]
             del self._inbuf[:chunk]
             self._fed_chunks += 1
             segment.fed_chunks += 1
             self._enqueue_audio_out(segment, piece, sample_rate)
-            if not await self._run_engine_counted(
-                "feed", self._engine.feed, piece, sample_rate
-            ):
-                self._interrupt_local()
-                return
+            self._enqueue_feed(piece, sample_rate, segment)
 
-    async def _flush_input_buffer(self) -> bool:
+    def _flush_input_buffer(self) -> None:
         if self._inbuf and self._inbuf_rate is not None:
             piece = self._inbuf[:]
             rate = self._inbuf_rate
@@ -1552,10 +1723,9 @@ class LingospeakVideoGenerator(
             if producer is not None:
                 producer.fed_chunks += fed
             self._enqueue_flush_audio_out(piece, rate)
-            if not await self._run_engine_counted("feed", self._engine.feed, piece, rate):
-                self._interrupt_local()
-                return False
-        return True
+            # One queued feed for the remainder, as before; a feed
+            # failure is handled by the feeder (it interrupts locally).
+            self._enqueue_feed(piece, rate, producer)
 
     def _fed_ahead(self) -> int:
         """Fed 40 ms chunks whose frames the iterator has not yielded yet."""
@@ -1572,12 +1742,15 @@ class LingospeakVideoGenerator(
         if event is not None:
             event.set()
 
-    def _segment_start_gate_blocks(self, segment: _SegmentState) -> bool:
-        """True while `segment` may not feed past the start frontier.
+    def _segment_frontier_blocks(self, segment: _SegmentState) -> bool:
+        """True while the feeder may not feed `segment` past the start frontier.
 
         Applies only to the segment at the head of the yield queue: a
         pipelined producer behind a presenting segment feeds under the
-        normal credit bound, exactly as before this gate existed.
+        normal credit bound, exactly as before this gate existed. The
+        frontier counts chunks actually submitted to the helper
+        (push enqueues ungated since ruling S, so the enqueued count
+        no longer measures feeding).
         """
         return (
             self._producer_segment is segment
@@ -1586,15 +1759,16 @@ class LingospeakVideoGenerator(
             and not segment.flushed
             and not segment.end_pending
             and not segment.start_gate_expired
-            and segment.fed_chunks >= SEGMENT_START_FEED_FRAMES
+            and self._helper_fed_by_segment.get(segment.seq, 0)
+            >= SEGMENT_START_FEED_FRAMES
         )
 
-    async def _wait_segment_start_gate(self, segment: _SegmentState) -> None:
+    async def _wait_segment_frontier(self, segment: _SegmentState) -> None:
         """Waits until `segment` starts (its first speech frame yields).
 
         Released by the first yield, interrupts, fatal ends and close;
         the timeout is a recheck fallback so a missed release can never
-        hang a push. If the segment still has not started after
+        hang the feeder. If the segment still has not started after
         SEGMENT_START_GATE_MAX_S, the gate expires for this segment
         (sticky) and feeding proceeds ungated: a helper whose real
         lookahead exceeds the frontier draws nothing at the frontier,
@@ -1607,13 +1781,13 @@ class LingospeakVideoGenerator(
         while (
             not self._closed
             and self._generating
-            and self._segment_start_gate_blocks(segment)
+            and self._segment_frontier_blocks(segment)
         ):
             event.clear()
             if (
                 self._closed
                 or not self._generating
-                or not self._segment_start_gate_blocks(segment)
+                or not self._segment_frontier_blocks(segment)
             ):
                 break
             try:
@@ -1622,7 +1796,7 @@ class LingospeakVideoGenerator(
                 pass
             if (
                 time.monotonic() >= deadline
-                and self._segment_start_gate_blocks(segment)
+                and self._segment_frontier_blocks(segment)
             ):
                 segment.start_gate_expired = True
                 break
@@ -1630,34 +1804,11 @@ class LingospeakVideoGenerator(
     def _reset_feed_credit(self) -> None:
         self._fed_chunks = 0
         self._credit_yielded = 0
+        self._helper_fed_chunks = 0
+        self._helper_drawn_chunks = 0
+        self._helper_fed_by_segment: dict[int, int] = {}
         self._release_feed_credit()
 
-    async def _wait_feed_credit(self, chunk: int) -> None:
-        """Waits until fed-ahead audio drops below the credit bound.
-
-        Released by frame yields, interrupts and close; the timeout is a
-        recheck fallback so a missed release can never hang a push.
-        """
-        if self._credit_event is None:
-            self._credit_event = asyncio.Event()
-        event = self._credit_event
-        while (
-            not self._closed
-            and self._generating
-            and len(self._inbuf) >= chunk
-            and self._fed_ahead() >= FEED_CREDIT_FRAMES
-        ):
-            event.clear()
-            if (
-                self._closed
-                or not self._generating
-                or self._fed_ahead() < FEED_CREDIT_FRAMES
-            ):
-                break
-            try:
-                await asyncio.wait_for(event.wait(), timeout=0.25)
-            except TimeoutError:
-                pass
 
     def _signal_audio_available(self) -> None:
         if self._audio_event is not None:
@@ -1699,6 +1850,8 @@ class LingospeakVideoGenerator(
         self._audio_out.clear()
         self._next_chunk_index = 0
         self._next_drawn_index = 0
+        self._draw_pending_s = 0.0
+        self._draw_pending_n = 0
         self._next_audio_index = 0
         self._tail_run = 0
         self._reply_speech_seen = False
@@ -1918,6 +2071,7 @@ class LingospeakVideoGenerator(
         if self._audio_out:
             event.set()
             return
+        _t0 = time.monotonic()
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
         except TimeoutError:
@@ -1925,6 +2079,19 @@ class LingospeakVideoGenerator(
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
+        # Ruling S: atomically drop unsubmitted feeder work (event-loop
+        # thread); the epoch bump below invalidates anything in flight.
+        queue = self._feed_queue
+        if queue is not None:
+            while not queue.empty():
+                try:
+                    discarded = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if discarded[0] == "flush":
+                    # Release any flush barrier waiter (ruling S review):
+                    # a discarded flush must never wedge _flush_segment.
+                    discarded[2].set()
         self._epoch += 1
         self._closing_drain_pending = True
         # A reply flushed before this interrupt has its cross-fade tail
@@ -1974,7 +2141,11 @@ class LingospeakVideoGenerator(
         Runs synchronously on the event-loop thread, so the local drop is atomic with
         respect to the iterator. The engine interrupt itself is queued on the same
         single-thread executor as every feed and pump, so it cannot overtake audio that
-        was already handed to the engine before the interruption. Must be
+        was already handed to the engine before the interruption. Feeds the
+        feeder task has not yet submitted sit in its queue, which
+        `_interrupt_local` clears atomically here (and the epoch bump
+        discards any survivor), so no stale feed can land after this
+        interrupt; unsubmitted work is dropped, never reordered. Must be
         called on the event-loop thread: it mutates iterator state
         synchronously with no lock, so calling it from another thread
         races the iterator.
@@ -2133,6 +2304,11 @@ class LingospeakVideoGenerator(
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            feeder = self._feeder_task
+            self._feeder_task = None
+            if feeder is not None and not feeder.done():
+                feeder.cancel()
+                await asyncio.gather(feeder, return_exceptions=True)
             await self._run_engine(self._engine.close)
         finally:
             self._executor.shutdown(wait=True)
@@ -2177,7 +2353,12 @@ class LingospeakVideoGenerator(
         if self._pre_warm_frames is not None:
             frames = self._pre_warm_frames
         else:
+            _draw_t0 = time.monotonic()
             frames = await self._run_engine(self._engine.pump_frames)
+            self._draw_pending_s += time.monotonic() - _draw_t0
+            self._draw_pending_n += sum(
+                1 for f in frames if not getattr(f, "idle", False)
+            )
         idle = None
         if self._pre_warm_idle is not None:
             idle = self._pre_warm_idle
@@ -2312,8 +2493,11 @@ class LingospeakVideoGenerator(
             while self._queue:
                 stale = self._queue[0]
                 stale_chunk = getattr(stale, "_lingospeak_chunk", None)
+                # Ruling S: non-speech lead-in/tail pictures whose chunk
+                # the voice has already passed are stale too; presenting
+                # them burns pace slots with no audio (voice stalls).
                 if not (
-                    stale.is_speech
+                    not stale.idle
                     and stale_chunk is not None
                     and stale_chunk
                     < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
@@ -2362,7 +2546,10 @@ class LingospeakVideoGenerator(
                             return
                     continue
                 frame = self._queue.popleft()
-                await self._pace()
+                # Ruling S: pace only at yield points below. Pacing here
+                # charged stale-drop iterations a presentation slot each
+                # with no yield, pushing the schedule floor ahead of the
+                # wall clock and stalling voice supply by whole batches.
                 self.stats["frames_yielded"] += 1
                 ok = True
                 if self.metering is not None:
@@ -2433,6 +2620,7 @@ class LingospeakVideoGenerator(
                     # its picture, and the held idle picture covers the
                     # slot - no silence is ever added inside a reply.
                     voice = self._pop_audio_out_frame(segment)
+                    await self._pace()
                     if voice is not None:
                         yield voice
                     repeat_frame = self._repeat_frame(cached)
@@ -2497,14 +2685,17 @@ class LingospeakVideoGenerator(
                         self.stats["audio_samples_yielded"] += audio.samples_per_channel
                         if self._tap is not None:
                             self._tap.audio(audio, segment_seq=segment.seq)
-                if audio is not None:
-                    yield audio
-                if (
-                    frame.is_speech
+                _late_drop = (
+                    not frame.idle
                     and chunk_index is not None
                     and chunk_index
                     < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
-                ):
+                )
+                if audio is not None or not _late_drop:
+                    await self._pace()
+                if audio is not None:
+                    yield audio
+                if _late_drop:
                     # Late picture: the voice has already moved past
                     # this mouth shape by more than the tolerance.
                     # Drop it so the mouth catches up instead of
@@ -3171,6 +3362,13 @@ class LingospeakVideoGenerator(
         room.
         """
         self._tag_received(frames)
+        if self._draw_pending_n or self._draw_pending_s:
+            _draw_segment = self._yield_segment() or self._producer_segment
+            if _draw_segment is not None:
+                _draw_segment.draw_s += self._draw_pending_s
+                _draw_segment.draw_frames += self._draw_pending_n
+            self._draw_pending_s = 0.0
+            self._draw_pending_n = 0
         for frame in frames:
             if not frame.idle and getattr(frame, "_lingospeak_chunk", None) is None:
                 # Non-speech lead-in frames before a reply's first speech
@@ -3196,6 +3394,11 @@ class LingospeakVideoGenerator(
                     self._reply_speech_seen = False
         self._pending.extend(frames)
         self._top_up_queue()
+        # Ruling S feeder credit: drawn index (net of lead-in/tail
+        # handbacks) releases feeder headroom; counting received frames
+        # would drift negative across replies and disable the cap.
+        self._helper_drawn_chunks = self._next_drawn_index
+        self._release_feed_credit()
 
     def _top_up_queue(self) -> None:
         """Moves pending frames into the yield queue up to its cap."""
@@ -3421,12 +3624,10 @@ class LingospeakVideoGenerator(
                 self._producer_segment = None
             return None
         self._note_engine_success()
-        _draw_segment = self._yield_segment()
-        if _draw_segment is not None:
-            _draw_segment.draw_s += time.monotonic() - _draw_t0
-            _draw_segment.draw_frames += sum(
-                1 for f in frames if not getattr(f, "idle", False)
-            )
+        self._draw_pending_s += time.monotonic() - _draw_t0
+        self._draw_pending_n += sum(
+            1 for f in frames if not getattr(f, "idle", False)
+        )
         # Tag before the epoch check: a batch a racing interrupt discards
         # still consumed handed-out serials on the helper side.
         self._tag_received(frames)
