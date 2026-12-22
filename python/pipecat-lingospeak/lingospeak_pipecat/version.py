@@ -6,4 +6,4 @@ Hatch reads this file for the build (`pyproject.toml` declares
 sdist without any path outside this directory.
 """
 
-__version__ = "0.3.8"
+__version__ = "0.3.9"

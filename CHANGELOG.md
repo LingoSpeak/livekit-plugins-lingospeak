@@ -9,6 +9,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Added public compatibility checks covering the supported Python
+  and Node versions, the Pipecat package, package metadata, and the
+  open-source LiveKit server.
 - Added the offline quality gate step to the local check, using the
   generation 2 corpus.
 
