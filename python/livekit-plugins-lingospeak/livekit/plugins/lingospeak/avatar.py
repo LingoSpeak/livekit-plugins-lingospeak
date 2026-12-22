@@ -1128,6 +1128,7 @@ class LingospeakVideoGenerator(
         self._next_drawn_index = 0
         self._next_audio_index = 0
         self._tail_run = 0
+        self._reply_speech_seen = False
         self._last_yielded_chunk: int | None = None
         self._schedule_floor_ms: int | None = None
         self._generating = False
@@ -1696,6 +1697,7 @@ class LingospeakVideoGenerator(
         self._next_drawn_index = 0
         self._next_audio_index = 0
         self._tail_run = 0
+        self._reply_speech_seen = False
         self._last_yielded_chunk = None
         self._signal_audio_available()
 
@@ -2443,7 +2445,21 @@ class LingospeakVideoGenerator(
                     # Fallback: no matching voice chunk (helper audio
                     # only, or an attribution the voice queue does not
                     # match) - present the drawn frame's own audio with
-                    # the original accounting.
+                    # the original accounting. The voice entries this
+                    # chunk supersedes are dropped unpresented, never
+                    # yielded again later: a helper whose first reply
+                    # frames are non-speech lead-ins shifts drawn
+                    # indexes by their count, and leaving the shifted
+                    # entries queued would present those chunks twice.
+                    if frame.is_speech and chunk_index is not None:
+                        while (
+                            self._audio_out
+                            and self._audio_out[0][0] <= chunk_index
+                        ):
+                            dropped = self._audio_out.popleft()
+                            self._next_audio_index = dropped[0] + 1
+                        if self._next_audio_index < chunk_index + 1:
+                            self._next_audio_index = chunk_index + 1
                     if not segment.started:
                         segment.started = True
                         self._release_segment_start_gate()
@@ -3139,20 +3155,27 @@ class LingospeakVideoGenerator(
         self._tag_received(frames)
         for frame in frames:
             if not frame.idle and getattr(frame, "_lingospeak_chunk", None) is None:
+                # Non-speech lead-in frames before a reply's first speech
+                # frame, and rest-tail frames past its last chunk,
+                # consume no fed-chunk index: hand their indexes back
+                # (lead-ins at the first speech frame, tail frames at
+                # ends_reply; a quiet mid-reply frame keeps its index,
+                # forgiven when the next speech frame resets the run),
+                # so drawn indexes stay aligned with fed chunks.
+                if frame.is_speech and not self._reply_speech_seen:
+                    self._next_drawn_index -= self._tail_run
+                    self._reply_speech_seen = True
                 frame._lingospeak_chunk = self._next_drawn_index
                 self._next_drawn_index += 1
-                # Rest-tail frames past a reply's last chunk consume no
-                # fed-chunk index: hand their indexes back at ends_reply
-                # (a quiet mid-reply frame is forgiven when the next
-                # speech frame resets the run), so the next reply's
-                # drawn indexes stay aligned with its fed chunks.
                 if frame.is_speech:
                     self._tail_run = 0
                 else:
                     self._tail_run += 1
-                if frame.ends_reply and self._tail_run:
-                    self._next_drawn_index -= self._tail_run
-                    self._tail_run = 0
+                if frame.ends_reply:
+                    if self._tail_run:
+                        self._next_drawn_index -= self._tail_run
+                        self._tail_run = 0
+                    self._reply_speech_seen = False
         self._pending.extend(frames)
         self._top_up_queue()
 
