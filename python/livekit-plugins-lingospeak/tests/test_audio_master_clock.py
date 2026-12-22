@@ -214,11 +214,24 @@ def test_slow_engine_and_stall_add_no_silence_and_lag_recovers():
                 continue
             chunk = tag  # chunks < 256 here; first byte is the chunk index
             if chunk > last_real_chunk:
-                # A genuinely new speech picture (not a held repeat):
-                # it must not land stale behind the presented voice.
+                # A genuinely new speech picture (not a held repeat).
+                # Newest-available contract: lag may exceed tolerance
+                # while draws run behind realtime, bounded by the
+                # accumulated slowdown (this fake draws indexes 40..90
+                # at 60 ms against a 40 ms frame period: +0.5 frame of
+                # lag per slow frame, plus tolerance and margin), and
+                # must recover to the tolerance once draws have caught
+                # up (1 s after the stall ended; fast draws resume
+                # after index 90, well before the stall at 110).
                 lag = (audio_frames - 1) - chunk
-                assert lag <= VIDEO_LAG_TOLERANCE_FRAMES, (
-                    f"chunk {chunk} presented {lag} frames behind voice"
+                slow_so_far = max(0, min(chunk, 90) - 40 + 1) if chunk >= 40 else 0
+                bound = (
+                    VIDEO_LAG_TOLERANCE_FRAMES
+                    if when >= engine.stall_end + 1.0
+                    else VIDEO_LAG_TOLERANCE_FRAMES + slow_so_far // 2 + 2
+                )
+                assert lag <= bound, (
+                    f"chunk {chunk} presented {lag} frames behind voice (bound {bound})"
                 )
                 last_real_chunk = chunk
                 if when >= engine.stall_end:

@@ -255,14 +255,16 @@ def test_midsegment_slow_poke_does_not_stall_capture():
 
 
 def test_slow_draws_do_not_shift_speech_pairing():
-    # ENG-0.15 contract (audio is the master clock): with every draw
-    # slow, the voice still presents every fed chunk on cadence, no
-    # silence frame is ever yielded inside the reply, the last picture
-    # is held while draws are outstanding, and a speech picture that
-    # lands more than two frame periods behind the presented voice is
-    # dropped instead of shifting the mouth permanently late. Real
-    # speech pictures that do present are in order and within the
-    # two-frame lag tolerance at presentation.
+    # ENG-0.15 contract (audio is the master clock), as amended by the
+    # mouth-check: with every draw slow, the voice still presents
+    # every fed chunk on cadence, no silence frame is ever yielded
+    # inside the reply, and speech pictures present in chunk order.
+    # A late picture is skipped only to a newer queued speech picture;
+    # the newest available presents even when its lag exceeds the
+    # two-frame tolerance (bounded by batch draw latency), so the
+    # mouth stays on speech instead of falling to idle. Dropping
+    # whole late batches (the previous contract) left dev replies
+    # 98% idle-loop pictures.
     async def scenario():
         engine = SlowTransitionEngine(slow_mid=True)
         config = LingospeakAvatarConfig(
@@ -312,26 +314,34 @@ def test_slow_draws_do_not_shift_speech_pairing():
                     if last_tag is not None or cum_a > 0:
                         # First handed-out speech frame carries tag 11
                         # (tag 10 is held by this fake's playout buffer).
+                        # Pairing is by chunk (order checked via tags);
+                        # presentation lag may exceed tolerance while
+                        # draws starve, but stays within this reply.
                         chunk = tag - 11
                         lag = round(cum_a / frame_ms) - 1 - chunk
-                        assert lag <= 2, (
-                            f"stale speech picture presented {lag} frames behind voice"
+                        assert lag <= 25, (
+                            f"speech picture lag grew unbounded: {lag} frames"
                         )
                     last_tag = tag
                     speech_videos += 1
     # The whole 1.0 s reply's voice presents (25 chunks), silence-free.
     assert cum_a >= 960.0, f"only {cum_a:.0f} ms of voice presented"
-    assert stats["late_video_dropped"] > 0, "stale slow-draw pictures were not dropped"
+    # The mouth stayed on speech while draws starved (not idle cover).
+    # Skip-to-newer drops are legitimate but not required here: slow
+    # trickle draws arrive one presenting tick apart, so the newest
+    # available picture is usually the late one presenting.
+    assert speech_videos >= 8, f"only {speech_videos} speech pictures presented"
 
 
 def test_slow_tail_pump_does_not_shift_speech_pairing():
-    # The same ENG-0.15 contract on the no-producer tail path: a reply
-    # segment can still be presenting (started, tail frames not yet
-    # drawn) after the producer segment is gone. The paced repeats
-    # covering a slow tail pump carry no audio and add no silence; the
-    # voice presents every fed chunk, pictures landing stale are
-    # dropped, and any speech picture that presents is in order and
-    # within the two-frame lag tolerance at presentation.
+    # The same ENG-0.15 contract (mouth-check amendment) on the
+    # no-producer tail path: a reply segment can still be presenting
+    # (started, tail frames not yet drawn) after the producer segment
+    # is gone. The paced repeats covering a slow tail pump carry no
+    # audio and add no silence; the voice presents every fed chunk,
+    # speech pictures present in chunk order, and lag beyond tolerance
+    # appears only while no newer speech picture is queued (bounded
+    # by batch draw latency).
     async def scenario():
         engine = SlowTransitionEngine(slow_pump=True)
         config = LingospeakAvatarConfig(
@@ -387,8 +397,8 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
                     if last_tag is not None or cum_a > 0:
                         chunk = tag - 11
                         lag = round(cum_a / frame_ms) - 1 - chunk
-                        assert lag <= 2, (
-                            f"stale speech picture presented {lag} frames behind voice"
+                        assert lag <= 25, (
+                            f"speech picture lag grew unbounded: {lag} frames"
                         )
                     last_tag = tag
     # The replies present their voice silence-free (1.0 s first reply,
@@ -407,9 +417,11 @@ def test_first_speech_pairing_does_not_depend_on_pump_timing():
     # yields before the first speech pair are held pictures only (the
     # idle cover or a repeat of the last presented picture) - never a
     # new speech shape out of order. The first real speech picture
-    # that presents must lag the presented voice by at most the
-    # two-frame tolerance in every pump timing; pictures landing
-    # staler than that are dropped, not presented.
+    # that presents may lag the presented voice by one batch draw
+    # latency: the slow_pump fake's poke takes ~700 ms (~18 frame
+    # periods at 25 fps), so the bound is that latency plus the
+    # two-frame tolerance; earlier batch pictures skip to it, and it
+    # presents instead of dropping to idle cover.
     async def scenario(engine):
         config = LingospeakAvatarConfig(
             avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
@@ -476,7 +488,7 @@ def test_first_speech_pairing_does_not_depend_on_pump_timing():
                     else:
                         chunk = tag - 11
                         lag = round(cum_a / frame_ms) - 1 - chunk
-                        assert lag <= 2, (
+                        assert lag <= 20, (
                             f"first speech picture lagged voice by {lag} frames"
                         )
                         seen_first_segments.add(ends)
