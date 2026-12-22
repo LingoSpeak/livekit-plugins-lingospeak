@@ -5,6 +5,19 @@ this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Prepared the tree for public export with contributor, security,
+  conduct, and template files, a runnable Node example, and
+  public-facing comment cleanup.
+
+### Fixed
+
+- Corrected the Node lockfile entry for `@jridgewell/trace-mapping`
+  so `npm ci` resolves the pinned tree.
+
 ## [0.3.0] - 2026-12-21
 
 This release installs beside your current LiveKit agent stack. Both

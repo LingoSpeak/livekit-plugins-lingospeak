@@ -150,8 +150,27 @@ against each other. Use matching versions of the two packages.
 ## Credentials
 
 This package never mints a token and never reads a LiveKit API secret. Join
-the room with a token minted server-side (for example in lingospeak-web,
-where the API secret belongs) and pass the connected room to `start()`.
+the room with a token minted server-side (on your server, where the API
+secret belongs) and pass the connected room to `start()`.
+
+## Example
+
+A runnable raw-PCM sender example is in
+[`examples/avatar-sender.mjs`](examples/avatar-sender.mjs). Build the
+package first, set `LIVEKIT_URL` and `LIVEKIT_TOKEN` (a token minted
+server-side for a room where the avatar worker participant is running),
+then run it from this directory:
+
+```sh
+npm install
+npm run build
+LIVEKIT_URL=wss://your-server.example LIVEKIT_TOKEN=... node examples/avatar-sender.mjs
+```
+
+The example connects a room, starts an avatar session, sends one short
+silent PCM segment with `pushPcm()` / `flushSegment()`, and disconnects.
+Replace the silent segment with your own audio, or use the
+`AgentSession` usage above for the framework audio path.
 
 ## Development
 

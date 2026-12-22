@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a problem with one of the packages
+labels: [bug]
+body:
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package
+      options:
+        - Python (livekit-plugins-lingospeak)
+        - Node (@lingospeak/livekit-plugin-lingospeak)
+        - Both / not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Package version
+      placeholder: e.g. 0.3.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, what happened instead, and any error output (tokens and credentials removed).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: The smallest code or steps that reproduce the problem.
+    validations:
+      required: true
+  - type: input
+    id: framework
+    attributes:
+      label: LiveKit Agents version
+      placeholder: e.g. 1.11.0 (Python or Node)

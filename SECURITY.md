@@ -1,5 +1,21 @@
 # Security
 
+## Reporting a vulnerability
+
+Please report suspected vulnerabilities privately through GitHub's
+private vulnerability reporting for this repository (the repository's
+Security tab, "Report a vulnerability"). That reaches the maintainers
+without opening a public issue. Please do not report a suspected
+vulnerability in a public issue, pull request, or discussion.
+
+Include, where you can: the affected package and version, what an
+attacker would need to control, and a minimal reproduction. We aim to
+acknowledge reports within a few business days, and to coordinate a
+fix and disclosure timeline with you before anything is published.
+
+Supported versions: fixes land on the latest published release of each
+package. Please reproduce a suspected issue against that version first.
+
 ## Accepted dependency advisories
 
 The Node package's install tree has carried two moderate advisories

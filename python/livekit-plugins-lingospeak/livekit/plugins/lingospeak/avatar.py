@@ -17,8 +17,8 @@ Data flow, in the shape the Agents framework expects (see
   it yields idle frames (the avatar at rest, package only) at the video rate, with no
   audio, paced by wall clock.
 - `AvatarRunner` owns publishing and AV synchronization. This module subclasses it to
-  set the video codec (H264 by default, the codec the hosted-render measurement in
-  lingospeak-ai found cheaper to encode at 512 px and hardware-decoded everywhere) and
+  set the video codec (H264 by default, chosen because smaller frames are cheaper
+  to encode and are hardware-decoded on common platforms) and
   to hold presented video behind its paired audio (see `_CodecAvatarRunner`). The
   generator's yield queue is capped at `max_queued_frames`; a pumped batch larger
   than the cap waits in a pending deque and meters in as the queue drains, so no
@@ -202,24 +202,19 @@ _REPORTER_NOT_CONFIGURED = (
 
 FRAME_SECONDS = 0.04
 # Video frames are held back this many frames behind their paired audio in
-# the runner. The two-frame hold was tuned by presented-output
-# measurement (issue 69 P3.4: the mouth about 70 ms ahead of the
-# presented voice) under the helper and hold stack of that day. The
-# sealed 0.5.32 preroll captures (item 901) measure the presented
-# envelope subframe lag at -41.5/-28.2/-47.9/-15.1/-11.5 ms on the dev
-# path (mean -28.8 ms) against -16..+22 ms (mean +3.4 ms) on the prod
-# captures: the presented mouth sits one frame late, so one frame
-# (40 ms) comes off the hold. Retune only together with a presented
-# capture measurement like that one, never from the draw path alone.
+# the runner. Presented-output measurement showed the mouth sitting
+# about one frame late against the paired voice, so one frame (40 ms)
+# comes off the earlier two-frame hold. Retune only together with a
+# presented-output measurement like that one, never from the draw path
+# alone.
 PRESENTATION_VIDEO_DELAY_FRAMES = 1
 # Audio frames are held back this many milliseconds in the runner before
 # they are pushed beside their video, shifting presented audio later
 # against the held video. The hold is zero while the helper carries its
-# own 20 ms sample-granular mouth-lead compensation: the generation-only
-# replay on the six retained captures centres the presented lead near
-# zero with that compensation alone (worst margin 17 ms to the 40 ms
-# bound), and a positive hold here would stack a second full 20 ms
-# shift on top. Raise it only together with a matching helper retune.
+# own 20 ms sample-granular mouth-lead compensation, which already
+# centres the presented lead near zero; a positive hold here would
+# stack a second full 20 ms shift on top. Raise it only together with
+# a matching helper retune.
 PRESENTATION_AUDIO_HOLD_MS = 0
 ENGINE_ERROR_BUDGET = 3
 OUTPUT_AUDIO_RATE = 48000
@@ -229,9 +224,8 @@ DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 POKE_TOPUP_FRAMES = 25
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
-# once this many fed frames are ahead of it (runtime LOOKAHEAD_FRAMES is
-# 3 on current helpers; a two-frame look-ahead was measured offline and
-# closed without landing). The mid-segment wait below only decides
+# once this many fed frames are ahead of it (3 on current helpers). The
+# mid-segment wait below only decides
 # between waiting for the pump and drawing a direct idle, so a stale
 # mirror with an older helper self-corrects within
 # MIDSEGMENT_PUMP_WAIT_MAX_FRAMES pace intervals.
@@ -241,10 +235,9 @@ ENGINE_LOOKAHEAD_FRAMES = 3
 # many chunks ahead. A poke draws every drawable frame before returning
 # any of them, so fed-ahead at the first poke is the first presented
 # frame's wait: ungated, the producer can be at the FEED_CREDIT_FRAMES
-# bound and the first frame waits for that whole batch draw (measured
-# on dev 2026-12-19: push to playback_started 349 ms realtime and
-# 373 ms burst-fed, indistinguishable, which puts the wait in the draw
-# batch, not in audio arrival). Capping the start feed at lookahead
+# bound and the first frame waits for that whole batch draw, which is
+# where the segment-start wait sits, not in audio arrival. Capping
+# the start feed at lookahead
 # plus two bounds the first batch to the first three drawable frames;
 # the first yield lifts the gate and the normal feed credit applies
 # while presentation runs from the queue. The gate is sticky-off per
@@ -1948,10 +1941,9 @@ class LingospeakVideoGenerator(
                     # fill it with a paired cover repeat instead of
                     # dropping silently: each held frame otherwise burns
                     # one pace slot with no yield and stalls presentation
-                    # for (held + 1) slots until the first speech pair
-                    # (the 162-204 ms sender-RTP gap at the segment head
-                    # in the ai111 preroll, container frame 79 in 5/5
-                    # calls). Pairing one silence frame with the repeat
+                    # for (held + 1) slots until the first speech pair,
+                    # which shows up as a gap at the segment head.
+                    # Pairing one silence frame with the repeat
                     # keeps both tracks' cumulative times advancing
                     # together through the held slots, mirroring the
                     # producer-branch cover repeats, so the first speech
@@ -2020,9 +2012,7 @@ class LingospeakVideoGenerator(
                 ):
                     # The first speech frames draw behind the playout
                     # buffer inside one poke; awaiting that poke inline
-                    # starved capture for its whole duration (773 ms at
-                    # the first visible speech frame and 343 ms at the
-                    # first frame after an interrupt on dev, issue 260).
+                    # would starve capture for its whole duration.
                     # Draw in the background like the steady-state top-up
                     # and keep presenting the last yielded picture paced
                     # until the poke queues real frames. Each repeat is
@@ -2647,10 +2637,10 @@ class LingospeakVideoGenerator(
                 frames = list(self._closing_tail)
                 self._closing_tail.clear()
             else:
-                # Awaited inline, this poke starved capture behind every
-                # executor item already queued ahead of it (the anchored
-                # interrupt, an in-flight top-up draw) plus its own pulls:
-                # 796 ms at the anchor interrupt on dev (issue 260). Run it
+                # Awaited inline, this poke would starve capture behind
+                # every executor item already queued ahead of it (the
+                # anchored interrupt, an in-flight top-up draw) plus its
+                # own pulls. Run it
                 # as a task and present the last yielded picture paced while
                 # it draws, bounded by the same drain deadline; a poke the
                 # deadline beats queues its frames when it lands (tagged,
