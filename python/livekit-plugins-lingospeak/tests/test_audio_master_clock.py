@@ -1,0 +1,202 @@
+"""ENG-0.15 proof: audio is the master clock.
+
+With a slow engine (draws 1.5x too slow for a window of frames, plus one
+500 ms stall), the generator must present the full voice with zero added
+silent samples, hold the last picture while draws are outstanding, drop
+pictures that land more than two frame periods stale, and present real
+speech pictures again within the two-frame (80 ms) lag tolerance once
+the stall clears.
+"""
+import asyncio
+import math
+import time
+from array import array
+from collections import deque
+
+from livekit import rtc
+from livekit.agents.voice.avatar import AudioSegmentEnd
+from livekit.plugins.lingospeak._engine import EngineFrame
+from livekit.plugins.lingospeak.avatar import (
+    VIDEO_LAG_TOLERANCE_FRAMES,
+    LingospeakAvatarConfig,
+    LingospeakVideoGenerator,
+)
+
+WIDTH = HEIGHT = 64
+RATE = 24000
+CHUNK = RATE * 40 // 1000
+LOOKAHEAD = 3
+SPEECH_S = 8.0
+CHUNKS = int(SPEECH_S * 25)
+
+
+class TimedDrawEngine:
+    """One drawn frame per fed chunk, lookahead-gated, batch-atomic draws."""
+
+    def __init__(self):
+        self.helper_version = "0.2.42"
+        self.broken = False
+        self._pieces = deque()
+        self._pending = array("f")
+        self._fed = 0
+        self._drawn = 0
+        self._flushed = False
+        self.draw_s = 0.01
+        self.slow_range = (40, 90)  # drawn indexes drawn at 60 ms (1.5x)
+        self.stall_at_drawn = 110
+        self.stall_end = None
+        self._stalled = False
+
+    def feed(self, samples, sample_rate):
+        self._pending.extend(samples)
+        while len(self._pending) >= CHUNK:
+            self._pieces.append(self._pending[:CHUNK])
+            del self._pending[:CHUNK]
+            self._fed += 1
+
+    def flush_tail(self):
+        self._flushed = True
+        if self._pending:
+            piece = self._pending[:]
+            self._pending = array("f")
+            piece.extend([0.0] * (CHUNK - len(piece)))
+            self._pieces.append(piece)
+            self._fed += 1
+
+    def interrupt(self, presented=None):
+        self._pieces.clear()
+        self._pending = array("f")
+        self._fed = 0
+        self._drawn = 0
+        self._flushed = False
+
+    def set_state(self, code):
+        pass
+
+    def close(self):
+        pass
+
+    def pump_frames(self, presented=None):
+        if (
+            self.stall_at_drawn is not None
+            and self._drawn >= self.stall_at_drawn
+            and not self._stalled
+        ):
+            self._stalled = True
+            time.sleep(0.5)
+            self.stall_end = time.monotonic()
+        frames = []
+        while self._pieces and (
+            self._flushed or len(self._pieces) > LOOKAHEAD
+        ):
+            piece = self._pieces.popleft()
+            index = self._drawn
+            self._drawn += 1
+            slow = (
+                self.slow_range is not None
+                and self.slow_range[0] <= index < self.slow_range[1]
+            )
+            time.sleep(0.06 if slow else self.draw_s)
+            frames.append(
+                EngineFrame(
+                    bgra=bytes([index % 256]) * (WIDTH * HEIGHT * 4),
+                    width=WIDTH,
+                    height=HEIGHT,
+                    audio_rate=RATE,
+                    audio=array("f", piece),
+                    is_speech=any(abs(s) > 0.05 for s in piece),
+                    ends_reply=self._flushed and index == self._fed - 1,
+                )
+            )
+        return frames
+
+    def idle_frame(self, presented=None):
+        return EngineFrame(
+            bgra=bytes([255]) * (WIDTH * HEIGHT * 4),
+            width=WIDTH,
+            height=HEIGHT,
+            audio_rate=RATE,
+            audio=array("f", [0.0] * CHUNK),
+            idle=True,
+        )
+
+
+def _tone(seconds):
+    n = int(RATE * seconds)
+    return array(
+        "f", (0.3 * math.sin(2 * math.pi * 300 * i / RATE) for i in range(n))
+    )
+
+
+def test_slow_engine_and_stall_add_no_silence_and_lag_recovers():
+    async def scenario():
+        engine = TimedDrawEngine()
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        events = []
+        t_start = time.monotonic()
+
+        async def consume():
+            async for item in gen:
+                events.append((time.monotonic(), item))
+                if isinstance(item, AudioSegmentEnd):
+                    return
+
+        async def produce():
+            await gen.push_pcm(_tone(SPEECH_S), RATE)
+            await gen.flush_segment()
+
+        consumer = asyncio.create_task(consume())
+        producer = asyncio.create_task(produce())
+        try:
+            await asyncio.wait_for(producer, timeout=30)
+            await asyncio.wait_for(consumer, timeout=60)
+            return events, engine, dict(gen.stats), t_start
+        finally:
+            await gen.aclose()
+            await asyncio.gather(consumer, producer, return_exceptions=True)
+
+    events, engine, stats, t_start = asyncio.run(scenario())
+    assert engine.stall_end is not None, "stall never fired"
+
+    audio_frames = 0
+    audio_ms = 0.0
+    first_audio_at = None
+    last_real_chunk = -1
+    presented_after_stall = 0
+    for when, item in events:
+        if isinstance(item, AudioSegmentEnd):
+            break
+        if isinstance(item, rtc.AudioFrame):
+            assert not getattr(item, "_lingospeak_silence", False), (
+                "silence frame yielded inside the reply"
+            )
+            assert any(item.data), "all-zero audio frame yielded inside the reply"
+            if first_audio_at is None:
+                first_audio_at = when - t_start
+            audio_frames += 1
+            audio_ms += item.samples_per_channel * 1000.0 / item.sample_rate
+        elif isinstance(item, rtc.VideoFrame) and item.data:
+            tag = item.data[0]
+            if tag == 255:
+                continue
+            chunk = tag  # chunks < 256 here; first byte is the chunk index
+            if chunk > last_real_chunk:
+                # A genuinely new speech picture (not a held repeat):
+                # it must not land stale behind the presented voice.
+                lag = (audio_frames - 1) - chunk
+                assert lag <= VIDEO_LAG_TOLERANCE_FRAMES, (
+                    f"chunk {chunk} presented {lag} frames behind voice"
+                )
+                last_real_chunk = chunk
+                if when >= engine.stall_end:
+                    presented_after_stall += 1
+    assert first_audio_at is not None and first_audio_at < 2.0, first_audio_at
+    # The full 8 s voice presents: every fed chunk, nothing silent added.
+    assert audio_frames >= CHUNKS - 1, f"only {audio_frames} audio frames"
+    assert audio_ms >= SPEECH_S * 1000 - 80, f"only {audio_ms:.0f} ms of voice"
+    # The mouth caught up after the stall and kept presenting real shapes.
+    assert presented_after_stall >= 10, presented_after_stall
+    assert stats["late_video_dropped"] > 0

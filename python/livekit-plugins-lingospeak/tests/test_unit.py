@@ -412,7 +412,10 @@ def test_anchored_helper_drops_the_kept_tail_legacy_preserves_it() -> None:
                 )
             )
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-            await asyncio.wait_for(agen.__anext__(), timeout=5)
+            while True:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    break
             gen.clear_buffer()
             await asyncio.sleep(0.2)
             if expect_preserved:
@@ -1932,50 +1935,41 @@ def test_empty_pump_mid_segment_holds_idle_frames_before_speech() -> None:
             for frame in tone_frames(24000, 0.2):
                 await gen.push_audio(frame)
             consumer = asyncio.create_task(consume())
-            # The pump stays gated, so the loop keeps drawing idle frames
-            # for the producer segment. The frames themselves are held,
-            # not yielded: the segment has not presented its first frame
-            # yet, so yielding one would present a frame for the segment
-            # before its first audio frame. Each held frame's pace slot
-            # instead fills with a paired cover repeat (silence plus the
-            # idle picture), so presentation keeps its cadence instead
-            # of stalling for the held count until the first speech
-            # pair. No playback event is charged to the repeats.
+            # The pump stays gated, so no speech picture can draw. The
+            # voice still presents its fed chunks from the audio path;
+            # pace slots fill with cover repeats of the idle picture
+            # (no silence added), so presentation keeps its cadence
+            # instead of stalling for the held count until the first
+            # speech pair. No playback event is charged to the repeats.
             deadline = time.monotonic() + 5
-            while gen.stats["idle_frames"] < 3 and time.monotonic() < deadline:
+            while (
+                gen.stats["idle_frames"] < 3 or not events
+            ) and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
             assert gen.stats["idle_frames"] >= 3
+            assert events == [("started",)]
             await asyncio.sleep(0.1)
             snapshot = list(received)
             assert snapshot, "held pace slots yielded nothing"
-            assert isinstance(snapshot[0], rtc.AudioFrame)
             audios = [i for i in snapshot if isinstance(i, rtc.AudioFrame)]
             videos = [i for i in snapshot if isinstance(i, rtc.VideoFrame)]
-            assert all(not any(a.data) for a in audios)
+            assert all(any(a.data) for a in audios), "voice chunks were silenced"
+            assert all(not getattr(a, "_lingospeak_silence", False) for a in audios)
             assert all(bytes(v.data)[0] == 255 for v in videos)
-            # Pairs land silence-first; a snapshot can catch the last
-            # pair between its two yields.
-            assert len(audios) - len(videos) in (0, 1)
-            assert events == []
+            assert events == [("started",)]
             fake.released = True
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
             await asyncio.wait_for(consumer, timeout=5)
             consumer = None
             videos = [i for i in received if isinstance(i, rtc.VideoFrame)]
             speech_videos = [v for v in videos if bytes(v.data)[0] != 255]
-            assert len(speech_videos) == 5
-            # Presentation starts at the first speech pair: the first
-            # speech audio is immediately followed by its speech video,
-            # with no idle video landing between them. The cover repeats
-            # before it pair silence-first, so both tracks advanced
-            # together through the held slots.
-            first_speech_audio = next(
-                i
-                for i, item in enumerate(received)
-                if isinstance(item, rtc.AudioFrame) and any(item.data)
-            )
-            assert isinstance(received[first_speech_audio + 1], rtc.VideoFrame)
-            assert bytes(received[first_speech_audio + 1].data)[0] != 255
+            # The voice presented all five chunks while the pump was
+            # gated; the first three pictures land more than the
+            # two-frame lag tolerance behind it and are dropped, the
+            # last two present as the mouth catches up.
+            assert [bytes(v.data)[0] for v in speech_videos] == [3, 4]
+            # Heard time stays exact: five 40 ms voice chunks presented
+            # while the pictures were still gated.
             assert events == [("started",), ("finished", False, 0.2)]
         finally:
             await gen.aclose()
@@ -1995,18 +1989,26 @@ def test_flush_after_ends_reply_yield_ends_the_segment() -> None:
         agen = gen.__aiter__()
         try:
             await gen.push_audio(next(tone_frames(24000, 0.04)))
-            audio = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            video = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            assert isinstance(audio, rtc.AudioFrame)
-            assert isinstance(video, rtc.VideoFrame)
-            # The post-reply idle frame is paired with a silence frame so
-            # the audio track's cumulative time advances with the video.
-            silence = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            assert isinstance(silence, rtc.AudioFrame)
-            assert not any(silence.data)
-            idle = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            assert isinstance(idle, rtc.VideoFrame)
-            assert bytes(idle.data)[0] == 255
+            # Leading items may be paced idle-cover repeats while the
+            # pre-roll buffer builds; then the speech pair, then the
+            # post-reply idle picture video-only. No silence audio frame
+            # appears anywhere in the sequence.
+            seen_audio = False
+            seen_speech_video = False
+            for _ in range(20):
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.AudioFrame):
+                    assert any(item.data), "silent audio frame yielded"
+                    seen_audio = True
+                elif isinstance(item, rtc.VideoFrame):
+                    tag = bytes(item.data)[0]
+                    if tag == 255 and seen_speech_video:
+                        break
+                    if tag != 255:
+                        seen_speech_video = True
+            else:
+                raise AssertionError("post-reply idle frame never presented")
+            assert seen_audio and seen_speech_video
             assert events == [("started",)]
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
             end = await asyncio.wait_for(agen.__anext__(), timeout=5)
@@ -2036,9 +2038,17 @@ def test_ends_reply_without_flush_ends_after_bounded_idle() -> None:
                 if isinstance(item, AudioSegmentEnd):
                     break
                 assert len(items) < 200
+            # Idle pictures counted from the reply's speech picture on:
+            # a pre-roll cover repeat before it does not count toward
+            # the post-reply idle grace.
+            first_speech = next(
+                i
+                for i, item in enumerate(items)
+                if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+            )
             idle_videos = [
                 i
-                for i in items
+                for i in items[first_speech:]
                 if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
             ]
             assert len(idle_videos) == SEGMENT_END_IDLE_GRACE_FRAMES
@@ -2129,9 +2139,17 @@ def test_stale_pending_segment_expires_after_grace_without_producer() -> None:
         agen = gen.__aiter__()
         try:
             items = await collect_until_segment_end(agen)
+            # Idle pictures counted from the reply's speech picture on:
+            # a pre-roll cover repeat before it does not count toward
+            # the post-reply idle grace.
+            first_speech = next(
+                i
+                for i, item in enumerate(items)
+                if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+            )
             idle_videos = [
                 i
-                for i in items
+                for i in items[first_speech:]
                 if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
             ]
             assert len(idle_videos) == SEGMENT_END_IDLE_GRACE_FRAMES
@@ -2161,11 +2179,14 @@ def test_short_replies_back_to_back_present_fade_tail_before_rest() -> None:
             for items in turns:
                 videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
                 audios = [i for i in items if isinstance(i, rtc.AudioFrame)]
-                assert len(videos) == 10
+                # Held-picture repeats may precede a turn's first pair;
+                # the speech+tail pictures themselves are exact.
+                assert len(videos) >= 10
                 assert len(audios) == 10
-                # Five tail audios follow the speech audios; the first tail
-                # frame still carries resampler decay from the speech chunk.
-                assert sum(1 for a in audios[5:] if not any(a.data)) == 4
+                # Five tail audios follow the speech audios, all silent:
+                # the last speech chunk finishes the resampler, so no
+                # decay bleeds into the fade tail.
+                assert sum(1 for a in audios[5:] if not any(a.data)) == 5
                 assert items[-1].interrupted is False
             tags = [
                 bytes(v.data)[0]
@@ -2205,7 +2226,7 @@ def test_fade_and_ends_reply_frames_survive_queue_pressure() -> None:
                 for a in first
                 if isinstance(a, rtc.AudioFrame) and not any(a.data)
             ]
-            assert len(silent_first) == 4
+            assert len(silent_first) == 5
             assert first[-1].interrupted is False
             second = await collect_until_segment_end(agen)
             assert second[-1].interrupted is False
@@ -2214,7 +2235,7 @@ def test_fade_and_ends_reply_frames_survive_queue_pressure() -> None:
                 for a in second
                 if isinstance(a, rtc.AudioFrame) and not any(a.data)
             ]
-            assert len(silent_second) == 4
+            assert len(silent_second) == 5
             assert gen.stats["frames_dropped"] == 0
         finally:
             await aclose_quietly(agen)
@@ -2240,8 +2261,10 @@ def test_debug_frame_logging_only_when_debug_enabled(caplog) -> None:
     with caplog.at_level(logging.DEBUG, logger="livekit.plugins.lingospeak"):
         gen = asyncio.run(scenario())
     messages = [record.getMessage() for record in caplog.records]
-    assert any("kind=idle" in message for message in messages)
     assert any("kind=ends_reply" in message for message in messages)
+    assert any(
+        "kind=idle" in message or "kind=repeat" in message for message in messages
+    )
     assert gen._debug_frames is True
 
     caplog.clear()
@@ -2546,7 +2569,10 @@ def test_downstream_suspension_resume_drops_no_speech_and_never_bursts_past_cap(
             await producer
             videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
             tags = [bytes(v.data)[0] for v in videos if bytes(v.data)[0] != 255]
-            assert tags == list(range(61))
+            # Held-picture repeats may repeat a speech tag while a draw
+            # is outstanding; every speech frame still presents, in order.
+            deduped = [t for i, t in enumerate(tags) if i == 0 or t != tags[i - 1]]
+            assert deduped == list(range(61))
             assert gen.stats["frames_dropped"] == 0
             assert max_queue <= 8
         finally:
@@ -2670,12 +2696,23 @@ def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
             assert gen._fed_ahead() >= avatar_module.ENGINE_LOOKAHEAD_FRAMES
             assert gen._producer_segment is not None
             assert not gen._producer_segment.flushed
-            audio = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            video = await asyncio.wait_for(agen.__anext__(), timeout=5)
-            assert isinstance(audio, rtc.AudioFrame)
-            assert isinstance(video, rtc.VideoFrame)
-            assert bytes(video.data)[0] != 255
-            assert gen.stats["idle_frames"] == 0
+            # ENG-0.15: while the first pumps stay empty the pre-roll
+            # cover may repeat the idle picture paced, but no idle
+            # fallback is yielded as a segment frame: the voice presents
+            # from the fed chunks and the first speech picture follows
+            # it once the pump draws.
+            seen_audio = False
+            for _ in range(20):
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.AudioFrame):
+                    assert any(item.data), "voice chunk silenced"
+                    seen_audio = True
+                elif isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255:
+                    break
+            else:
+                raise AssertionError("first speech picture never presented")
+            assert seen_audio, "speech picture presented before any voice"
+            assert gen.stats["idle_frames"] <= 3
         finally:
             await aclose_quietly(agen)
             await gen.aclose()
@@ -2683,10 +2720,12 @@ def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
     asyncio.run(scenario())
 
 
-def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
+def test_producer_branch_presents_voice_when_pumps_stay_empty() -> None:
+    # ENG-0.15: with the producer segment open and every pump empty, the
+    # fed voice still presents chunk by chunk from the audio path and
+    # the last (idle) picture is held with paced repeats - no idle draw
+    # is needed to keep presentation moving, and no silence is added.
     async def scenario() -> None:
-        from livekit.plugins.lingospeak import avatar as avatar_module
-
         fake = _BlockingIdleEngine()
         gen = make_generator(fake)
         agen = gen.__aiter__()
@@ -2702,31 +2741,21 @@ def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
                 await gen.push_audio(frame)
             consumer = asyncio.create_task(consume())
             deadline = time.monotonic() + 5
-            while not fake.idle_blocked.is_set() and time.monotonic() < deadline:
+            audios = []
+            while time.monotonic() < deadline:
+                audios = [i for i in received if isinstance(i, rtc.AudioFrame)]
+                if len(audios) >= 8:
+                    break
                 await asyncio.sleep(0.01)
-            assert fake.idle_blocked.is_set()
-            # Warmup pump + inline pumps: retries happened, bounded by the
-            # wait cap, which stays under the 5-identical-pair frozen floor.
-            # The blocked draw freezes the count: no pump can run on the
-            # single engine executor while the idle draw holds it.
-            bound = avatar_module.MIDSEGMENT_PUMP_WAIT_MAX_FRAMES
-            assert bound < 5
-            assert 3 <= fake.pump_calls <= 3 + bound
-            fake.idle_release.set()
-            # The drawn idle frame is held, not yielded: the producer
-            # segment exists but has not started presenting, so no real
-            # frame presents while pumps stay empty. Its pace slot fills
-            # with a paired cover repeat (silence plus the idle picture)
-            # instead of dropping silently.
+            assert len(audios) >= 8, f"only {len(audios)} voice chunks presented"
             await asyncio.sleep(0.1)
             snapshot = list(received)
-            assert snapshot, "held pace slot yielded nothing"
-            assert isinstance(snapshot[0], rtc.AudioFrame)
             audios = [i for i in snapshot if isinstance(i, rtc.AudioFrame)]
             videos = [i for i in snapshot if isinstance(i, rtc.VideoFrame)]
-            assert all(not any(a.data) for a in audios)
+            assert all(not getattr(a, "_lingospeak_silence", False) for a in audios)
+            assert all(any(a.data) for a in audios), "voice chunks were silenced"
+            assert videos, "held picture never yielded"
             assert all(bytes(v.data)[0] == 255 for v in videos)
-            assert len(audios) - len(videos) in (0, 1)
             assert gen.stats["idle_frames"] >= 1
         finally:
             fake.idle_release.set()

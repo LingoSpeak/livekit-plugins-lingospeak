@@ -1007,7 +1007,7 @@ def test_real_sfu_customer_playback_publishes_no_audio():
                     later.play_at_ms - earlier.play_at_ms
                     for earlier, later in zip(scheduled, scheduled[1:])
                 ]
-                assert all(20 <= delta <= 80 for delta in deltas)
+                assert all(20 <= delta <= 80 for delta in deltas), deltas
                 assert all(event.sample_rate == BOUND_RATE for event in scheduled)
                 assert all(event.samples_per_frame == 640 for event in scheduled)
 
