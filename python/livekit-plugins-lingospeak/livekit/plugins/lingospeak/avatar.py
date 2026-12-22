@@ -155,7 +155,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, TypeAlias, overload
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, TypeAlias
 
 from livekit import rtc
 from livekit.agents.voice.avatar import (
@@ -227,7 +227,24 @@ DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
-POKE_TOPUP_FRAMES = 25
+# Draw-ahead buffer, in frames (~300 ms at 25 fps): drawn pictures are
+# built up to this level before a reply's first word, and a background
+# poke refills toward it in batches while the reply presents. Audio is
+# the master clock and never waits on this buffer (see the audio-out
+# path in `_generate_loop`); the buffer only keeps the mouth from
+# falling behind when a draw stalls.
+PRE_ROLL_FRAMES = 8
+# A drawn picture more than this many frame periods behind the yielded
+# audio is dropped instead of presented (80 ms at 25 fps), so the mouth
+# catches up to the voice after a stall instead of trailing permanently;
+# in between, the last picture is held.
+VIDEO_LAG_TOLERANCE_FRAMES = 2
+# Fed voice chunks buffered ahead of presentation before a segment's
+# first word (~160 ms): presentation must not start on an empty voice
+# queue, or bursty arrival (100 ms sender frames) paces the emits in
+# bursts instead of on the 40 ms clock.
+AUDIO_LEAD_FRAMES = 4
+POKE_TOPUP_FRAMES = PRE_ROLL_FRAMES
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
 # once this many fed frames are ahead of it (3 on current helpers). The
 # mid-segment wait below only decides
@@ -243,13 +260,13 @@ ENGINE_LOOKAHEAD_FRAMES = 3
 # bound and the first frame waits for that whole batch draw, which is
 # where the segment-start wait sits, not in audio arrival. Capping
 # the start feed at lookahead
-# plus two bounds the first batch to the first three drawable frames;
-# the first yield lifts the gate and the normal feed credit applies
-# while presentation runs from the queue. The gate is sticky-off per
+# plus two bounds the first batch to the pre-roll buffer; the first
+# yield lifts the gate and the normal feed credit applies while
+# presentation runs from the queue. The gate is sticky-off per
 # segment after SEGMENT_START_GATE_MAX_S (see `_wait_segment_start_gate`)
 # so a helper whose real lookahead exceeds this frontier can never
 # deadlock the producer against a poke that draws nothing.
-SEGMENT_START_FEED_FRAMES = ENGINE_LOOKAHEAD_FRAMES + 2
+SEGMENT_START_FEED_FRAMES = PRE_ROLL_FRAMES + ENGINE_LOOKAHEAD_FRAMES + 2
 SEGMENT_START_GATE_MAX_S = 0.6
 # Bounded producer-branch wait/retry while fed-ahead frames are merely in
 # flight (see the producer branch in `_generate_loop`): at most this many
@@ -1025,7 +1042,9 @@ class _SegmentState:
     idle_after_reply_end: int = 0
     started: bool = False
     fed_chunks: int = 0
+    first_chunk_index: int | None = None
     start_gate_expired: bool = False
+    pre_roll_done: bool = False
     heard_frames: int = 0
     finished_ms: int | None = None
     implicit: bool = False
@@ -1096,6 +1115,21 @@ class LingospeakVideoGenerator(
         self._credit_yielded = 0
         self._credit_event: asyncio.Event | None = None
         self._start_gate_event: asyncio.Event | None = None
+        # Fed speech chunks awaiting presentation, in fed order, as
+        # (global chunk index, segment seq, samples at the fed rate,
+        # fed rate). This is the voice's own path: chunks land here the
+        # moment they are cut from the input, before the engine feed,
+        # so presentation audio never waits for a picture, a poke or
+        # the engine executor. The drawn frame's copy of the same audio
+        # is used only when this queue has no matching chunk.
+        self._audio_out: deque = deque()
+        self._audio_event: asyncio.Event | None = None
+        self._next_chunk_index = 0
+        self._next_drawn_index = 0
+        self._next_audio_index = 0
+        self._tail_run = 0
+        self._last_yielded_chunk: int | None = None
+        self._schedule_floor_ms: int | None = None
         self._generating = False
         self.stats = {
             "frames_yielded": 0,
@@ -1111,6 +1145,9 @@ class LingospeakVideoGenerator(
             "lease_stops": 0,
             "lease_dropped_audio": 0,
             "last_heard_ms": 0,
+            "late_input_waits": 0,
+            "late_input_seconds": 0.0,
+            "late_video_dropped": 0,
         }
         self._inbuf = array("f")
         self._inbuf_rate: int | None = None
@@ -1433,6 +1470,7 @@ class LingospeakVideoGenerator(
         segment = self._producer_segment
         if segment is not None and not segment.end_pending:
             segment.flushed = True
+            self._signal_audio_available()
         elif segment is None:
             empty = self._new_segment(count_stat=False)
             empty.flushed = True
@@ -1491,6 +1529,7 @@ class LingospeakVideoGenerator(
             del self._inbuf[:chunk]
             self._fed_chunks += 1
             segment.fed_chunks += 1
+            self._enqueue_audio_out(segment, piece, sample_rate)
             if not await self._run_engine_counted(
                 "feed", self._engine.feed, piece, sample_rate
             ):
@@ -1507,6 +1546,7 @@ class LingospeakVideoGenerator(
             producer = self._producer_segment
             if producer is not None:
                 producer.fed_chunks += fed
+            self._enqueue_flush_audio_out(piece, rate)
             if not await self._run_engine_counted("feed", self._engine.feed, piece, rate):
                 self._interrupt_local()
                 return False
@@ -1614,6 +1654,269 @@ class LingospeakVideoGenerator(
             except TimeoutError:
                 pass
 
+    def _signal_audio_available(self) -> None:
+        if self._audio_event is not None:
+            self._audio_event.set()
+
+    def _enqueue_audio_out(
+        self, segment: _SegmentState, piece: array, rate: int
+    ) -> None:
+        """Queues one fed chunk on the voice's own path, before its feed."""
+        if segment.first_chunk_index is None:
+            segment.first_chunk_index = self._next_chunk_index
+        self._audio_out.append(
+            (self._next_chunk_index, segment.seq, array("f", piece), rate)
+        )
+        self._next_chunk_index += 1
+        self._signal_audio_available()
+
+    def _enqueue_flush_audio_out(self, piece: array, rate: int) -> None:
+        """Queues the flush-time remainder on the voice path, padded like the engine pad."""
+        segment = self._producer_segment
+        if segment is None:
+            return
+        chunk = max(1, int(rate * FRAME_SECONDS))
+        rest = piece
+        while rest:
+            part = rest[:chunk]
+            del rest[:chunk]
+            if len(part) < chunk:
+                part.extend([0.0] * (chunk - len(part)))
+            self._enqueue_audio_out(segment, part, rate)
+
+    def _resync_chunk_counters(self) -> None:
+        """Drops undpresented fed audio and restarts chunk indices together.
+
+        Called wherever the drawn queues are cleared wholesale (interrupt,
+        engine-error clear): both index spaces restart at zero so the next
+        segment's fed chunks and drawn frames align again.
+        """
+        self._audio_out.clear()
+        self._next_chunk_index = 0
+        self._next_drawn_index = 0
+        self._next_audio_index = 0
+        self._tail_run = 0
+        self._last_yielded_chunk = None
+        self._signal_audio_available()
+
+    def _effective_segment(self, segment: _SegmentState) -> _SegmentState:
+        """The segment a not-yet-started yield segment's speech belongs to.
+
+        An implicit segment created by early idle yields heads the queue
+        ahead of the first real producer segment; pre-roll and its
+        flushed checks belong to the producer.
+        """
+        if segment.implicit and self._producer_segment is not None:
+            return self._producer_segment
+        return segment
+
+    def _audio_out_head_for(self, segment: _SegmentState) -> bool:
+        """True when the next voice chunk belongs to `segment`'s presentation."""
+        if not self._audio_out:
+            return False
+        head_seq = self._audio_out[0][1]
+        if head_seq == segment.seq:
+            return True
+        return bool(
+            segment.implicit
+            and self._producer_segment is not None
+            and head_seq == self._producer_segment.seq
+        )
+
+    def _audio_lead_count(self, segment: _SegmentState) -> int:
+        """Fed voice chunks for `segment` not yet presented."""
+        return sum(1 for entry in self._audio_out if entry[1] == segment.seq)
+
+    def _drawn_buffered_count(self) -> int:
+        """Drawn speech pictures queued ahead of presentation right now."""
+        return sum(1 for f in self._queue if not f.idle) + sum(
+            1 for f in self._pending if not f.idle
+        )
+
+    def _drawn_ahead_count(self) -> int:
+        """Drawn pictures whose audio has not been presented yet."""
+        return sum(
+            1
+            for f in (*self._queue, *self._pending)
+            if not f.idle
+            and getattr(f, "_lingospeak_chunk", None) is not None
+            and f._lingospeak_chunk >= self._next_audio_index
+        )
+
+    def _pop_audio_out_frame(
+        self, segment: _SegmentState
+    ) -> rtc.AudioFrame | None:
+        """Pops and converts the next voice chunk for `segment`, if present.
+
+        Mirrors the queue path's speech accounting exactly (playback
+        started, scheduled events, heard count, feed credit), so heard
+        time stays exact whichever path presents a chunk.
+        """
+        if not self._audio_out_head_for(segment):
+            return None
+        chunk_index, _seq, samples, rate = self._audio_out.popleft()
+        self._next_audio_index = chunk_index + 1
+        is_last = segment.flushed and all(
+            entry[1] != segment.seq for entry in self._audio_out
+        )
+        audio = self._samples_to_audio_frame(samples, rate, finish=is_last)
+        self.stats["audio_frames_yielded"] += 1
+        self.stats["audio_samples_yielded"] += audio.samples_per_channel
+        if self._tap is not None:
+            self._tap.audio(audio, segment_seq=segment.seq)
+        if not segment.started:
+            segment.started = True
+            self._release_segment_start_gate()
+            self.emit(
+                "playback_started",
+                PlaybackStartedEvent(created_at=time.time()),
+            )
+        if not self._config.publish_audio:
+            self._emit_playback_scheduled(
+                segment, None, audio_rate=rate, audio_len=len(samples)
+            )
+        segment.heard_frames += 1
+        segment.idle_after_reply_end = 0
+        self._credit_yielded += 1
+        if self._fed_ahead() < FEED_CREDIT_FRAMES:
+            self._release_feed_credit()
+        return audio
+
+    async def _pre_roll_cover(self, segment: _SegmentState):
+        """Builds the draw-ahead buffer before a segment's first word.
+
+        Pokes in the background until PRE_ROLL_FRAMES drawn pictures are
+        buffered, the segment flushes or ends, or nothing fed remains
+        undrawn (speech arrival is then the limiter and presentation
+        proceeds: audio never waits on pictures). Paced idle-cover
+        repeats keep capture cadence while waiting. One attempt per
+        segment; the deadline only bounds a misbehaving helper whose
+        real lookahead exceeds the mirrored one.
+        """
+        segment.pre_roll_done = True
+        epoch = self._epoch
+        deadline = time.monotonic() + SEGMENT_START_GATE_MAX_S
+        interval = 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
+        while (
+            not self._closed
+            and epoch == self._epoch
+            and not segment.flushed
+            and not segment.end_pending
+            and time.monotonic() < deadline
+        ):
+            self._top_up_queue()
+            if (
+                self._drawn_buffered_count() >= PRE_ROLL_FRAMES
+                and self._audio_lead_count(segment) >= AUDIO_LEAD_FRAMES
+            ):
+                return
+            undrawn = self._next_chunk_index - self._next_drawn_index
+            if undrawn <= 0 and self._running_poke_task() is None:
+                if (
+                    segment.flushed
+                    or self._audio_lead_count(segment) >= AUDIO_LEAD_FRAMES
+                ):
+                    return
+                await self._wait_audio_event(interval)
+                continue
+            self._start_topup_poke()
+            task = self._running_poke_task()
+            landed = True
+            if task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=interval)
+                except TimeoutError:
+                    landed = False
+                except Exception:  # noqa: BLE001 - poke errors surface via counters
+                    pass
+            self._top_up_queue()
+            if (
+                (
+                    self._drawn_buffered_count() >= PRE_ROLL_FRAMES
+                    and self._audio_lead_count(segment) >= AUDIO_LEAD_FRAMES
+                )
+                or segment.flushed
+                or segment.end_pending
+                or epoch != self._epoch
+                or time.monotonic() >= deadline
+            ):
+                return
+            cached = self._cover_source()
+            if cached is None:
+                await self._wait_audio_event(interval)
+                continue
+            stop, item = await self._repeat_frame_paced(cached, "repeat-pre-roll")
+            if item is not None:
+                yield item
+            if stop:
+                return
+
+    async def _audio_master_items(
+        self, segment: _SegmentState
+    ) -> tuple[bool, list]:
+        """One paced slot with no drawn picture ready: voice first, picture held.
+
+        Called when the drawn queue is empty but the fed voice queue has
+        the next chunk for `segment`. The audio presents on the audio
+        clock; the last picture repeats video-only (no silence samples
+        are ever added). Drawn pictures that arrive later already stale
+        are dropped in the queue path. Returns `(lease_stopped, items)`.
+        """
+        await self._pace()
+        if self._drawn_ahead_count() < POKE_TOPUP_FRAMES:
+            self._start_topup_poke()
+        if self.metering is not None:
+            ok = self.metering.record_frame(speech=True, idle=False)
+            if not ok:
+                lease_segment = await self._lease_stop_pending_end()
+                if lease_segment is None:
+                    return True, []
+                self._emit_playback_finished(lease_segment, True)
+                return True, [AudioSegmentEnd(interrupted=True)]
+        cached = self._cover_source()
+        if (
+            segment.first_chunk_index is not None
+            and (
+                self._last_yielded_chunk is None
+                or self._last_yielded_chunk < segment.first_chunk_index
+            )
+            and self._cached_idle_frame is not None
+        ):
+            # No picture of this segment has presented yet: hold the
+            # rest picture, not the previous segment's last pose.
+            cached = self._cached_idle_frame
+        audio = self._pop_audio_out_frame(segment)
+        if audio is None:
+            return False, []
+        self.stats["frames_yielded"] += 1
+        items: list = [audio]
+        if cached is not None:
+            self.stats["idle_frames"] += 1
+            repeat = self._repeat_frame(cached)
+            if self._tap is not None:
+                self._tap.video(repeat, idle=True, segment_seq=None)
+            items.append(repeat)
+        return False, items
+
+    async def _wait_audio_event(self, timeout: float) -> None:
+        """Waits briefly for voice-path arrival (chunk, flush, interrupt, close)."""
+        if self._audio_event is None:
+            self._audio_event = asyncio.Event()
+        event = self._audio_event
+        event.clear()
+        if self._closed or self._audio_out:
+            return
+        # Re-check after clearing so an arrival between the caller's
+        # check and the clear is not lost; the caller rechecks state on
+        # every wake and pokes at least once per interval regardless.
+        if self._audio_out:
+            event.set()
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except TimeoutError:
+            pass
+
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
@@ -1641,6 +1944,7 @@ class LingospeakVideoGenerator(
                 self._closing_tail = deque(queued[tail_start:])
         self._queue.clear()
         self._pending.clear()
+        self._resync_chunk_counters()
         self._reset_feed_credit()
         self._pcm_byte_carry = b""
         self._pcm_sample_carry = array("f")
@@ -1697,7 +2001,14 @@ class LingospeakVideoGenerator(
         self.clear_buffer()
         return heard_ms
 
-    def _emit_playback_scheduled(self, segment: _SegmentState, frame) -> None:
+    def _emit_playback_scheduled(
+        self,
+        segment: _SegmentState,
+        frame,
+        *,
+        audio_rate: int | None = None,
+        audio_len: int | None = None,
+    ) -> None:
         """Emits `playback_scheduled` for one yielded speech frame.
 
         Anchors the segment at its first yielded speech frame. Must be
@@ -1705,22 +2016,32 @@ class LingospeakVideoGenerator(
         `heard_frames` is the 0-based frame index within the segment.
         Play times are clamped non-decreasing within the segment.
         """
-        now_mono_s = time.monotonic()
-        anchor_epoch_ms = segment.schedule_anchor_epoch_ms
-        anchor_mono_s = segment.schedule_anchor_mono_s
-        if anchor_epoch_ms is None or anchor_mono_s is None:
-            anchor_epoch_ms = int(time.time() * 1000)
-            anchor_mono_s = now_mono_s
-            segment.schedule_anchor_epoch_ms = anchor_epoch_ms
-            segment.schedule_anchor_mono_s = anchor_mono_s
-        play_at_ms = _scheduled_play_at_ms(
-            anchor_epoch_ms,
-            anchor_mono_s,
-            now_mono_s,
-            self._config.play_at_lead_ms,
+        # Presented-audio time is by chunk index from the anchor, not
+        # the emit wall time: with the voice presenting on its own path
+        # ahead of (or behind) its pictures, emit wall times jitter by
+        # whole frame periods at the segment head, while the presented
+        # audio position advances exactly one chunk period per frame.
+        if segment.schedule_anchor_epoch_ms is None:
+            segment.schedule_anchor_epoch_ms = int(time.time() * 1000)
+            segment.schedule_anchor_mono_s = time.monotonic()
+        play_at_ms = (
+            segment.schedule_anchor_epoch_ms
+            + segment.heard_frames * int(round(FRAME_SECONDS * 1000))
+            + PRESENTATION_AUDIO_HOLD_MS
+            - self._config.play_at_lead_ms
         )
         if segment.last_play_at_ms is not None and play_at_ms < segment.last_play_at_ms:
             play_at_ms = segment.last_play_at_ms
+        if (
+            self._schedule_floor_ms is not None
+            and play_at_ms <= self._schedule_floor_ms
+        ):
+            # Attribution switched segments mid-reply (implicit head
+            # segment handing over to the producer): the new segment's
+            # index anchor would step the schedule backwards. Keep the
+            # customer schedule monotonic across segments.
+            play_at_ms = self._schedule_floor_ms + int(round(FRAME_SECONDS * 1000))
+        self._schedule_floor_ms = play_at_ms
         segment.last_play_at_ms = play_at_ms
         self.stats["scheduled_frames"] += 1
         self.emit(
@@ -1729,8 +2050,8 @@ class LingospeakVideoGenerator(
                 play_at_ms=play_at_ms,
                 segment_seq=segment.seq,
                 frame_index=segment.heard_frames,
-                sample_rate=frame.audio_rate,
-                samples_per_frame=len(frame.audio),
+                sample_rate=frame.audio_rate if audio_rate is None else audio_rate,
+                samples_per_frame=len(frame.audio) if audio_len is None else audio_len,
             ),
         )
 
@@ -1781,6 +2102,7 @@ class LingospeakVideoGenerator(
             sender.close()
         self._queue.clear()
         self._pending.clear()
+        self._resync_chunk_counters()
         self._release_feed_credit()
         if self._tap is not None:
             self._tap.close()
@@ -1889,6 +2211,16 @@ class LingospeakVideoGenerator(
                 if warmed_idle is not None:
                     warmed.append(warmed_idle)
                 self._tag_received(warmed)
+                if warmed_idle is not None:
+                    # Seed the cover picture: paced repeats before the
+                    # first yielded frame (pre-roll, late input) hold
+                    # this rest picture instead of having nothing to show.
+                    self._cached_idle_frame = (
+                        warmed_idle.bgra,
+                        warmed_idle.width,
+                        warmed_idle.height,
+                    )
+                    self._cached_idle_time = time.monotonic()
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
         idle_failures = 0
@@ -1932,11 +2264,24 @@ class LingospeakVideoGenerator(
                     return
                 continue
             if self._fatal and not self._queue and not self._pending:
+                unended = [s for s in self._segments if not s.end_pending]
+                if unended:
+                    # A background poke can exhaust the error budget
+                    # without the inline-pump clear that marks segments
+                    # interrupted; mark them here so the segment-end
+                    # block above yields each one's interrupted end
+                    # before the fatal finish.
+                    for pending_segment in unended:
+                        pending_segment.end_pending = True
+                        pending_segment.end_interrupted = True
+                        pending_segment.end_after_frame = False
+                    self._resync_chunk_counters()
+                    continue
                 await self._finish_fatal()
                 return
             if (
                 self._queue
-                and len(self._queue) + len(self._pending) < POKE_TOPUP_FRAMES
+                and self._drawn_ahead_count() < POKE_TOPUP_FRAMES
                 and (self._producer_segment is not None or self._segments)
             ):
                 # Top up in the background and yield a queued frame now:
@@ -1944,14 +2289,65 @@ class LingospeakVideoGenerator(
                 # whole batch draw (the presented picture repeated the
                 # last frame while the engine drew).
                 self._start_topup_poke()
+            # Drop already-stale speech pictures in one pass, without
+            # burning a pace slot per frame: the voice has moved past
+            # them by more than the lag tolerance, so presenting them
+            # would only trail the mouth behind the voice.
+            while self._queue:
+                stale = self._queue[0]
+                stale_chunk = getattr(stale, "_lingospeak_chunk", None)
+                if not (
+                    stale.is_speech
+                    and stale_chunk is not None
+                    and stale_chunk
+                    < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
+                ):
+                    break
+                self._queue.popleft()
+                self.stats["frames_dropped"] += 1
+                self.stats["late_video_dropped"] += 1
+                if stale.ends_reply:
+                    stale_segment = self._yield_segment()
+                    if stale_segment is None:
+                        stale_segment = self._new_segment(
+                            count_stat=False, implicit=True
+                        )
+                    stale_segment.ends_reply_yielded = True
+                    if stale_segment.flushed:
+                        stale_segment.end_pending = True
+                        stale_segment.end_interrupted = False
+                        stale_segment.end_after_frame = True
             if self._queue:
+                head_segment = self._yield_segment()
+                pre_segment = (
+                    self._effective_segment(head_segment)
+                    if head_segment is not None
+                    else None
+                )
+                if (
+                    pre_segment is not None
+                    and pre_segment.first_chunk_index is not None
+                    and self._next_audio_index == pre_segment.first_chunk_index
+                    and not pre_segment.pre_roll_done
+                    and not pre_segment.flushed
+                    and not pre_segment.end_pending
+                    and (
+                        self._drawn_buffered_count() < PRE_ROLL_FRAMES
+                        or self._audio_lead_count(pre_segment) < AUDIO_LEAD_FRAMES
+                    )
+                    and (
+                        self._next_chunk_index - self._next_drawn_index > 0
+                        or self._running_poke_task() is not None
+                    )
+                ):
+                    async for _pre_item in self._pre_roll_cover(pre_segment):
+                        yield _pre_item
+                        if isinstance(_pre_item, AudioSegmentEnd):
+                            return
+                    continue
                 frame = self._queue.popleft()
                 await self._pace()
                 self.stats["frames_yielded"] += 1
-                if not frame.idle:
-                    self._credit_yielded += 1
-                    if self._fed_ahead() < FEED_CREDIT_FRAMES:
-                        self._release_feed_credit()
                 ok = True
                 if self.metering is not None:
                     ok = self.metering.record_frame(
@@ -1967,18 +2363,18 @@ class LingospeakVideoGenerator(
                 segment = self._yield_segment()
                 if segment is None:
                     segment = self._new_segment(count_stat=False, implicit=True)
-                if not frame.idle:
-                    if not segment.started:
-                        segment.started = True
-                        self._release_segment_start_gate()
-                        self.emit(
-                            "playback_started",
-                            PlaybackStartedEvent(created_at=time.time()),
-                        )
-                    if not self._config.publish_audio:
-                        self._emit_playback_scheduled(segment, frame)
-                    segment.heard_frames += 1
-                    segment.idle_after_reply_end = 0
+                # Speech accounting (started, scheduled, heard, feed
+                # credit) runs where the chunk's voice is actually
+                # yielded: the audio-out pop below, or the drawn-frame
+                # fallback when no voice chunk matches. A chunk whose
+                # voice already went out on the audio path is counted
+                # there, never twice.
+                chunk_index = getattr(frame, "_lingospeak_chunk", None)
+                audio_already_out = (
+                    not frame.idle
+                    and chunk_index is not None
+                    and chunk_index < self._next_audio_index
+                )
                 if self._debug_frames:
                     log.debug(
                         "lingospeak frame yield t=%.3f kind=%s queue=%d idle_after=%d",
@@ -2003,55 +2399,95 @@ class LingospeakVideoGenerator(
                     # not yielded, so it takes no yielded serial and the
                     # bookkeeping above stands (its idle picture is the
                     # cover source). The pace slot has already run, so
-                    # fill it with a paired cover repeat instead of
-                    # dropping silently: each held frame otherwise burns
-                    # one pace slot with no yield and stalls presentation
-                    # for (held + 1) slots until the first speech pair,
-                    # which shows up as a gap at the segment head.
-                    # Pairing one silence frame with the repeat
-                    # keeps both tracks' cumulative times advancing
-                    # together through the held slots, mirroring the
-                    # producer-branch cover repeats, so the first speech
-                    # pair lands at the same cumulative offset as without
-                    # the fill. No playback event or heard count is
-                    # charged to the repeat.
+                    # fill it with a cover repeat instead of dropping
+                    # silently: each held frame otherwise burns one pace
+                    # slot with no yield and stalls presentation for
+                    # (held + 1) slots until the first speech pair. The
+                    # voice chunk, when already fed, presents in this
+                    # slot ahead of its picture (below); the repeat
+                    # itself carries no audio and no heard count.
                     cached = self._cover_source()
                     if cached is None:
                         continue
-                    silence = self._silence_frame()
-                    self.stats["audio_frames_yielded"] += 1
-                    self.stats["audio_samples_yielded"] += silence.samples_per_channel
-                    if self._tap is not None:
-                        self._tap.audio(silence, segment_seq=None)
-                    yield silence
+                    # The voice is the master clock: if the first fed
+                    # chunk is already here it presents now, ahead of
+                    # its picture, and the held idle picture covers the
+                    # slot - no silence is ever added inside a reply.
+                    voice = self._pop_audio_out_frame(segment)
+                    if voice is not None:
+                        yield voice
                     repeat_frame = self._repeat_frame(cached)
                     if self._tap is not None:
                         self._tap.video(repeat_frame, idle=True, segment_seq=None)
                     yield repeat_frame
                     continue
-                self._note_yielded(frame)
-                self._log_frame_yield(self._yield_kind(frame), frame)
-                audio = self._to_audio_frame(frame)
+                audio = None
+                if audio_already_out:
+                    # This chunk's voice already went out on the audio
+                    # path; only its picture may still be owed (and may
+                    # be dropped as stale below).
+                    audio = None
+                elif (
+                    not frame.idle
+                    and chunk_index is not None
+                    and self._audio_out
+                    and self._audio_out[0][0] == chunk_index
+                    and self._audio_out_head_for(segment)
+                ):
+                    audio = self._pop_audio_out_frame(segment)
+                elif frame.idle or not frame.is_speech:
+                    # Idle/rest pictures never block the voice: present
+                    # the next fed chunk with this slot if one is due.
+                    audio = self._pop_audio_out_frame(segment)
+                if audio is None and not frame.idle and not audio_already_out:
+                    # Fallback: no matching voice chunk (helper audio
+                    # only, or an attribution the voice queue does not
+                    # match) - present the drawn frame's own audio with
+                    # the original accounting.
+                    if not segment.started:
+                        segment.started = True
+                        self._release_segment_start_gate()
+                        self.emit(
+                            "playback_started",
+                            PlaybackStartedEvent(created_at=time.time()),
+                        )
+                    if not self._config.publish_audio:
+                        self._emit_playback_scheduled(segment, frame)
+                    segment.heard_frames += 1
+                    segment.idle_after_reply_end = 0
+                    self._credit_yielded += 1
+                    if self._fed_ahead() < FEED_CREDIT_FRAMES:
+                        self._release_feed_credit()
+                    audio = self._to_audio_frame(frame)
+                    if audio is not None:
+                        self.stats["audio_frames_yielded"] += 1
+                        self.stats["audio_samples_yielded"] += audio.samples_per_channel
+                        if self._tap is not None:
+                            self._tap.audio(audio, segment_seq=segment.seq)
                 if audio is not None:
-                    self.stats["audio_frames_yielded"] += 1
-                    self.stats["audio_samples_yielded"] += audio.samples_per_channel
-                    if self._tap is not None:
-                        self._tap.audio(audio, segment_seq=segment.seq)
                     yield audio
-                elif segment.started and not segment.end_pending:
-                    # An idle-fallback frame yielded mid-segment carries
-                    # no audio; without a paired silence frame it
-                    # advances only the video track's cumulative time
-                    # and shifts every later paired mouth shape late
-                    # by one frame period (see `_repeat_frame_paced`).
-                    # Idle fallbacks ahead of the first presented frame
-                    # never reach here: they are held above.
-                    silence = self._silence_frame()
-                    self.stats["audio_frames_yielded"] += 1
-                    self.stats["audio_samples_yielded"] += silence.samples_per_channel
-                    if self._tap is not None:
-                        self._tap.audio(silence, segment_seq=segment.seq)
-                    yield silence
+                if (
+                    frame.is_speech
+                    and chunk_index is not None
+                    and chunk_index
+                    < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
+                ):
+                    # Late picture: the voice has already moved past
+                    # this mouth shape by more than the tolerance.
+                    # Drop it so the mouth catches up instead of
+                    # trailing the voice for the rest of the reply.
+                    self.stats["frames_dropped"] += 1
+                    self.stats["late_video_dropped"] += 1
+                    if frame.ends_reply:
+                        segment.ends_reply_yielded = True
+                        if segment.flushed:
+                            segment.end_pending = True
+                            segment.end_interrupted = False
+                            segment.end_after_frame = True
+                    continue
+                self._note_yielded(frame)
+                self._last_yielded_chunk = chunk_index
+                self._log_frame_yield(self._yield_kind(frame), frame)
                 video_frame = self._to_video_frame(frame)
                 if self._tap is not None:
                     self._tap.video(
@@ -2065,8 +2501,91 @@ class LingospeakVideoGenerator(
                         segment.end_interrupted = False
                         segment.end_after_frame = True
                 continue
+            master_segment = self._yield_segment()
+            if (
+                master_segment is not None
+                and not master_segment.end_pending
+                and self._audio_out_head_for(master_segment)
+            ):
+                # No drawn picture is ready, but the voice chunk is:
+                # audio is the master clock, so it presents now and
+                # the last picture is held; late pictures are dropped
+                # in the queue path once they are stale. The segment's
+                # first word waits for the draw-ahead buffer first.
+                pre_master = self._effective_segment(master_segment)
+                if (
+                    pre_master.first_chunk_index is not None
+                    and self._next_audio_index == pre_master.first_chunk_index
+                    and not pre_master.pre_roll_done
+                    and not pre_master.flushed
+                    and not pre_master.end_pending
+                    and (
+                        self._drawn_buffered_count() < PRE_ROLL_FRAMES
+                        or self._audio_lead_count(pre_master) < AUDIO_LEAD_FRAMES
+                    )
+                    and (
+                        self._next_chunk_index - self._next_drawn_index > 0
+                        or self._running_poke_task() is not None
+                    )
+                ):
+                    async for _pre_item in self._pre_roll_cover(pre_master):
+                        yield _pre_item
+                        if isinstance(_pre_item, AudioSegmentEnd):
+                            return
+                    continue
+                stop, master_items = await self._audio_master_items(master_segment)
+                for _master_item in master_items:
+                    yield _master_item
+                if stop:
+                    return
+                continue
             if self._producer_segment is not None:
                 segment = self._yield_segment()
+                if (
+                    segment is not None
+                    and segment is self._producer_segment
+                    and not segment.end_pending
+                    and not segment.flushed
+                    and not segment.ends_reply_yielded
+                    and not self._audio_out_head_for(segment)
+                ):
+                    # Speech itself has not arrived (no fed chunk to
+                    # present): hold the last picture paced while
+                    # waiting for the next arrival, flush, interrupt
+                    # or close. The wait is counted separately as late
+                    # input - never filled with our silence.
+                    self._start_topup_poke()
+                    wait_started = time.monotonic()
+                    late_cached = self._cover_source()
+                    if late_cached is not None:
+                        stop, late_item = await self._repeat_frame_paced(
+                            late_cached, "repeat-late-input"
+                        )
+                        self.stats["late_input_waits"] += 1
+                        self.stats["late_input_seconds"] += (
+                            time.monotonic() - wait_started
+                        )
+                        if late_item is not None:
+                            if self._tap is not None and isinstance(
+                                late_item, rtc.VideoFrame
+                            ):
+                                self._tap.video(
+                                    late_item, idle=True, segment_seq=None
+                                )
+                            yield late_item
+                        if stop:
+                            return
+                    else:
+                        await self._wait_audio_event(
+                            1.0 / self._config.fps
+                            if self._config.fps > 0
+                            else FRAME_SECONDS
+                        )
+                        self.stats["late_input_waits"] += 1
+                        self.stats["late_input_seconds"] += (
+                            time.monotonic() - wait_started
+                        )
+                    continue
                 if (
                     segment is not None
                     and segment is self._producer_segment
@@ -2080,14 +2599,12 @@ class LingospeakVideoGenerator(
                     # would starve capture for its whole duration.
                     # Draw in the background like the steady-state top-up
                     # and keep presenting the last yielded picture paced
-                    # until the poke queues real frames. Each repeat is
-                    # paired with a silence frame (see
-                    # `_repeat_frame_paced`): repeat-only yields would
-                    # advance the video track's cumulative capture time
-                    # while the audio track's pauses and shift every
-                    # later paired mouth shape late by the wait. No
-                    # playback event or heard count is charged to the
-                    # repeats themselves.
+                    # until the poke queues real frames. Repeats carry
+                    # no audio: the voice presents from the fed audio
+                    # path above, never waiting on this poke, and a
+                    # picture drawn after its chunk's voice slot is
+                    # dropped as stale in the queue path. No playback
+                    # event or heard count is charged to the repeats.
                     # This cover applies mid-segment too, not only before
                     # the first frame: awaiting the poke inline there
                     # queued a second pump behind the already-running
@@ -2105,7 +2622,6 @@ class LingospeakVideoGenerator(
                         stop, item = await self._repeat_frame_paced(
                             self._cover_source(),
                             f"repeat-speech-start seg={segment.seq}",
-                            pair_silence=True,
                         )
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
@@ -2133,7 +2649,6 @@ class LingospeakVideoGenerator(
                         stop, item = await self._repeat_frame_paced(
                             self._cover_source(),
                             "repeat-pump-wait",
-                            pair_silence=True,
                         )
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
@@ -2208,7 +2723,6 @@ class LingospeakVideoGenerator(
                             stop, item = await self._repeat_frame_paced(
                                 self._cover_source(),
                                 "repeat-idle-draw",
-                                pair_silence=True,
                             )
                             if item is not None:
                                 for _paired in item if isinstance(item, tuple) else (item,):
@@ -2234,6 +2748,7 @@ class LingospeakVideoGenerator(
                     if fatal:
                         self._queue.clear()
                         self._pending.clear()
+                        self._resync_chunk_counters()
                         self._reset_feed_credit()
                         for pending in self._segments:
                             pending.end_pending = True
@@ -2281,13 +2796,9 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(pump_task):
                             break
                         # A presenting or head-pending tail segment still
-                        # owes its frames and their paired audio: repeats
-                        # covering this pump pair silence like the
-                        # producer-branch repeats, or every later mouth
-                        # shape shifts by the accumulated wait, and a
-                        # repeat landing between the segment's first
-                        # audio and its first speech pair shifts the
-                        # whole segment's presented base by one frame.
+                        # owes its frames; repeats covering this pump
+                        # carry no audio (the voice path above presents
+                        # fed chunks without waiting on the pump).
                         tail_segment = self._yield_segment()
                         if (
                             tail_segment is not None
@@ -2299,7 +2810,6 @@ class LingospeakVideoGenerator(
                                 if tail_segment.started
                                 else self._cover_source(),
                                 "repeat-pump-wait",
-                                pair_silence=True,
                             )
                         else:
                             stop, item = await self._repeat_frame_paced(
@@ -2383,11 +2893,9 @@ class LingospeakVideoGenerator(
                     while not idle_task.done():
                         if await self._wait_poke_lands(idle_task):
                             break
-                        # Same pairing rule as the tail pump above: while
-                        # a real segment is presenting or waiting at its
-                        # head, idle-draw cover repeats pair silence so
-                        # the video track does not advance ahead of its
-                        # paired audio.
+                        # Same rule as the tail pump above: idle-draw
+                        # cover repeats carry no audio; the voice path
+                        # presents fed chunks without waiting on draws.
                         tail_segment = self._yield_segment()
                         if (
                             tail_segment is not None
@@ -2399,7 +2907,6 @@ class LingospeakVideoGenerator(
                                 if tail_segment.started
                                 else self._cover_source(),
                                 "repeat-idle-draw",
-                                pair_silence=True,
                             )
                         else:
                             stop, item = await self._repeat_frame_paced(
@@ -2630,6 +3137,22 @@ class LingospeakVideoGenerator(
         room.
         """
         self._tag_received(frames)
+        for frame in frames:
+            if not frame.idle and getattr(frame, "_lingospeak_chunk", None) is None:
+                frame._lingospeak_chunk = self._next_drawn_index
+                self._next_drawn_index += 1
+                # Rest-tail frames past a reply's last chunk consume no
+                # fed-chunk index: hand their indexes back at ends_reply
+                # (a quiet mid-reply frame is forgiven when the next
+                # speech frame resets the run), so the next reply's
+                # drawn indexes stay aligned with its fed chunks.
+                if frame.is_speech:
+                    self._tail_run = 0
+                else:
+                    self._tail_run += 1
+                if frame.ends_reply and self._tail_run:
+                    self._next_drawn_index -= self._tail_run
+                    self._tail_run = 0
         self._pending.extend(frames)
         self._top_up_queue()
 
@@ -2847,6 +3370,7 @@ class LingospeakVideoGenerator(
             if clear_on_error:
                 self._queue.clear()
                 self._pending.clear()
+                self._resync_chunk_counters()
                 self._reset_feed_credit()
                 for pending in self._segments:
                     pending.end_pending = True
@@ -2924,50 +3448,20 @@ class LingospeakVideoGenerator(
         done, _pending = await asyncio.wait({task}, timeout=interval)
         return task in done
 
-    def _silence_frame(self) -> rtc.AudioFrame:
-        """One frame period of silence at the published audio rate."""
-        rate = self._config.audio_rate
-        channels = self._config.audio_channels or 1
-        fps = self._config.fps
-        spc = max(1, round(rate / fps)) if fps and fps > 0 else int(rate * FRAME_SECONDS)
-        frame = rtc.AudioFrame(bytes(2 * channels * spc), rate, channels, spc)
-        setattr(frame, "_lingospeak_silence", True)
-        return frame
-
-    @overload
     async def _repeat_frame_paced(
-        self, cached, kind: str, *, pair_silence: Literal[True]
-    ) -> tuple[bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None]: ...
-
-    @overload
-    async def _repeat_frame_paced(
-        self, cached, kind: str, *, pair_silence: Literal[False] = ...
-    ) -> tuple[bool, rtc.VideoFrame | AudioSegmentEnd | None]: ...
-
-    async def _repeat_frame_paced(
-        self, cached, kind: str, *, pair_silence: bool = False
-    ) -> tuple[bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None]:
+        self, cached, kind: str
+    ) -> tuple[bool, rtc.VideoFrame | AudioSegmentEnd | None]:
         """Paces one repeat of `cached` while an engine draw runs.
 
         Returns `(lease_stopped, item)`: item is the repeat VideoFrame,
-        a `(silence, repeat)` tuple when `pair_silence` is set, or the
-        interrupted AudioSegmentEnd (or None) when the hosted lease
-        stopped the generator mid-repeat, in which case the caller
-        yields the item if present and returns. Repeats carry no
-        speech audio and charge no playback or heard counts; metering
-        records them as idle frames, like every other repeat site.
-        Callers guard on a picture existing to repeat.
-
-        `pair_silence` is set while a segment is presenting or a
-        real segment waits at its head: repeat-only yields advance
-        the video track's cumulative capture time while the audio
-        track's pauses, so every repeat mid-segment permanently
-        shifts the segment's presented mouth from its paired audio
-        by one frame period, and a repeat at the head shifts the
-        whole segment's presented base when it lands before the
-        first speech pair. Pairing one silence frame per repeat
-        keeps both tracks' cumulative times advancing together
-        through the draw wait.
+        or the interrupted AudioSegmentEnd (or None) when the hosted
+        lease stopped the generator mid-repeat, in which case the
+        caller yields the item if present and returns. Repeats carry
+        no audio at all (silence is never added inside a reply; the
+        voice presents from the fed audio path, see
+        `_audio_master_items`) and charge no playback or heard
+        counts; metering records them as idle frames, like every
+        other repeat site. Callers guard on a picture existing.
         """
         await self._pace()
         self.stats["idle_frames"] += 1
@@ -2986,11 +3480,6 @@ class LingospeakVideoGenerator(
                 kind,
             )
         repeat = self._repeat_frame(cached)
-        if pair_silence:
-            silence = self._silence_frame()
-            self.stats["audio_frames_yielded"] += 1
-            self.stats["audio_samples_yielded"] += silence.samples_per_channel
-            return False, (silence, repeat)
         return False, repeat
 
     def _repeat_frame(
@@ -3025,14 +3514,15 @@ class LingospeakVideoGenerator(
             setattr(video, "_lingospeak_serial", serial)
         return video
 
-    def _to_audio_frame(self, frame) -> rtc.AudioFrame | None:
-        if frame.idle:
-            return None
-        if self._out_resampler is None or frame.audio_rate != self._out_rate:
-            self._out_resampler = Resampler(frame.audio_rate, self._config.audio_rate)
-            self._out_rate = frame.audio_rate
-        samples = self._out_resampler.process(frame.audio)
-        if frame.ends_reply:
+    def _samples_to_audio_frame(
+        self, samples_in: array, rate: int, *, finish: bool
+    ) -> rtc.AudioFrame:
+        """Converts fed-rate samples to one published audio frame."""
+        if self._out_resampler is None or rate != self._out_rate:
+            self._out_resampler = Resampler(rate, self._config.audio_rate)
+            self._out_rate = rate
+        samples = self._out_resampler.process(samples_in)
+        if finish:
             samples.extend(self._out_resampler.finish())
         data = float_to_int16_bytes(samples)
         return rtc.AudioFrame(
@@ -3040,6 +3530,13 @@ class LingospeakVideoGenerator(
             self._config.audio_rate,
             self._config.audio_channels,
             len(samples),
+        )
+
+    def _to_audio_frame(self, frame) -> rtc.AudioFrame | None:
+        if frame.idle:
+            return None
+        return self._samples_to_audio_frame(
+            frame.audio, frame.audio_rate, finish=frame.ends_reply
         )
 
 
