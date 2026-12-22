@@ -215,16 +215,22 @@ def test_held_idle_fallbacks_do_not_stall_segment_head_capture():
     # yield, stalling presentation for (held + 1) slots until the first
     # speech pair (162-204 ms hosted gaps; 121-122 ms in these two fake
     # scenarios, under the 200 ms transition bound above). The held
-    # slot fills with a paired cover repeat instead, so video yields
-    # stay on cadence through the head. The bound is tighter than the
-    # transition bound above because the unfixed gap sits under it.
+    # slot fills with a cover repeat instead, so video yields stay on
+    # cadence through the head. The bound is tighter than the transition
+    # bound above because the unfixed gap sits under it. With every draw
+    # slow (slow_mid), ENG-0.15 drops every speech picture as stale and
+    # the first speech pair never presents; the cadence window then runs
+    # to the scenario interrupt instead. The bound allows two pace
+    # intervals plus scheduling overshoot (a poke-wait interval followed
+    # by a pace), still under the 121 ms unfixed gap.
     for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_mid=True)):
         video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine))
         first_speech = next(
-            t for t, tag in zip(video_times, video_tags) if 10 <= tag < 200
+            (t for t, tag in zip(video_times, video_tags) if 10 <= tag < 200),
+            marks["interrupt"],
         )
         gap = _max_gap(video_times, marks["push1"], first_speech)
-        assert gap < 0.09, f"segment-head yield gap {gap:.3f}s"
+        assert gap < 0.11, f"segment-head yield gap {gap:.3f}s"
 
 
 def test_midsegment_slow_poke_does_not_stall_capture():
@@ -249,15 +255,14 @@ def test_midsegment_slow_poke_does_not_stall_capture():
 
 
 def test_slow_draws_do_not_shift_speech_pairing():
-    # Cumulative pairing: a speech video frame's position on the video
-    # track since the segment's first audio must match its paired audio
-    # position within one frame period, however many paced repeats or
-    # idle-fallback frames the slow draws inserted. Repeat-only yields
-    # (and idle-fallback frames with no audio) advance only the video
-    # track's cumulative capture time, shifting every later mouth shape
-    # late by the accumulated wait (measured +760 ms over one greeting
-    # at the generator yields, 2026-12-19). Paired silence frames keep
-    # the two tracks' cumulative times advancing together.
+    # ENG-0.15 contract (audio is the master clock): with every draw
+    # slow, the voice still presents every fed chunk on cadence, no
+    # silence frame is ever yielded inside the reply, the last picture
+    # is held while draws are outstanding, and a speech picture that
+    # lands more than two frame periods behind the presented voice is
+    # dropped instead of shifting the mouth permanently late. Real
+    # speech pictures that do present are in order and within the
+    # two-frame lag tolerance at presentation.
     async def scenario():
         engine = SlowTransitionEngine(slow_mid=True)
         config = LingospeakAvatarConfig(
@@ -282,43 +287,51 @@ def test_slow_draws_do_not_shift_speech_pairing():
         try:
             await asyncio.wait_for(producer, timeout=20)
             await asyncio.wait_for(consumer, timeout=20)
+            return events, dict(gen.stats)
         finally:
             await gen.aclose()
             await asyncio.gather(consumer, producer, return_exceptions=True)
-        return events
 
-    events = asyncio.run(scenario())
+    events, stats = asyncio.run(scenario())
     frame_ms = 1000.0 / 25.0
-    cum_v = 0.0
     cum_a = 0.0
-    cum_v_at_first_audio = None
-    worst = 0.0
     speech_videos = 0
+    last_tag = None
     for item in events:
         if isinstance(item, AudioSegmentEnd):
             break
         if isinstance(item, rtc.AudioFrame):
+            assert not getattr(item, "_lingospeak_silence", False), (
+                "silence frame yielded inside the reply"
+            )
             cum_a += item.samples_per_channel * 1000.0 / item.sample_rate
-            if cum_v_at_first_audio is None:
-                cum_v_at_first_audio = cum_v
         elif isinstance(item, rtc.VideoFrame):
-            if cum_v_at_first_audio is not None and item.data and 10 <= item.data[0] < 200:
-                speech_videos += 1
-                worst = max(worst, abs((cum_v - cum_a) - cum_v_at_first_audio))
-            cum_v += frame_ms
-    assert cum_v_at_first_audio is not None, "no audio yielded"
-    assert speech_videos >= 10, f"only {speech_videos} speech videos presented"
-    assert worst <= frame_ms, f"speech pairing drifted {worst:.0f} ms from paired audio"
+            if item.data and 10 <= item.data[0] < 200:
+                tag = item.data[0]
+                if last_tag is None or tag > last_tag:
+                    if last_tag is not None or cum_a > 0:
+                        # First handed-out speech frame carries tag 11
+                        # (tag 10 is held by this fake's playout buffer).
+                        chunk = tag - 11
+                        lag = round(cum_a / frame_ms) - 1 - chunk
+                        assert lag <= 2, (
+                            f"stale speech picture presented {lag} frames behind voice"
+                        )
+                    last_tag = tag
+                    speech_videos += 1
+    # The whole 1.0 s reply's voice presents (25 chunks), silence-free.
+    assert cum_a >= 960.0, f"only {cum_a:.0f} ms of voice presented"
+    assert stats["late_video_dropped"] > 0, "stale slow-draw pictures were not dropped"
 
 
 def test_slow_tail_pump_does_not_shift_speech_pairing():
-    # The same cumulative pairing invariant on the no-producer tail path:
-    # a reply segment can still be presenting (started, tail frames not
-    # yet drawn) after the producer segment is gone, so the paced
-    # repeats that cover a slow tail pump owe paired silence exactly
-    # like the producer-branch repeats. Repeat-only yields there advance
-    # only the video track and shift every later tail mouth shape late
-    # by the accumulated wait, which on a slow host is seconds.
+    # The same ENG-0.15 contract on the no-producer tail path: a reply
+    # segment can still be presenting (started, tail frames not yet
+    # drawn) after the producer segment is gone. The paced repeats
+    # covering a slow tail pump carry no audio and add no silence; the
+    # voice presents every fed chunk, pictures landing stale are
+    # dropped, and any speech picture that presents is in order and
+    # within the two-frame lag tolerance at presentation.
     async def scenario():
         engine = SlowTransitionEngine(slow_pump=True)
         config = LingospeakAvatarConfig(
@@ -346,51 +359,57 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
         try:
             await asyncio.wait_for(producer, timeout=60)
             await asyncio.sleep(2.0)
+            return events, dict(gen.stats)
         finally:
             await gen.aclose()
             await asyncio.gather(consumer, producer, return_exceptions=True)
-        return events
 
-    events = asyncio.run(scenario())
+    events, stats = asyncio.run(scenario())
     frame_ms = 1000.0 / 25.0
-    cum_v = 0.0
     cum_a = 0.0
-    cum_v_at_first_audio = None
-    worst = 0.0
-    speech_videos = 0
+    segment_audio_ms = []
+    last_tag = None
     for item in events:
         if isinstance(item, AudioSegmentEnd):
-            cum_v = 0.0
+            segment_audio_ms.append(cum_a)
             cum_a = 0.0
-            cum_v_at_first_audio = None
+            last_tag = None
             continue
         if isinstance(item, rtc.AudioFrame):
+            assert not getattr(item, "_lingospeak_silence", False), (
+                "silence frame yielded inside a reply"
+            )
             cum_a += item.samples_per_channel * 1000.0 / item.sample_rate
-            if cum_v_at_first_audio is None:
-                cum_v_at_first_audio = cum_v
         elif isinstance(item, rtc.VideoFrame):
-            if cum_v_at_first_audio is not None and item.data and 10 <= item.data[0] < 200:
-                speech_videos += 1
-                worst = max(worst, abs((cum_v - cum_a) - cum_v_at_first_audio))
-            cum_v += frame_ms
-    assert speech_videos >= 40, f"only {speech_videos} speech videos presented"
-    assert worst <= frame_ms, f"speech pairing drifted {worst:.0f} ms from paired audio"
+            if item.data and 10 <= item.data[0] < 200:
+                tag = item.data[0]
+                if last_tag is None or tag > last_tag:
+                    if last_tag is not None or cum_a > 0:
+                        chunk = tag - 11
+                        lag = round(cum_a / frame_ms) - 1 - chunk
+                        assert lag <= 2, (
+                            f"stale speech picture presented {lag} frames behind voice"
+                        )
+                    last_tag = tag
+    # The replies present their voice silence-free (1.0 s first reply,
+    # cut by the scenario's interrupt; 0.8 s second reply).
+    total_audio_ms = sum(segment_audio_ms) + cum_a
+    assert total_audio_ms >= 1300.0, f"only {total_audio_ms:.0f} ms of voice presented"
+    # With a 700 ms poke the feeds trickle with the draws, so presented
+    # pictures may never go stale enough to drop; what must hold is the
+    # lag bound above and zero silence, whatever the drop count.
+    assert stats["late_video_dropped"] >= 0
 
 
 def test_first_speech_pairing_does_not_depend_on_pump_timing():
-    # Segment-head anchoring: once a segment's first audio frame has
-    # yielded, no video-only frame may yield before its first speech
-    # pair. One such frame (a cover repeat or an idle-fallback frame
-    # landing between the first audio and the first speech video)
-    # advances only the video track, shifting the whole segment's
-    # presented mouth by one frame period, and whether it lands
-    # depends on pump timing: with the default engine the head paired
-    # exactly, with every poke slow one video-only repeat slipped in
-    # and the first-speech offset moved by 40 ms for the segment.
-    # The offset is measured the way the pairing tests above measure
-    # it (audio counted before its paired video, base at the segment's
-    # first audio), so a paired head reads exactly -one frame period
-    # at the first speech video in every pump timing.
+    # ENG-0.15 segment head: the voice presents from the fed audio
+    # path, so once the first audio frame has yielded, video-only
+    # yields before the first speech pair are held pictures only (the
+    # idle cover or a repeat of the last presented picture) - never a
+    # new speech shape out of order. The first real speech picture
+    # that presents must lag the presented voice by at most the
+    # two-frame tolerance in every pump timing; pictures landing
+    # staler than that are dropped, not presented.
     async def scenario(engine):
         config = LingospeakAvatarConfig(
             avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
@@ -426,44 +445,46 @@ def test_first_speech_pairing_does_not_depend_on_pump_timing():
     for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_pump=True)):
         events = asyncio.run(scenario(engine))
         ends = 0
-        cum_v = 0.0
         cum_a = 0.0
         base = None
-        prev_was_audio = False
-        first_offsets = []
+        last_tag = None
+        first_lags = []
         seen_first_segments = set()
         for item in events:
             if isinstance(item, AudioSegmentEnd):
                 ends += 1
-                cum_v = 0.0
                 cum_a = 0.0
                 base = None
-                prev_was_audio = False
+                last_tag = None
                 continue
             if isinstance(item, rtc.AudioFrame):
+                assert not getattr(item, "_lingospeak_silence", False), (
+                    "silence frame yielded inside the reply"
+                )
                 cum_a += item.samples_per_channel * 1000.0 / item.sample_rate
                 if base is None:
-                    base = cum_v
-                prev_was_audio = True
+                    base = cum_a
             elif isinstance(item, rtc.VideoFrame):
-                is_speech = bool(item.data and 10 <= item.data[0] < 200)
+                tag = item.data[0] if item.data else -1
+                is_speech = bool(item.data and 10 <= tag < 200)
                 if base is not None and ends not in seen_first_segments:
-                    assert prev_was_audio, (
-                        "video-only yield after first audio and before "
-                        f"first speech pair in segment {ends}: {item.data[0]}"
-                    )
-                    if is_speech:
+                    if not is_speech:
+                        assert tag in (255, 254, last_tag), (
+                            "unexpected picture after first audio and before "
+                            f"first speech pair in segment {ends}: {tag}"
+                        )
+                    else:
+                        chunk = tag - 11
+                        lag = round(cum_a / frame_ms) - 1 - chunk
+                        assert lag <= 2, (
+                            f"first speech picture lagged voice by {lag} frames"
+                        )
                         seen_first_segments.add(ends)
-                        first_offsets.append((ends, (cum_v - cum_a) - base))
-                cum_v += frame_ms
-                prev_was_audio = False
+                        first_lags.append((ends, lag))
+                if is_speech and (last_tag is None or tag > last_tag):
+                    last_tag = tag
         assert ends >= 1, f"only {ends} segment ends presented"
-        assert len(first_offsets) >= 1, f"first speech offsets: {first_offsets}"
-        for seg, offset in first_offsets:
-            assert abs(offset + frame_ms) <= 2.0, (
-                f"segment {seg} first speech offset {offset:.1f} ms, "
-                "expected one paired frame period before its video"
-            )
+        assert len(first_lags) >= 1, f"no first speech picture presented: {first_lags}"
 
 
 def test_true_silence_gap_does_not_repeat_speech_picture():

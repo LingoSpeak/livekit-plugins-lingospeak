@@ -90,14 +90,16 @@ def test_int16_and_float64_arrays_and_a_second_segment() -> None:
             await gen.push_pcm(ints, 24000)
             await gen.flush_segment()
             videos, audios = await collect(gen, fake)
-            assert len(videos) == 5
+            assert len([v for v in videos if bytes(v.data)[0] != 255]) == 5
             assert sum(a.samples_per_channel for a in audios) == 9600
 
             doubles = array("d", tone_floats(24000, 0.2))
             await gen.push_pcm(doubles, 24000)
             await gen.flush_segment()
             videos, audios = await collect(gen, fake)
-            assert len(videos) == 5
+            # Held idle repeats may precede the first speech pair on a
+            # later segment; the speech pictures themselves are exact.
+            assert len([v for v in videos if bytes(v.data)[0] != 255]) == 5
             assert sum(a.samples_per_channel for a in audios) == 9600
             assert gen.stats["segments"] == 2
         finally:
