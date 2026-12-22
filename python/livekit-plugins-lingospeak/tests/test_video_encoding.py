@@ -1,9 +1,9 @@
 """Unit tests for the environment-driven avatar video encoding.
 
 Unset variables keep the standing publish behaviour (2.5 Mbps cap, the
-configured video fps or 30, no degradation preference); set variables
-override outright and invalid values raise instead of silently falling
-back to the defaults.
+configured video fps or 30, maintain-resolution degradation preference);
+set variables override outright and invalid values raise instead of
+silently falling back to the defaults.
 """
 
 from __future__ import annotations
@@ -31,7 +31,10 @@ def test_unset_defaults_match_standing_behaviour():
     encoding = _video_encoding_from_env(25.0)
     assert encoding.max_bitrate == 2_500_000
     assert encoding.max_framerate == 25.0
-    assert _video_degradation_preference_from_env() is None
+    assert (
+        _video_degradation_preference_from_env()
+        is rtc.DegradationPreference.MAINTAIN_RESOLUTION
+    )
 
 
 def test_unset_framerate_falls_back_to_30():

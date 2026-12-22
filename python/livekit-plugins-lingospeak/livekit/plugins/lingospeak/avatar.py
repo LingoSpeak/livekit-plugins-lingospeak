@@ -153,7 +153,16 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol, TypeAlias, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Literal,
+    Protocol,
+    TypeAlias,
+    cast,
+    overload,
+)
 
 from livekit import rtc
 from livekit.agents.voice.avatar import (
@@ -190,6 +199,7 @@ from ._resample import Resampler, float_to_int16_bytes, int16_to_float
 
 if TYPE_CHECKING:
     from livekit.agents.voice.agent_session import AgentSession
+    from livekit.rtc._proto.room_pb2 import _DegradationPreference
 
 log = logging.getLogger("livekit.plugins.lingospeak")
 
@@ -360,17 +370,22 @@ def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
     return rtc.VideoEncoding(max_bitrate=max_bitrate, max_framerate=max_framerate)
 
 
-def _video_degradation_preference_from_env() -> rtc.DegradationPreference | None:
-    """Avatar video degradation preference from the environment, or None.
+def _video_degradation_preference_from_env() -> rtc.DegradationPreference:
+    """Avatar video degradation preference from the environment.
 
-    None means the publish options carry no preference (the standing
-    behaviour); a set value is validated against the known names.
+    Unset keeps the standing behaviour: maintain resolution. Leaving
+    the field unset instead let the encoder's own default scale the
+    raster down under bandwidth pressure (512 to 384 locally), which
+    costs sharpness directly and lowers the spent bitrate with it;
+    maintain-resolution keeps the raster and lets adaptation land on
+    framerate and quantisation instead. A set value overrides the
+    default outright and is validated against the known names.
     """
     raw = (
         os.environ.get("LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE") or ""
     ).strip().lower()
     if not raw:
-        return None
+        return rtc.DegradationPreference.MAINTAIN_RESOLUTION
     try:
         return _VIDEO_DEGRADATION_PREFERENCES[raw]
     except KeyError:
@@ -3382,24 +3397,21 @@ class _CodecAvatarRunner(AvatarRunner):
             codec = rtc.VideoCodec.H264 if self._codec_name == "h264" else rtc.VideoCodec.VP8
             encoding = _video_encoding_from_env(self._options.video_fps)
             degradation_preference = _video_degradation_preference_from_env()
-            publish_kwargs = {}
-            if degradation_preference is not None:
-                publish_kwargs["degradation_preference"] = degradation_preference
             video_options = rtc.TrackPublishOptions(
                 source=rtc.TrackSource.SOURCE_CAMERA,
                 simulcast=False,
                 video_codec=codec,
                 video_encoding=encoding,
-                **publish_kwargs,
+                degradation_preference=cast(
+                    "_DegradationPreference.ValueType", degradation_preference
+                ),
             )
             log.info(
                 "avatar video encoding max_bitrate=%s max_framerate=%s "
                 "degradation_preference=%s",
                 encoding.max_bitrate,
                 encoding.max_framerate,
-                degradation_preference.name
-                if degradation_preference is not None
-                else "default",
+                degradation_preference.name,
             )
             self._video_publication = await self._room.local_participant.publish_track(
                 video_track, video_options
