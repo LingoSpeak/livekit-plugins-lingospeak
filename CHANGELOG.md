@@ -23,6 +23,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Failed interval reports now back off instead of retrying immediately,
+  and repeated failures log at most once per minute per call.
 - Fixed the missing helper binary message and a stall when closing
   the avatar iterator on Python 3.11.
 - Removed internal build details from shipped engine documentation
