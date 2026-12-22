@@ -20,6 +20,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Removed internal build details from shipped engine documentation
+  and hardened helper frame parsing.
 - Corrected the Node lockfile entry for `@jridgewell/trace-mapping`
   so `npm ci` resolves the pinned tree.
 - The Pipecat package now builds standalone from its sdist with its
