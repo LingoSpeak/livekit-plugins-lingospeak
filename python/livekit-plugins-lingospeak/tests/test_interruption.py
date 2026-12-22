@@ -264,11 +264,32 @@ def test_interrupt_does_not_preserve_tail_without_ends_reply_or_speech_tail() ->
     pure rest picture.
     """
 
-    async def wait_queued(gen, expected: int) -> None:
+    async def wait_queued(gen, total: int, presented: int) -> None:
+        # Pump-quiescence precondition: the generator is pull-driven
+        # and nothing consumes during this wait, so background pumps
+        # run until the accounted frame count (queued + pending +
+        # presented + dropped) stops growing. Queue depth alone is
+        # not stable across the segment-start frontier (11 fed chunks
+        # since the mouth-check pre-roll cut) and the
+        # newest-available stale sweep; quiescence is the stable
+        # precondition the interrupt assertions below rely on.
         deadline = time.monotonic() + 5
-        while len(gen._queue) + len(gen._pending) < expected:
+        last = -1
+        stable = 0
+        while stable < 3:
+            accounted = (
+                len(gen._queue)
+                + len(gen._pending)
+                + presented
+                + gen.stats["frames_dropped"]
+            )
             assert time.monotonic() < deadline
-            await asyncio.sleep(0.001)
+            if accounted == last:
+                stable += 1
+            else:
+                stable = 0
+                last = accounted
+            await asyncio.sleep(0.02)
 
     async def scenario(*, flush: bool, silence_frames: int) -> None:
         fake = FakeEngine()
@@ -287,7 +308,7 @@ def test_interrupt_does_not_preserve_tail_without_ends_reply_or_speech_tail() ->
                 item = await next_item(agen)
                 if isinstance(item, rtc.VideoFrame):
                     videos.append(item)
-            await wait_queued(gen, 10 + silence_frames - 3)
+            await wait_queued(gen, 10 + silence_frames, len(videos))
             assert gen.clear() == 120
             await wait_for_engine_interrupt(fake)
 
