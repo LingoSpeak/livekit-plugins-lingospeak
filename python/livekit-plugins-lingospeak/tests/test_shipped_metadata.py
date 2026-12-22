@@ -86,16 +86,8 @@ def test_shipped_readme_has_no_internal_or_stale_detail() -> None:
 
 
 # Generic build-recipe vocabulary that must not appear in shipped sources.
+# All terms apply to all shipped sources, including avatar.py.
 BANNED_SHIPPED_SOURCE_TERMS = ("rust", "cargo", "crates")
-
-# Temporary deferral: avatar.py still contains build-recipe wording in its
-# missing-helper error message. That wording is removed when the helper-error
-# scrub lands in the PUB-1.4 landing window; remove this entry then (the
-# PUB-1.4 reviewer checks that it is gone). Every other term still applies
-# to avatar.py, and every term applies to every other shipped source.
-DEFERRED_BANNED_TERMS: dict[str, frozenset[str]] = {
-    "avatar.py": frozenset({"cargo", "crates"}),
-}
 
 
 def test_shipped_python_sources_name_no_internal_technology() -> None:
@@ -109,8 +101,6 @@ def test_shipped_python_sources_name_no_internal_technology() -> None:
     for path in shipped:
         text = path.read_text(encoding="utf-8")
         for term in BANNED_SHIPPED_SOURCE_TERMS:
-            if term in DEFERRED_BANNED_TERMS.get(path.name, frozenset()):
-                continue
             assert not re.search(rf"\b{term}\b", text, re.IGNORECASE), (
                 f"{path.name} names an internal implementation"
             )

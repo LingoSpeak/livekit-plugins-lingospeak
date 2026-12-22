@@ -289,9 +289,11 @@ class _ArrayLikePcm(Protocol):
 
 
 # Accepted `push_pcm` sample buffers: see `LingospeakVideoGenerator.push_pcm`.
-PcmSamples: TypeAlias = (
-    bytes | bytearray | memoryview | array[int] | array[float] | _ArrayLikePcm
-)
+# Bare `array`, not `array[int]`/`array[float]`: `array.array` is not
+# subscriptable at runtime on Python 3.11, and this alias is a runtime
+# value (the `from __future__ import annotations` above only defers the
+# annotation uses, which are all annotation-only here).
+PcmSamples: TypeAlias = bytes | bytearray | memoryview | array | _ArrayLikePcm
 
 _AVATAR_STATE_CODES: dict[str, int] = {
     "idle": STATE_IDLE,
@@ -754,9 +756,7 @@ class LingospeakAvatarConfig:
             raise ValueError(
                 "no lingospeak-avatar-helper binary configured: set "
                 "LingospeakAvatarConfig.helper_binary, the LINGOSPEAK_HELPER_BIN "
-                "environment variable, or put the binary on PATH (build it from the "
-                "lingospeak-runtime repository: cargo build -p lingospeak-avatar "
-                "--bin lingospeak-avatar-helper --features onnx)"
+                "environment variable, or put the binary on PATH"
             )
         return Path(candidate)
 
