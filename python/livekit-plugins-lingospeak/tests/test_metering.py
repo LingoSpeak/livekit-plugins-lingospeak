@@ -4,12 +4,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 import warnings
 
 import pytest
 
 from livekit.plugins.lingospeak.version import __version__
 from livekit.plugins.lingospeak.metering import (
+    DEFAULT_REPORT_INTERVAL_S,
     HostedLease,
     HttpServiceReporter,
     IntervalAccumulator,
@@ -18,8 +20,10 @@ from livekit.plugins.lingospeak.metering import (
     MeterInterval,
     MeteringSession,
     NullReporter,
+    ReportOutcome,
     StopReason,
     path_digest,
+    retry_backoff_delay_s,
     sha256_digest,
 )
 
@@ -1272,7 +1276,10 @@ def test_metering_session_partition_expires_then_drain_resends_identical_envelop
         assert session.stats["reporter_dropped"] == 0
         messages = [record.getMessage() for record in caplog.records]
         assert any(
-            "reporter retains the interval" in message and "lease_id=lease-1" in message and "seq=1" in message
+            "hosted interval report failed" in message
+            and "lease_id=lease-1" in message
+            and "seq=1" in message
+            and "attempt=1" in message
             for message in messages
         )
         assert any(
@@ -1940,5 +1947,380 @@ def test_metering_session_queue_overflow_stops_guard_and_counts_drop():
         assert session.stats["intervals_emitted"] == 2
         assert session.stats["intervals_dropped"] == 1
         assert guard.stop_reason is StopReason.STOPPED
+
+    asyncio.run(scenario())
+
+
+def test_retry_backoff_delay_sequence_and_jitter_bounds():
+    assert [retry_backoff_delay_s(failures, 1.0) for failures in range(10)] == [
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        4.0,
+        8.0,
+        16.0,
+        30.0,
+        30.0,
+        30.0,
+    ]
+    for failures in range(12):
+        low = retry_backoff_delay_s(failures, 0.75)
+        mid = retry_backoff_delay_s(failures, 1.0)
+        high = retry_backoff_delay_s(failures, 1.25)
+        assert 0.0 < low <= mid <= high <= 30.0
+    assert retry_backoff_delay_s(0, 0.75) == pytest.approx(0.1875)
+    assert retry_backoff_delay_s(0, 1.25) == pytest.approx(0.3125)
+    assert retry_backoff_delay_s(1000, 1.25) == 30.0
+
+
+def test_report_cadence_default_unchanged_and_15s_path_is_exact():
+    from livekit.plugins.lingospeak.avatar import LingospeakAvatarConfig
+
+    clock = FakeClock()
+    guard = LeaseGuard(make_lease(), enabled=True, clock=clock.monotonic, wall=clock.wall_time)
+    accumulator = IntervalAccumulator(
+        guard, clock=clock.monotonic, wall=clock.wall_time, emit=lambda interval: None
+    )
+    assert DEFAULT_REPORT_INTERVAL_S == 5.0
+    assert accumulator.report_interval_s == 5.0
+    session = MeteringSession(
+        guard, NullReporter(), clock=clock.monotonic, wall=clock.wall_time
+    )
+    assert session.accumulator.report_interval_s == 5.0
+    assert LingospeakAvatarConfig().meter_report_interval_s == 5.0
+
+    advancing_clock = FakeClock()
+    advancing_guard = LeaseGuard(
+        make_lease(stop_after_ms=600000),
+        enabled=True,
+        clock=advancing_clock.monotonic,
+        wall=advancing_clock.wall_time,
+    )
+    emitted: list[MeterInterval] = []
+    slow = IntervalAccumulator(
+        advancing_guard,
+        frame_s=1.0,
+        report_interval_s=15.0,
+        clock=advancing_clock.monotonic,
+        wall=advancing_clock.wall_time,
+        emit=emitted.append,
+    )
+    for _ in range(14):
+        advancing_clock.advance_mono(1.0)
+        assert slow.record_frame(speech=True, idle=False) is True
+    assert emitted == []
+    advancing_clock.advance_mono(1.0)
+    assert slow.record_frame(speech=True, idle=False) is True
+    assert len(emitted) == 1
+    assert emitted[0].seq == 1
+    assert emitted[0].served_ms == 15000
+    assert emitted[0].speaking_ms == 15000
+    assert emitted[0].final is False
+    for _ in range(7):
+        advancing_clock.advance_mono(1.0)
+        assert slow.record_frame(speech=False, idle=True) is True
+    assert len(emitted) == 1
+    final = slow.flush(final=True)
+    assert final is not None
+    assert final.seq == emitted[0].seq + 1
+    assert final.served_ms == 7000
+    assert final.speaking_ms == 0
+    assert final.final is True
+    assert emitted[0].served_ms + final.served_ms == 22000
+
+
+class _ScriptedSessionReporter:
+    def __init__(self, report_outcomes, drain_outcome=None, raise_error=None):
+        self._report_outcomes = list(report_outcomes)
+        self._drain_outcome = drain_outcome
+        self._raise_error = raise_error
+        self.report_calls = 0
+        self.drain_calls = 0
+        self.retained: list[MeterInterval] = []
+
+    @property
+    def pending_count(self) -> int:
+        return len(self.retained)
+
+    async def report(self, interval):
+        self.report_calls += 1
+        if self._raise_error is not None:
+            self.retained.append(interval)
+            raise self._raise_error
+        outcome = self._report_outcomes.pop(0)
+        if outcome.status == "retry":
+            self.retained.append(interval)
+        elif outcome.status == "ack" and self.retained:
+            self.retained = [item for item in self.retained if item is not interval]
+        return outcome
+
+    async def drain(self):
+        self.drain_calls += 1
+        outcome = self._drain_outcome or ReportOutcome(status="retry", http_status=503)
+        if outcome.status == "ack":
+            self.retained.clear()
+        elif outcome.status == "stop":
+            self.retained.clear()
+        return outcome
+
+
+def _make_backoff_session(reporter, clock, **overrides):
+    guard = LeaseGuard(
+        make_lease(stop_after_ms=600000),
+        enabled=True,
+        clock=clock.monotonic,
+        wall=clock.wall_time,
+    )
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(float(delay))
+
+    kwargs = {
+        "clock": clock.monotonic,
+        "wall": clock.wall_time,
+        "poll_s": 0.01,
+        "renew_before_s": 0.0,
+        "drain_timeout_s": 0.5,
+        "retry_sleep": fake_sleep,
+        "retry_jitter": lambda: 1.0,
+    }
+    kwargs.update(overrides)
+    session = MeteringSession(guard, reporter, **kwargs)
+    return guard, session, delays
+
+
+def test_reporter_loop_backoff_doubles_resets_on_ack_and_stops_on_final(caplog):
+    caplog.set_level(logging.WARNING)
+
+    async def scenario() -> None:
+        clock = FakeClock()
+        reporter = _ScriptedSessionReporter(
+            [
+                ReportOutcome(status="retry", http_status=500),
+                ReportOutcome(status="retry", http_status=502),
+                ReportOutcome(status="retry", http_status=503),
+                ReportOutcome(status="ack"),
+                ReportOutcome(status="retry", http_status=500),
+                ReportOutcome(status="stop", reason=StopReason.STOPPED.value),
+                ReportOutcome(status="ack"),
+            ]
+        )
+        guard, session, delays = _make_backoff_session(reporter, clock)
+        await session.start()
+        try:
+            for seq in range(1, 8):
+                session._enqueue(make_interval(seq=seq))
+            await wait_until(lambda: guard.stop_reason is StopReason.STOPPED and reporter.report_calls == 6)
+            assert delays == [0.25, 0.5, 1.0, 0.25]
+            assert reporter.report_calls == 6
+            await asyncio.sleep(0.05)
+            assert reporter.report_calls == 6
+            assert reporter.drain_calls == 4
+        finally:
+            await session.aclose(final=False)
+
+    asyncio.run(scenario())
+
+
+def test_failed_report_log_is_throttled_per_minute_with_status_and_attempt(caplog):
+    caplog.set_level(logging.WARNING)
+
+    async def scenario() -> None:
+        clock = FakeClock()
+        reporter = _ScriptedSessionReporter(
+            [ReportOutcome(status="retry", http_status=503)] * 4
+        )
+        guard, session, delays = _make_backoff_session(reporter, clock)
+        await session.start()
+        try:
+            for seq in range(1, 4):
+                session._enqueue(make_interval(seq=seq))
+            await wait_until(lambda: reporter.report_calls == 3 and len(delays) == 3)
+            failure_lines = [
+                record.getMessage()
+                for record in caplog.records
+                if "hosted interval report failed" in record.getMessage()
+            ]
+            assert len(failure_lines) == 1
+            assert "lease_id=lease-1" in failure_lines[0]
+            assert "seq=1" in failure_lines[0]
+            assert "http_status=503" in failure_lines[0]
+            assert "attempt=1" in failure_lines[0]
+            assert "suppressed=0" in failure_lines[0]
+
+            clock.advance(61.0)
+            session._enqueue(make_interval(seq=4))
+            await wait_until(lambda: len(delays) == 4)
+            failure_lines = [
+                record.getMessage()
+                for record in caplog.records
+                if "hosted interval report failed" in record.getMessage()
+            ]
+            assert len(failure_lines) == 2
+            assert "seq=4" in failure_lines[1]
+            assert "http_status=503" in failure_lines[1]
+            assert "attempt=4" in failure_lines[1]
+            assert "suppressed=2" in failure_lines[1]
+        finally:
+            reporter._report_outcomes.clear()
+            await session.aclose(final=False)
+
+    asyncio.run(scenario())
+
+
+def test_failed_report_log_names_transport_exception_when_no_http_status(caplog):
+    caplog.set_level(logging.WARNING)
+
+    async def scenario() -> None:
+        clock = FakeClock()
+        reporter = _ScriptedSessionReporter([], raise_error=OSError("partition"))
+        guard, session, delays = _make_backoff_session(reporter, clock)
+        await session.start()
+        try:
+            session._enqueue(make_interval(seq=1))
+            await wait_until(lambda: len(delays) == 1)
+            failure_lines = [
+                record.getMessage()
+                for record in caplog.records
+                if "hosted interval report failed" in record.getMessage()
+            ]
+            assert len(failure_lines) == 1
+            assert "http_status=OSError" in failure_lines[0]
+            assert "attempt=1" in failure_lines[0]
+        finally:
+            await session.aclose(final=False)
+
+    asyncio.run(scenario())
+
+
+def test_http_retry_outcome_carries_last_http_status():
+    async def scenario() -> None:
+        transport = FakeTransport()
+        transport.script = [(500, b"down"), (503, b"down")]
+        reporter = HttpServiceReporter(
+            "https://api.test",
+            "token",
+            max_attempts=2,
+            transport=transport,
+            sleep=FakeSleep(),
+        )
+        outcome = await reporter.report(make_interval(seq=1))
+        assert outcome.status == "retry"
+        assert outcome.http_status == 503
+        assert reporter.pending_count == 1
+
+        raising_transport = FakeTransport(handler=lambda *args: (_ for _ in ()).throw(OSError("down")))
+        raising_reporter = HttpServiceReporter(
+            "https://api.test",
+            "token",
+            max_attempts=1,
+            transport=raising_transport,
+            sleep=FakeSleep(),
+        )
+        raising_outcome = await raising_reporter.report(make_interval(seq=2))
+        assert raising_outcome.status == "retry"
+        assert raising_outcome.http_status is None
+        assert raising_reporter.pending_count == 1
+
+    asyncio.run(scenario())
+
+
+def test_session_retains_failed_intervals_and_drain_sends_each_once_in_order():
+    async def scenario() -> None:
+        clock = FakeClock()
+        state = {"up": False}
+
+        def handler(method, url, headers, body):
+            if state["up"]:
+                return 200, b"{}"
+            return 500, b"down"
+
+        transport = FakeTransport(handler=handler)
+        reporter = HttpServiceReporter(
+            "https://api.test",
+            "token",
+            max_attempts=1,
+            transport=transport,
+            sleep=FakeSleep(),
+        )
+        guard = LeaseGuard(
+            make_lease(stop_after_ms=600000),
+            enabled=True,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+        )
+        delays: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            delays.append(float(delay))
+
+        session = MeteringSession(
+            guard,
+            reporter,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            poll_s=0.01,
+            renew_before_s=0.0,
+            drain_timeout_s=2.0,
+            retry_sleep=fake_sleep,
+            retry_jitter=lambda: 1.0,
+        )
+        await session.start()
+        try:
+            session._enqueue(make_interval(seq=1))
+            session._enqueue(make_interval(seq=2))
+            await wait_until(lambda: reporter.pending_count == 2 and len(delays) >= 2)
+            assert delays[:2] == [0.25, 0.5]
+            state["up"] = True
+            await session.aclose(final=False)
+        finally:
+            await session.aclose(final=False)
+        assert reporter.pending_count == 0
+        successful = transport.successful_interval_bodies()
+        assert [json.loads(body.decode("utf-8"))["seq"] for body in successful] == [1, 2]
+        seq1_bodies = {
+            call[3]
+            for call in transport.interval_calls()
+            if json.loads(call[3].decode("utf-8"))["seq"] == 1
+        }
+        assert len(seq1_bodies) == 1
+
+    asyncio.run(scenario())
+
+
+def test_aclose_drains_immediately_during_retry_backoff_sleep():
+    async def scenario() -> None:
+        clock = FakeClock()
+        reporter = _ScriptedSessionReporter(
+            [ReportOutcome(status="retry", http_status=500)],
+            drain_outcome=ReportOutcome(status="ack"),
+        )
+        # The drain outcome is consulted only after the backoff; aclose
+        # must drain on its own while the backoff sleep is still pending.
+        entered = asyncio.Event()
+        sleep_completed = False
+
+        async def blocking_sleep(delay: float) -> None:
+            nonlocal sleep_completed
+            entered.set()
+            await asyncio.sleep(30.0)
+            sleep_completed = True
+
+        guard, session, _delays = _make_backoff_session(
+            reporter, clock, retry_sleep=blocking_sleep, drain_timeout_s=2.0
+        )
+        await session.start()
+        session._enqueue(make_interval(seq=1))
+        await wait_until(lambda: entered.is_set() and reporter.report_calls == 1)
+        started = time.monotonic()
+        await asyncio.wait_for(session.aclose(final=False), timeout=5.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0
+        assert reporter.drain_calls >= 1
+        assert reporter.pending_count == 0
+        assert session.pending_count == 0
+        assert sleep_completed is False
 
     asyncio.run(scenario())
