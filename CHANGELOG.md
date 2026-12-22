@@ -7,6 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Added the offline quality gate step to the local check, using the
+  generation 2 corpus.
+
 ### Changed
 
 - Prepared the tree for public export with contributor, security,
