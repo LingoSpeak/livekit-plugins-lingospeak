@@ -1984,6 +1984,60 @@ def test_empty_pump_mid_segment_holds_idle_frames_before_speech() -> None:
     asyncio.run(scenario())
 
 
+def test_late_batch_newest_speech_picture_presents_not_idle() -> None:
+    """A whole draw batch landing after its voice time must not sweep to idle.
+
+    Twelve voice chunks present while the pump is gated, so every picture
+    in the released batch compares stale against the voice clock. The
+    stale sweep may skip ahead within the batch, but the newest queued
+    speech picture still presents (late mouth), instead of the whole
+    batch being dropped and idle fallback filling the reply
+    (ENG-0.15 mouth-check: 98% idle in speech on dev).
+    """
+
+    async def scenario() -> None:
+        fake = GatedPumpEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        received: list = []
+        consumer = None
+
+        async def consume() -> None:
+            async for item in agen:
+                received.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    break
+
+        try:
+            for frame in tone_frames(24000, 0.48):
+                await gen.push_audio(frame)
+            consumer = asyncio.create_task(consume())
+            deadline = time.monotonic() + 5
+            while (
+                gen.stats["audio_frames_yielded"] < 12
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert gen.stats["audio_frames_yielded"] >= 12
+            fake.released = True
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await asyncio.wait_for(consumer, timeout=5)
+            consumer = None
+            videos = [i for i in received if isinstance(i, rtc.VideoFrame)]
+            speech_tags = [bytes(v.data)[0] for v in videos if bytes(v.data)[0] != 255]
+            # Earlier batch pictures skip to the newest queued (catch-up),
+            # and the newest itself presents despite comparing stale.
+            assert speech_tags[-1] == 11
+            assert gen.stats["frames_dropped"] >= 1
+        finally:
+            await gen.aclose()
+            if consumer is not None:
+                await asyncio.gather(consumer, return_exceptions=True)
+            await aclose_quietly(agen)
+
+    asyncio.run(scenario())
+
+
 def test_flush_after_ends_reply_yield_ends_the_segment() -> None:
     async def scenario() -> None:
         fake = EndsReplyEngine()

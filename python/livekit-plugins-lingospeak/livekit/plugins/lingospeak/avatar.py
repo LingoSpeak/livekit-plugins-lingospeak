@@ -232,13 +232,17 @@ FEED_CREDIT_FRAMES = 25
 # one pump batch draws at most HEADROOM - ENGINE_LOOKAHEAD_FRAMES
 # pictures (~4) and never occupies the executor for seconds.
 HELPER_FEED_HEADROOM = 6
-# Draw-ahead buffer, in frames (~300 ms at 25 fps): drawn pictures are
+# Draw-ahead buffer, in frames (~240 ms at 25 fps): drawn pictures are
 # built up to this level before a reply's first word, and a background
 # poke refills toward it in batches while the reply presents. Audio is
 # the master clock and never waits on this buffer (see the audio-out
 # path in `_generate_loop`); the buffer only keeps the mouth from
-# falling behind when a draw stalls.
-PRE_ROLL_FRAMES = 8
+# falling behind when a draw stalls. Six frames bounds the first-word
+# wait to the feed frontier below (11 chunks, 440 ms worst case when
+# audio arrives in real time; with audio already buffered the first
+# yield waits only for these six draws, ~160 ms at a 27 ms draw) while
+# still covering a one-batch draw stall at reply start.
+PRE_ROLL_FRAMES = 6
 # A drawn picture more than this many frame periods behind the yielded
 # audio is dropped instead of presented (80 ms at 25 fps), so the mouth
 # catches up to the voice after a stall instead of trailing permanently;
@@ -2489,7 +2493,14 @@ class LingospeakVideoGenerator(
             # Drop already-stale speech pictures in one pass, without
             # burning a pace slot per frame: the voice has moved past
             # them by more than the lag tolerance, so presenting them
-            # would only trail the mouth behind the voice.
+            # would only trail the mouth behind the voice. A late
+            # picture is skipped ONLY when a newer speech picture is
+            # already queued behind it: when the head is the newest
+            # speech picture available (a draw burst lands whole after
+            # its voice time), presenting it late keeps the mouth on
+            # speech while later draws catch up; sweeping it too hands
+            # the slot to idle fallback and loses the mouth for the
+            # whole burst (ENG-0.15 mouth-check: 98% idle in speech).
             while self._queue:
                 stale = self._queue[0]
                 stale_chunk = getattr(stale, "_lingospeak_chunk", None)
@@ -2501,6 +2512,14 @@ class LingospeakVideoGenerator(
                     and stale_chunk is not None
                     and stale_chunk
                     < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
+                ):
+                    break
+                if not any(
+                    not queued.idle
+                    and (queued_chunk := getattr(queued, "_lingospeak_chunk", None))
+                    is not None
+                    and queued_chunk > stale_chunk
+                    for queued in self._queue
                 ):
                     break
                 self._queue.popleft()
@@ -2685,11 +2704,23 @@ class LingospeakVideoGenerator(
                         self.stats["audio_samples_yielded"] += audio.samples_per_channel
                         if self._tap is not None:
                             self._tap.audio(audio, segment_seq=segment.seq)
+                # Drop a late picture only when a newer speech picture
+                # is already queued to take its place (same rule as the
+                # head sweep above): the newest available picture
+                # presents even when late, so a draw burst never hands
+                # the mouth to idle fallback.
                 _late_drop = (
                     not frame.idle
                     and chunk_index is not None
                     and chunk_index
                     < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
+                    and any(
+                        not queued.idle
+                        and (queued_chunk := getattr(queued, "_lingospeak_chunk", None))
+                        is not None
+                        and queued_chunk > chunk_index
+                        for queued in (*self._queue, *self._pending)
+                    )
                 )
                 if audio is not None or not _late_drop:
                     await self._pace()
