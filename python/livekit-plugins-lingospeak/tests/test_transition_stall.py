@@ -12,10 +12,12 @@ import asyncio
 import math
 import time
 from array import array
+from types import SimpleNamespace
 
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 from livekit.plugins.lingospeak._engine import EngineFrame
+from livekit.plugins.lingospeak import avatar as avatar_module
 from livekit.plugins.lingospeak.avatar import (
     LingospeakAvatarConfig,
     LingospeakVideoGenerator,
@@ -47,7 +49,12 @@ class SlowTransitionEngine:
     """Helper-shaped fake: slow first draws of a reply, slow first closing poke."""
 
     def __init__(
-        self, *, slow_mid: bool = False, slow_idle: bool = False, slow_pump: bool = False
+        self,
+        *,
+        slow_mid: bool = False,
+        slow_idle: bool = False,
+        slow_pump: bool = False,
+        instant: bool = False,
     ):
         # slow_mid draws stay slow after the first frames of the reply
         # have presented (segment started), the mid-segment poke shape.
@@ -58,6 +65,8 @@ class SlowTransitionEngine:
         self._slow_mid = slow_mid
         self._slow_idle = slow_idle
         self._slow_pump = slow_pump
+        # In-time helper (strict fake-clock tests): no draw sleeps at all.
+        self._instant = instant
         self.helper_version = "0.2.42"
         self.broken = False
         self._fed = 0
@@ -94,10 +103,10 @@ class SlowTransitionEngine:
         return self._fed >= self._drawn + LOOKAHEAD
 
     def pump_frames(self, presented=None):
-        if self._slow_pump:
+        if self._slow_pump and not self._instant:
             time.sleep(2 * SLOW_DRAW)
         if self._closing:
-            if self._slow_closing_pending:
+            if self._slow_closing_pending and not self._instant:
                 self._slow_closing_pending = False
                 time.sleep(2 * SLOW_DRAW)
             return [self._closing.pop(0)]
@@ -105,10 +114,12 @@ class SlowTransitionEngine:
         while not frames:
             if not self._drawable():
                 break
-            slow = self._reply_index == 0 and (
-                self._drawn < PLAYOUT or self._slow_mid
+            slow = (
+                not self._instant
+                and self._reply_index == 0
+                and (self._drawn < PLAYOUT or self._slow_mid)
             )
-            time.sleep(SLOW_DRAW if slow else 0.005)
+            time.sleep(0.0 if self._instant else (SLOW_DRAW if slow else 0.005))
             index = self._drawn
             self._drawn += 1
             ends = self._flushed and index == self._fed - 1
@@ -129,7 +140,7 @@ class SlowTransitionEngine:
         return frames
 
     def idle_frame(self, presented=None):
-        if self._slow_idle:
+        if self._slow_idle and not self._instant:
             time.sleep(2 * SLOW_DRAW)
         return _frame(254, idle=True)
 
@@ -494,6 +505,157 @@ def test_first_speech_pairing_does_not_depend_on_pump_timing():
                 f"segment {seg} first speech offset {offset:.1f} ms, "
                 "expected one paired frame period before its video"
             )
+
+
+class _VirtualClock:
+    """Deterministic monotonic clock for the strict cadence tests.
+
+    The generator's pacing reads ``time.monotonic`` in the avatar
+    module; the driver advances this clock one frame period per
+    presented item, so pacing never sleeps in real time and every
+    scheduling decision is replayable. The loose one-frame drift
+    bounds in the real-clock tests above (pairing drift, tail pairing,
+    first-speech offset) stay loose there only — with a fake clock
+    and an in-time helper the strict form holds exactly: zero held
+    pictures during speech and zero drift beyond the fixed pairing
+    offset.
+    """
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+async def _drive_fake_clock(gen, clock, max_items: int = 1000) -> list:
+    """Presents one reply item by item on the virtual clock.
+
+    The reply is pushed and flushed before driving. Between items the
+    virtual clock advances one frame period and any background poke
+    gets its turns to land, so an in-time helper's frames are queued
+    before the next presentation step (no cover repeats).
+    """
+    events = []
+    agen = gen.__aiter__()
+    try:
+        for _ in range(max_items):
+            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            events.append(item)
+            if isinstance(item, AudioSegmentEnd):
+                break
+            clock.now += 1.0 / 25.0
+            # Settle until the next presentation step cannot find an
+            # empty queue: no background poke running AND (frames are
+            # queued or a reader batch is ready to drain). The reader
+            # thread is not a poke task, so poke-running alone misses
+            # its latency; waiting on batch-readiness absorbs reader
+            # scheduling jitter (no cover-repeat waits, hence no held
+            # pictures, at any host load). Bounded spins: the reader
+            # only needs loop yields to run.
+            for _spin in range(20000):
+                if not gen._background_poke_running() and (
+                    gen._queue or gen._pending or gen._reader_queue.qsize()
+                ):
+                    break
+                await asyncio.sleep(0)
+        else:
+            raise AssertionError(f"segment never ended within {max_items} items")
+    finally:
+        await gen.aclose()
+    return events
+
+
+def _strict_pairing_asserts(events) -> None:
+    """Zero-held / zero-drift form of the real-clock pairing bounds."""
+    frame_ms = 1000.0 / 25.0
+    cum_v = 0.0
+    cum_a = 0.0
+    base = None
+    prev_tag = None
+    holds = 0
+    worst = 0.0
+    first_offset = None
+    speech_videos = 0
+    for item in events:
+        if isinstance(item, AudioSegmentEnd):
+            break
+        if isinstance(item, rtc.AudioFrame):
+            cum_a += item.samples_per_channel * 1000.0 / item.sample_rate
+            if base is None:
+                base = cum_v
+        elif isinstance(item, rtc.VideoFrame):
+            tag = item.data[0] if item.data else -1
+            is_speech = 10 <= tag < 200
+            if base is not None:
+                # After the segment's first audio: a repeated speech
+                # picture or an idle-fallback frame is a held picture.
+                if tag == 255 or (is_speech and prev_tag == tag):
+                    holds += 1
+                if is_speech:
+                    speech_videos += 1
+                    offset = (cum_v - cum_a) - base
+                    if first_offset is None:
+                        first_offset = offset
+                    worst = max(worst, abs(offset))
+            if is_speech or tag == 255:
+                prev_tag = tag
+            cum_v += frame_ms
+    assert base is not None, "no audio yielded"
+    assert speech_videos >= 10, f"only {speech_videos} speech videos presented"
+    assert holds == 0, f"{holds} held pictures during speech (strict fake clock)"
+    # Fixed pairing offset is one frame period behind the audio base
+    # (the real-clock bound allows worst <= frame_ms for it); the
+    # strict form pins every speech video to that offset within the
+    # resampler's one-sample priming slip — any cadence slip moves a
+    # video a whole frame period (40 ms) away and fails here.
+    assert -frame_ms <= first_offset < -frame_ms + 1.0, (
+        f"first speech offset {first_offset} ms"
+    )
+    assert frame_ms - 1.0 < worst <= frame_ms, (
+        f"speech pairing drifted: worst {worst:.0f} ms"
+    )
+
+
+async def _fake_clock_events(monkeypatch, engine) -> list:
+    clock = _VirtualClock()
+    monkeypatch.setattr(
+        avatar_module,
+        "time",
+        SimpleNamespace(monotonic=clock.monotonic, time=time.time, sleep=time.sleep),
+    )
+    config = LingospeakAvatarConfig(
+        avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+    )
+    gen = LingospeakVideoGenerator(config, engine=engine)
+    await gen.push_pcm(_tone(1.0), RATE)
+    await gen.flush_segment()
+    return await _drive_fake_clock(gen, clock)
+
+
+def test_in_time_helper_fake_clock_zero_held_pictures(monkeypatch):
+    """Strict twin of test_slow_draws_do_not_shift_speech_pairing.
+
+    Same pairing invariant (and the first-speech offset bound of
+    test_first_speech_pairing_does_not_depend_on_pump_timing), fake
+    clock, in-time helper: the loose bounds tighten to exactly the
+    fixed pairing offset with zero held pictures.
+    """
+    events = asyncio.run(
+        _fake_clock_events(monkeypatch, SlowTransitionEngine(instant=True))
+    )
+    _strict_pairing_asserts(events)
+
+
+def test_in_time_helper_fake_clock_zero_held_pictures_tail(monkeypatch):
+    """Strict twin of test_slow_tail_pump_does_not_shift_speech_pairing:
+    in-time pump under the fake clock, same exact pairing."""
+    events = asyncio.run(
+        _fake_clock_events(
+            monkeypatch, SlowTransitionEngine(slow_pump=True, instant=True)
+        )
+    )
+    _strict_pairing_asserts(events)
 
 
 def test_true_silence_gap_does_not_repeat_speech_picture():
