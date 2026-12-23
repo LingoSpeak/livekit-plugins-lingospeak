@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The standalone avatar worker now publishes served-by participant
+  attributes after joining the room: the package version, the helper
+  digest hashed from the resolved helper binary at startup, and the
+  serving image digest when the deployment supplies it through the
+  environment. An image digest that was not supplied is left unset.
 - Added public compatibility checks covering the supported Python
   and Node versions, the Pipecat package, package metadata, and the
   open-source LiveKit server.
