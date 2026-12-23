@@ -140,6 +140,8 @@ this package hardcodes a path or a credential, and no token value is ever logged
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import logging
 import math
@@ -179,6 +181,7 @@ from ._engine import (
     _parse_version_tuple,
 )
 from ._frame_tap import FrameTap, frame_tap_dir_from_env
+from .version import __version__
 from .metering import (
     DEFAULT_CALLER_DISCONNECT_GRACE_S,
     DEFAULT_CALLER_GONE_END_S,
@@ -490,6 +493,62 @@ async def _connect_worker_room(
         await room.connect(url, token)
     else:
         await room.connect(url, token, options=options)
+
+
+# Environment name carrying the serving container image digest into
+# the worker process. The supervisor/launcher sets it at roll time
+# from the deployment contract; it is never derived or invented here,
+# and when it is absent the attribute is simply not published.
+IMAGE_DIGEST_ENV_VAR = "LINGOSPEAK_IMAGE_DIGEST"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _served_by_attributes(config: LingospeakAvatarConfig) -> dict[str, str]:
+    """Participant attributes identifying the build serving this worker.
+
+    The keys are the flat served-by names the quality gate reads back:
+    `plugin_version` from this package, `helper_sha256` hashed from the
+    resolved helper binary at startup, and `image_digest` from the
+    `LINGOSPEAK_IMAGE_DIGEST` environment name when the deployment
+    supplied one. A value that cannot be known is omitted, never
+    invented, so a reader can refuse the call by the missing name.
+    """
+    attributes: dict[str, str] = {"plugin_version": __version__}
+    try:
+        helper = config.resolved_helper()
+    except ValueError:
+        helper = None
+    if helper is not None:
+        try:
+            attributes["helper_sha256"] = _sha256_file(helper)
+        except OSError:
+            log.warning("served-by: helper binary %s could not be hashed", helper)
+    image_digest = os.environ.get(IMAGE_DIGEST_ENV_VAR, "").strip()
+    if image_digest:
+        attributes["image_digest"] = image_digest
+    return attributes
+
+
+async def _publish_served_by_attributes(room, config: LingospeakAvatarConfig) -> None:
+    """Publishes the served-by attributes on the worker participant.
+
+    Rooms/participants without an attribute setter (older test fakes)
+    keep working unchanged; the attributes simply stay unpublished.
+    """
+    setter = getattr(getattr(room, "local_participant", None), "set_attributes", None)
+    if not callable(setter):
+        return
+    attributes = await asyncio.to_thread(_served_by_attributes, config)
+    result = setter(attributes)
+    if inspect.isawaitable(result):
+        await result
 
 
 def _start_generator_creation(
@@ -4892,6 +4951,7 @@ class AvatarWorker(
         )
         try:
             await _connect_worker_room(room, resolved_url, resolved_token, self._config)
+            await _publish_served_by_attributes(room, self._config)
             if generator_task is not None:
                 created_generator = await generator_task
                 self._runner, self._receiver, self._generator = _make_runner(
