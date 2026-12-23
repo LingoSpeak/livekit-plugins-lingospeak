@@ -2610,7 +2610,8 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                         segment.idle_after_reply_end,
                     )
-                self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
+                if not getattr(frame, "hold", False):
+                    self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
                 if frame.idle or not frame.is_speech:
                     self._cached_idle_frame = (frame.bgra, frame.width, frame.height)
                     self._cached_idle_time = time.monotonic()
@@ -2743,12 +2744,23 @@ class LingospeakVideoGenerator(
                 self._note_yielded(frame)
                 self._last_yielded_chunk = chunk_index
                 self._log_frame_yield(self._yield_kind(frame), frame)
-                video_frame = self._to_video_frame(frame)
-                if self._tap is not None:
-                    self._tap.video(
-                        video_frame, idle=bool(frame.idle), segment_seq=segment.seq
+                if getattr(frame, "hold", False):
+                    # RC2 hold: no picture was drawn for this slot; repeat
+                    # the last presented one (this slot's voice already
+                    # presented above). With no picture to hold yet the
+                    # slot presents audio only.
+                    cached = self._cover_source()
+                    video_frame = (
+                        self._repeat_frame(cached) if cached is not None else None
                     )
-                yield video_frame
+                else:
+                    video_frame = self._to_video_frame(frame)
+                if video_frame is not None:
+                    if self._tap is not None:
+                        self._tap.video(
+                            video_frame, idle=bool(frame.idle), segment_seq=segment.seq
+                        )
+                    yield video_frame
                 if frame.ends_reply:
                     segment.ends_reply_yielded = True
                     if segment.flushed:
