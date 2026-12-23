@@ -23,6 +23,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Hosted speech metering now stops counting while the caller is
+  disconnected, with a 5 second grace after a drop and the call
+  ending after 60 seconds without a caller.
 - Failed interval reports now back off instead of retrying immediately,
   and repeated failures log at most once per minute per call.
 - Fixed the missing helper binary message and a stall when closing
