@@ -267,6 +267,10 @@ def test_interrupt_does_not_preserve_tail_without_ends_reply_or_speech_tail() ->
     async def wait_queued(gen, expected: int) -> None:
         deadline = time.monotonic() + 5
         while len(gen._queue) + len(gen._pending) < expected:
+            # The reader thread lands batches in its own queue; the
+            # generator loop drains them (a suspended iterator does not
+            # advance), so poll through the drain like the loop top does.
+            gen._drain_reader_queue()
             assert time.monotonic() < deadline
             await asyncio.sleep(0.001)
 
@@ -342,6 +346,7 @@ def test_interrupt_after_flush_defers_tail_frames_beyond_drain_cap_in_order() ->
                     videos.append(item)
             deadline = time.monotonic() + 5
             while len(gen._queue) + len(gen._pending) < 14:
+                gen._drain_reader_queue()
                 assert time.monotonic() < deadline
                 await asyncio.sleep(0.001)
             assert gen.clear() == 120
@@ -492,8 +497,8 @@ def test_queued_frames_yield_while_a_topup_poke_is_blocked() -> None:
             # The segment end arrived while the poke was still blocked:
             # it was never released, and its task is still in flight.
             assert not fake.release.is_set()
-            topup = gen._topup_task
-            assert topup is not None and not topup.done()
+            reader = gen._reader_thread
+            assert reader is not None and reader.is_alive()
             videos = [
                 item
                 for item in items
@@ -626,17 +631,22 @@ def test_abandoned_agen_close_does_not_cancel_an_inflight_topup_poke() -> None:
             fake.feed(array("f", [0.3] * 1280), 16000)
             fake.hold_from_call = 2
             gen._start_topup_poke()
-            task = gen._topup_task
-            assert task is not None
+            reader = gen._reader_thread
+            assert reader is not None
             deadline = time.monotonic() + 5
             while not fake.entered.is_set():
                 assert time.monotonic() < deadline
                 await asyncio.sleep(0.001)
             await agen.aclose()
-            assert not task.done()
+            assert reader.is_alive()
             fake.release.set()
-            await asyncio.wait_for(task, timeout=5)
-            assert [bytes(frame.bgra)[0] for frame in gen._queue] == [0, 1, 2, 3]
+            deadline = time.monotonic() + 5
+            while True:
+                gen._drain_reader_queue()
+                if [bytes(frame.bgra)[0] for frame in gen._queue] == [0, 1, 2, 3]:
+                    break
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
         finally:
             fake.release.set()
             await gen.aclose()
@@ -720,5 +730,264 @@ def test_session_and_worker_forward_events_and_delegate_clear() -> None:
                 await gen.aclose()
                 if isinstance(target, AvatarWorker):
                     await target.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_cut_while_writing_drops_stale_writer_feeds() -> None:
+    """A cut landing while the writer is mid-feed drops queued stale feeds.
+
+    The first feed blocks inside the fake engine on the writer thread;
+    the second chunk queues behind it on the writer. `clear_buffer`
+    then interrupts: the queued chunk must never reach the engine
+    (epoch check at writer execution), and the interrupt itself runs
+    after the blocked feed, FIFO.
+    """
+
+    class BlockingFeedEngine(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.feed_first_samples: list = []
+            self._blocked = False
+
+        def feed(self, samples, sample_rate) -> None:  # type: ignore[override]
+            if not self._blocked:
+                self._blocked = True
+                self.entered.set()
+                self.release.wait(timeout=10)
+            self.feed_first_samples.append(samples[0] if len(samples) else None)
+            super().feed(samples, sample_rate)
+
+    async def scenario() -> None:
+        fake = BlockingFeedEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+
+        async def collect() -> None:
+            async for _ in agen:
+                pass
+
+        task = asyncio.create_task(collect())
+        try:
+            for frame in tone_frames(16000, 0.08):
+                await gen.push_audio(frame)
+            deadline = time.monotonic() + 5
+            while not fake.entered.is_set():
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            # Both chunks submitted to the writer (the second queues
+            # behind the blocked first), then the cut lands.
+            deadline = time.monotonic() + 5
+            while gen._helper_fed_chunks < 2:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            gen.clear_buffer()
+            fake.release.set()
+            await wait_for_engine_interrupt(fake)
+            assert len(fake.feed_first_samples) == 1
+        finally:
+            fake.release.set()
+            task.cancel()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_cut_while_reading_discards_inflight_batch() -> None:
+    """A batch a racing interrupt makes stale is discarded on drain.
+
+    The top-up poke draws a batch inside the fake engine and holds it;
+    `clear_buffer` lands mid-poke. The batch it returns carries the
+    pre-cut epoch: the reader drain tags its serials (handed-out
+    alignment) but never yields its pictures, and the next segment's
+    frames present normally after it.
+    """
+
+    class HoldingPumpEngine(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hold = False
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def pump_frames(self, presented=None):  # type: ignore[override]
+            if self.hold:
+                self.entered.set()
+                self.release.wait(timeout=10)
+                # A distinguishable in-flight batch (tag 200): the held
+                # poke returns this marker batch whatever the threads
+                # drew before it, so the discard assertion does not
+                # depend on pump interleaving.
+                marker = EngineFrame(
+                    bgra=bytes([200]) * (512 * 512 * 4),
+                    width=512,
+                    height=512,
+                    audio_rate=16000,
+                    audio=array("f", [0.3] * 640),
+                    is_speech=True,
+                )
+                return [marker, marker]
+            return super().pump_frames(presented)
+
+    async def scenario() -> None:
+        fake = HoldingPumpEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        items: list = []
+
+        async def collect() -> None:
+            async for item in agen:
+                items.append(item)
+
+        task = asyncio.create_task(collect())
+        try:
+            for frame in tone_frames(16000, 0.4):
+                await gen.push_audio(frame)
+
+            def speech_indexes() -> list[int]:
+                return [
+                    bytes(item.data)[0]
+                    for item in items
+                    if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+                ]
+
+            deadline = time.monotonic() + 5
+            while len(speech_indexes()) < 3:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            fake.hold = True
+            for frame in tone_frames(16000, 0.16):
+                await gen.push_audio(frame)
+            deadline = time.monotonic() + 5
+            while not fake.entered.is_set():
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            gen.clear_buffer()
+            fake.release.set()
+            fake.hold = False
+            await wait_for_engine_interrupt(fake)
+            for frame in tone_frames(16000, 0.16):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            # Frames present again after the cut (the marker batch
+            # never does: it landed with the pre-cut epoch).
+            deadline = time.monotonic() + 5
+            while len(speech_indexes()) < 6:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            assert 200 not in speech_indexes()
+        finally:
+            fake.release.set()
+            task.cancel()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_reader_thread_stops_poking_after_reply_end() -> None:
+    """After the ends-reply frame, the reader issues no further pokes.
+
+    With no segment presenting, the poke loop's gate stays shut: the
+    pump call count is stable once the reply has ended (idle
+    presentation draws idle frames, it does not poke).
+    """
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        items: list = []
+
+        async def collect() -> None:
+            async for item in agen:
+                items.append(item)
+                if isinstance(item, AudioSegmentEnd):
+                    return
+
+        task = asyncio.create_task(collect())
+        try:
+            for frame in tone_frames(16000, 0.4):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await asyncio.wait_for(task, timeout=10)
+            assert isinstance(items[-1], AudioSegmentEnd)
+            await asyncio.sleep(0.3)
+            settled = len(fake.pump_presented)
+            await asyncio.sleep(0.3)
+            assert len(fake.pump_presented) == settled
+        finally:
+            task.cancel()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_helper_death_in_reader_pokes_ends_session() -> None:
+    """A helper dying mid-session ends it via the reader's pokes.
+
+    The warmup poke queues the reply (the helper is alive then);
+    once armed, every poke raises. Reader top-up pokes take the
+    strikes as error markers counted on the drain (labelled "pump",
+    like inline failures): three spend the fatal budget while the
+    queued supply drains, and the generator ends itself instead of
+    hanging on the reader thread.
+    """
+    from livekit.plugins.lingospeak._engine import EngineError
+
+    class DeadWhenArmedEngine(FakeEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.armed = False
+
+        def pump_frames(self, presented=None):  # type: ignore[override]
+            if self.armed:
+                raise EngineError("helper died")
+            return super().pump_frames(presented)
+
+    async def scenario() -> None:
+        fake = DeadWhenArmedEngine()
+        gen = make_generator(fake)
+        agen = gen.__aiter__()
+        items: list = []
+
+        async def collect() -> None:
+            async for item in agen:
+                items.append(item)
+
+        task = asyncio.create_task(collect())
+        try:
+            for frame in tone_frames(16000, 4.0):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+
+            def speech_videos() -> int:
+                return len(
+                    [
+                        item
+                        for item in items
+                        if isinstance(item, rtc.VideoFrame)
+                        and bytes(item.data)[0] != 255
+                    ]
+                )
+
+            deadline = time.monotonic() + 5
+            while speech_videos() < 3:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            fake.armed = True
+            deadline = time.monotonic() + 5
+            while gen.stats["engine_errors"] < 3:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.001)
+            await asyncio.wait_for(task, timeout=15)
+            assert task.exception() is None
+            assert gen.stats["engine_fatal"] == 1
+            assert gen.stats["engine_errors"] >= 3
+        finally:
+            fake.armed = False
+            task.cancel()
+            await gen.aclose()
 
     asyncio.run(scenario())

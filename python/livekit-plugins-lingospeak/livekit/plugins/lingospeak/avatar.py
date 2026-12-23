@@ -144,8 +144,10 @@ import json
 import logging
 import math
 import os
+import queue
 import shutil
 import sys
+import threading
 import time
 from array import array
 from collections import deque
@@ -221,14 +223,21 @@ OUTPUT_AUDIO_RATE = 48000
 DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
-FEED_CREDIT_FRAMES = 25
+FEED_CREDIT_FRAMES = 250
 # Feeder credit headroom, in 40 ms chunks (ENG-0.15 ruling S): the
 # feeder submits a feed to the helper only while helper-fed minus
-# helper-drawn stays within this, so one pump batch draws at most
-# headroom-minus-lookahead pictures (~3) and never occupies the single
-# engine executor for seconds while voice pushes queue behind it.
-HELPER_FEED_HEADROOM = 6
+# helper-drawn stays within this. At 250 the writer queue holds up to
+# ten seconds of sound: the helper draws ahead on its own workers
+# (its queue caps the draw-ahead), the reader thread pulls batches
+# (the helper bounds each batch), and drawn credit returns as the
+# reader drains — so the draw never starves between pokes. The
+# segment-start frontier below still caps the first batch.
+HELPER_FEED_HEADROOM = 250
 POKE_TOPUP_FRAMES = 25
+# Pictures the reader thread may hold ahead of presentation in its
+# bounded queue (the ENG-0.15 split): the poke loop pauses at this
+# depth, so the helper's own draw-ahead is the only deeper buffer.
+READER_QUEUE_FRAMES = 25
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
 # once this many fed frames are ahead of it (3 on current helpers). The
 # mid-segment wait below only decides
@@ -530,7 +539,7 @@ def _start_generator_creation(
         # to the iteration warm-up instead of dropped, and a failure is
         # replayed through its handling there.
         try:
-            frames = generator._engine.pump_frames()
+            frames = generator._serialized_pump()
         except EngineError as exc:
             generator._pre_warm_error = exc
         else:
@@ -1026,6 +1035,22 @@ class LingospeakVideoGenerator(
             tap = FrameTap(tap_root)
             self._tap = tap if tap.enabled else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
+        # Writer thread (ENG-0.15 split): feeds, flush and interrupts
+        # run FIFO here, so a drawing poke on the reader thread never
+        # delays voice behind it. Stale-epoch feeds drop at execution.
+        self._write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-writer")
+        # Reader thread: owns the top-up poke loop (see `_reader_loop`);
+        # batches land in this bounded queue (at most
+        # READER_QUEUE_FRAMES pictures held ahead of presentation) and
+        # the generator drains them on its own loop, so serial tagging
+        # and error counting stay on the event-loop thread.
+        self._reader_queue: queue.Queue = queue.Queue(maxsize=READER_QUEUE_FRAMES)
+        self._reader_wake = threading.Event()
+        self._reader_stop = threading.Event()
+        self._reader_thread: threading.Thread | None = None
+        self._reader_arrived = asyncio.Event()
+        self._reader_loop_ref: asyncio.AbstractEventLoop | None = None
+        self._pump_lock = threading.Lock()
         # Ruling S feeder: push_audio/push_pcm only enqueue voice chunks
         # here and return; _feed_loop owns the helper feed/flush/interrupt
         # submissions in FIFO order on the same executor.
@@ -1194,6 +1219,21 @@ class LingospeakVideoGenerator(
         loop = asyncio.get_running_loop()
         return loop.run_in_executor(self._executor, fn, *args)
 
+    def _run_writer(self, fn, *args):
+        loop = asyncio.get_running_loop()
+        return loop.run_in_executor(self._write_executor, fn, *args)
+
+    def _serialized_pump(self):
+        """One poke under the pump lock (reader, inline, closing, warmup).
+
+        The engine lock already serializes each poke at the pipe; this
+        plugin-side lock additionally serializes pump completion order
+        across threads, so batches append to the yield queues in
+        handout order (see `_wake_drain`).
+        """
+        with self._pump_lock:
+            return self._engine.pump_frames()
+
     def _note_engine_error(self, exc: EngineError, what: str) -> bool:
         """Counts one engine failure; returns True once the failure is fatal.
 
@@ -1313,7 +1353,11 @@ class LingospeakVideoGenerator(
                         pass
                 if self._closed or epoch != self._epoch:
                     continue
-                fut = self._run_engine(self._engine.feed, piece, rate)
+                def _write_feed(_epoch=epoch, _piece=piece, _rate=rate):
+                    if _epoch == self._epoch:
+                        self._engine.feed(_piece, _rate)
+
+                fut = self._run_writer(_write_feed)
                 fed = max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
                 self._helper_fed_chunks += fed
                 self._fed_chunks += fed
@@ -1337,7 +1381,7 @@ class LingospeakVideoGenerator(
             elif kind == "flush":
                 _, _, done, result = op
                 try:
-                    await self._run_engine(self._engine.flush_tail)
+                    await self._run_writer(self._engine.flush_tail)
                     self._note_engine_success()
                     result.append(True)
                 except EngineError as exc:
@@ -1347,7 +1391,7 @@ class LingospeakVideoGenerator(
                     done.set()
             elif kind == "interrupt":
                 serial = op[2]
-                fut = self._run_engine(self._engine.interrupt, serial)
+                fut = self._run_writer(self._engine.interrupt, serial)
 
                 def _interrupt_done(fut):
                     if fut.cancelled():
@@ -1749,7 +1793,7 @@ class LingospeakVideoGenerator(
         if self._closed:
             return
         self._interrupt_local()
-        future = self._executor.submit(
+        future = self._write_executor.submit(
             self._engine.interrupt, self._interrupt_serial()
         )
         future.add_done_callback(_log_future_error)
@@ -1839,7 +1883,7 @@ class LingospeakVideoGenerator(
             or any(s.flushed for s in self._segments)
         )
         self._interrupt_local()
-        future = self._executor.submit(
+        future = self._write_executor.submit(
             self._engine.interrupt, self._interrupt_serial()
         )
         future.add_done_callback(_log_future_error)
@@ -1872,6 +1916,11 @@ class LingospeakVideoGenerator(
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            self._reader_stop.set()
+            self._reader_wake.set()
+            reader = self._reader_thread
+            if reader is not None:
+                reader.join(timeout=2.0)
             feeder = self._feeder_task
             self._feeder_task = None
             if feeder is not None and not feeder.done():
@@ -1880,6 +1929,7 @@ class LingospeakVideoGenerator(
             await self._run_engine(self._engine.close)
         finally:
             self._executor.shutdown(wait=True)
+            self._write_executor.shutdown(wait=True)
 
     def __aiter__(self) -> AsyncIterator[rtc.VideoFrame | rtc.AudioFrame | AudioSegmentEnd]:
         """Iterates published frames and segment ends (see the class docstring)."""
@@ -1921,7 +1971,7 @@ class LingospeakVideoGenerator(
         if self._pre_warm_frames is not None:
             frames = self._pre_warm_frames
         else:
-            frames = await self._run_engine(self._engine.pump_frames)
+            frames = await self._run_engine(self._serialized_pump)
         idle = None
         if self._pre_warm_idle is not None:
             idle = self._pre_warm_idle
@@ -1985,6 +2035,7 @@ class LingospeakVideoGenerator(
                     self._queue_pumped(frames)
         idle_failures = 0
         while not self._closed:
+            self._drain_reader_queue()
             self._top_up_queue()
             segment = self._yield_segment()
             if (
@@ -2189,38 +2240,47 @@ class LingospeakVideoGenerator(
                     # A poke that lands empty still falls through to the
                     # segment-end checks and idle path below.
                     self._start_topup_poke()
-                    task = self._topup_task
-                    if task is not None and await self._wait_poke_lands(task):
+                    if await self._wait_poke_or_reader():
+                        self._drain_reader_queue()
                         if self._queue or self._pending:
                             continue
-                    elif task is not None:
-                        stop, item = await self._repeat_frame_paced(
-                            self._cover_source(),
-                            f"repeat-speech-start seg={segment.seq}",
-                            pair_silence=True,
-                        )
-                        if item is not None:
-                            for _paired in item if isinstance(item, tuple) else (item,):
-                                if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
-                                    self._tap.video(_paired, idle=True, segment_seq=None)
-                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
-                                    self._tap.audio(_paired, segment_seq=None)
-                                yield _paired
-                        if stop:
-                            return
-                        continue
-                if self._last_yielded_frame is not None:
-                    # Background the poke like the cover above: an inline
-                    # await here stalls capture for the whole draw when
-                    # the host is slow (prod 300-850 ms lines, and worse
-                    # under concurrent leases). Repeats keep the cadence
-                    # until the poke lands; an empty landing still falls
-                    # through to the segment-end checks below.
-                    pump_task = asyncio.ensure_future(
-                        self._pump_pending(reset_idle=True)
+                    stop, item = await self._repeat_frame_paced(
+                        self._cover_source(),
+                        f"repeat-speech-start seg={segment.seq}",
+                        pair_silence=True,
                     )
-                    while not pump_task.done():
-                        if await self._wait_poke_lands(pump_task):
+                    if item is not None:
+                        for _paired in item if isinstance(item, tuple) else (item,):
+                            if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                self._tap.video(_paired, idle=True, segment_seq=None)
+                            if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                self._tap.audio(_paired, segment_seq=None)
+                            yield _paired
+                    if stop:
+                        return
+                    continue
+                if self._last_yielded_frame is not None:
+                    # The reader thread owns mid-segment pokes now: wait
+                    # for its next batch (repeats pace while it draws)
+                    # instead of poking inline on the engine executor,
+                    # which queued a second pump behind the reader's and
+                    # stalled capture for the whole draw. Bounded waits
+                    # (empty landings included) fall through to the
+                    # segment-end checks below like an empty inline poke.
+                    self._start_topup_poke()
+                    waits = 0
+                    while not (self._queue or self._pending):
+                        if await self._wait_poke_or_reader():
+                            self._drain_reader_queue()
+                            if self._queue or self._pending:
+                                break
+                        # Empty landings pace like timeouts (a repeat
+                        # per cycle): the reader loops on empty batches
+                        # at whatever rate the engine answers, and an
+                        # unpaced landed-empty cycle floods the loop
+                        # (drain wakeups) and starves the feeder.
+                        waits += 1
+                        if waits > 25:
                             break
                         stop, item = await self._repeat_frame_paced(
                             self._cover_source(),
@@ -2236,7 +2296,9 @@ class LingospeakVideoGenerator(
                                 yield _paired
                         if stop:
                             return
-                    pumped = await pump_task
+                    if self._queue or self._pending:
+                        continue
+                    pumped = False
                 else:
                     pumped = await self._pump_pending(reset_idle=True)
                 if pumped is not False:
@@ -2280,6 +2342,9 @@ class LingospeakVideoGenerator(
                     await self._pace()
                     continue
                 epoch = self._epoch
+                self._drain_reader_queue()
+                if self._queue or self._pending:
+                    continue
                 try:
                     if self._last_yielded_frame is not None:
                         # Background the idle draw like the poke above: an
@@ -2363,6 +2428,9 @@ class LingospeakVideoGenerator(
             # paced idle frames are yielded either way: presentation must
             # never starve behind a pending segment.
             if self._segments:
+                self._drain_reader_queue()
+                if self._queue or self._pending:
+                    continue
                 if self._last_yielded_frame is not None:
                     # Background this pump too (see the producer branch):
                     # with a pending segment present this await ran every
@@ -2742,34 +2810,178 @@ class LingospeakVideoGenerator(
             self._queue.append(self._pending.popleft())
 
     def _start_topup_poke(self) -> None:
-        """Starts a background top-up poke when none is running.
+        """Wakes the reader thread for a background top-up poke.
 
-        The poke queues its batch through `_pump_pending` (epoch-checked,
-        so an interrupt during the poke discards it) while the iterator
-        keeps yielding already-queued frames. `_pump_pending` handles
-        `EngineError` itself; any unexpected exception from a background
-        poke is logged with its traceback and counted through
-        `_note_engine_error`, so repeated failures reach the fatal
-        budget and end the session with an error like inline failures.
+        The reader thread owns the poke loop (see `_reader_loop`): it
+        pokes while fewer than POKE_TOPUP_FRAMES pictures are held
+        ahead of presentation and queues batches through the bounded
+        reader queue, which the iterator drains (epoch-checked, serials
+        tagged before discard, errors counted) on its own loop. No poke
+        task exists any more: the shared poke the old task carried
+        across abandoned iterators is the reader thread itself, which
+        an abandoned iterator's close never cancels (aclose owns its
+        stop). An interrupt supersedes an in-flight poke the same way:
+        the batch lands tagged with the pre-interrupt epoch and the
+        drain discards it.
         """
-        task = self._topup_task
-        if task is not None and not task.done():
+        self._ensure_reader()
+        self._reader_wake.set()
+
+    def _ensure_reader(self) -> None:
+        """Starts the reader thread once (respawning it if it stopped)."""
+        thread = self._reader_thread
+        if thread is not None and thread.is_alive():
             return
-        epoch = self._epoch
+        if self._closed:
+            return
+        self._reader_stop.clear()
+        self._reader_loop_ref = asyncio.get_running_loop()
+        thread = threading.Thread(
+            target=self._reader_loop, name="lingospeak-reader", daemon=True
+        )
+        self._reader_thread = thread
+        thread.start()
 
-        async def _topup() -> None:
-            # An interrupt since this poke was created supersedes it: do
-            # not pump at all, or this poke would consume the closing
-            # batch the drain is about to pump (and discard it as stale).
-            if epoch != self._epoch:
-                return
+    def _reader_put(self, item) -> bool:
+        """Queues one reader item, respecting the stop signal. False when stopped."""
+        while not self._reader_stop.is_set():
             try:
-                await self._pump_pending(clear_on_error=False)
-            except Exception as exc:  # noqa: BLE001 - unexpected errors surface
-                log.warning("lingospeak top-up poke failed", exc_info=exc)
-                self._note_engine_error(exc, "top-up poke")  # type: ignore[arg-type]
+                self._reader_queue.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
 
-        self._topup_task = asyncio.ensure_future(_topup())
+    def _wake_drain(self) -> None:
+        """Schedules a reader-queue drain on the event loop (reader thread).
+
+        Batch appends stay loop-thread work (serial tagging, credit,
+        segment ends), but the drain runs promptly at batch completion
+        rather than at the generator's next iteration: with the pump
+        lock serializing handout order, scheduling the drain at
+        completion keeps queued batches in handout order even when an
+        inline poke completes in between (its appends are scheduled at
+        its own completion, always later in handout order).
+        """
+        loop = self._reader_loop_ref
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(self._drain_reader_queue)
+        except RuntimeError:
+            pass
+
+    def _reader_loop(self) -> None:
+        """The reader thread: poke loop for top-up batches.
+
+        Pokes only while a segment is presenting (or frames are already
+        queued), fewer than POKE_TOPUP_FRAMES pictures are held ahead of
+        presentation across the yield queue, the pending deque and this
+        thread's bounded queue, and the closing drain is not pumping
+        (its own pokes own the engine then: a poke here could consume
+        the closing batch). A batch lands frame by frame in the bounded
+        queue (backpressure at READER_QUEUE_FRAMES), each frame tagged
+        with the epoch at poke start so the generator's drain discards
+        a batch a racing interrupt made stale. Engine errors land as
+        markers the drain counts on the event loop, exactly as the old
+        top-up task's `_pump_pending` did; the loop keeps poking after
+        an error (the generator's error budget stops the session, and
+        aclose stops this thread).
+        """
+        while not self._reader_stop.is_set() and not self._closed:
+            poke_task = self._closing_poke_task
+            if self._closing_drain_pending or (
+                poke_task is not None and not poke_task.done()
+            ):
+                self._reader_wake.wait(0.01)
+                continue
+            held = (
+                len(self._queue) + len(self._pending) + self._reader_queue.qsize()
+            )
+            if held >= POKE_TOPUP_FRAMES or not (self._segments or self._queue):
+                self._reader_wake.wait(0.01)
+                continue
+            if not self._reader_wake.is_set():
+                self._reader_wake.wait(0.01)
+                continue
+            epoch = self._epoch
+            try:
+                frames = self._serialized_pump()
+            except EngineError as exc:
+                if not self._reader_put(("error", exc)):
+                    return
+                self._wake_drain()
+                continue
+            except Exception as exc:  # noqa: BLE001 - counted like the old task wrapper
+                log.warning("lingospeak top-up poke failed", exc_info=True)
+                if not self._reader_put(("topup-error", exc)):
+                    return
+                self._wake_drain()
+                continue
+            for frame in frames:
+                if not self._reader_put((epoch, frame)):
+                    return
+            if not self._reader_put(("batch", epoch)):
+                return
+            self._wake_drain()
+
+    def _drain_reader_queue(self) -> None:
+        """Moves reader-thread batches into the yield queues (event loop).
+
+        Mirrors `_pump_pending`'s success path per batch: success resets
+        the error budget, every handed-out frame is serial-tagged (and
+        releases feeder credit) before the epoch check, and a batch from
+        before an interrupt is discarded whole. Error markers count
+        through `_note_engine_error` with the same labels the inline
+        poke used. Batches are delimited by their `("batch", epoch)`
+        marker; frames carry the epoch captured at poke start.
+        """
+        batch: list = []
+        batch_epoch = None
+
+        def flush_batch() -> None:
+            nonlocal batch, batch_epoch
+            if batch_epoch is None:
+                return
+            self._note_engine_success()
+            self._tag_received(batch)
+            if batch_epoch == self._epoch:
+                self._queue_pumped(batch)
+            self._reader_arrived.set()
+            batch = []
+            batch_epoch = None
+
+        while True:
+            try:
+                item = self._reader_queue.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            if isinstance(kind, str):
+                if kind == "batch":
+                    if batch_epoch is None:
+                        # An empty batch still resets the error budget,
+                        # as `_pump_pending` did for an empty poke.
+                        self._note_engine_success()
+                        self._reader_arrived.set()
+                    else:
+                        flush_batch()
+                elif kind == "error":
+                    flush_batch()
+                    if self._note_engine_error(item[1], "pump"):
+                        self._mark_interrupted_ends()
+                    self._reader_arrived.set()
+                else:  # topup-error
+                    flush_batch()
+                    if self._note_engine_error(item[1], "top-up poke"):
+                        self._mark_interrupted_ends()
+                    self._reader_arrived.set()
+                continue
+            epoch, frame = item
+            if batch_epoch is None:
+                batch_epoch = epoch
+            batch.append(frame)
+        flush_batch()
 
     async def _drain_closing_frames(self) -> AsyncIterator[rtc.VideoFrame]:
         """Yields the engine's post-interrupt closing frames as video-only frames.
@@ -2813,7 +3025,7 @@ class LingospeakVideoGenerator(
                 # deadline beats queues its frames when it lands (tagged,
                 # marked idle like deferred frames) so the fade is kept.
                 poke = asyncio.ensure_future(
-                    self._run_engine(self._engine.pump_frames)
+                    self._run_engine(self._serialized_pump)
                 )
                 self._closing_poke_task = poke
 
@@ -2928,6 +3140,24 @@ class LingospeakVideoGenerator(
             if not closing:
                 return
 
+    def _mark_interrupted_ends(self) -> None:
+        """Ends every open segment interrupted after a fatal engine error.
+
+        Mirrors `_pump_pending`'s clear-on-error path: buffered frames
+        drop with the credit reset, and each open segment owes an
+        interrupted end (yielded by the loop's segment-end branch ahead
+        of the fatal return, so a dead helper still ends the session
+        with exactly one interrupted end per segment).
+        """
+        self._queue.clear()
+        self._pending.clear()
+        self._reset_feed_credit()
+        for pending in self._segments:
+            pending.end_pending = True
+            pending.end_interrupted = True
+            pending.end_after_frame = False
+        self._producer_segment = None
+
     async def _pump_pending(
         self, *, reset_idle: bool = False, clear_on_error: bool = True
     ) -> bool | None:
@@ -2943,18 +3173,11 @@ class LingospeakVideoGenerator(
         """
         epoch = self._epoch
         try:
-            frames = await self._run_engine(self._engine.pump_frames)
+            frames = await self._run_engine(self._serialized_pump)
         except EngineError as exc:
             self._note_engine_error(exc, "pump")
             if clear_on_error:
-                self._queue.clear()
-                self._pending.clear()
-                self._reset_feed_credit()
-                for pending in self._segments:
-                    pending.end_pending = True
-                    pending.end_interrupted = True
-                    pending.end_after_frame = False
-                self._producer_segment = None
+                self._mark_interrupted_ends()
             return None
         self._note_engine_success()
         # Tag before the epoch check: a batch a racing interrupt discards
@@ -2994,6 +3217,31 @@ class LingospeakVideoGenerator(
     def _background_poke_running(self) -> bool:
         """True while a top-up or closing poke holds the engine executor."""
         return self._running_poke_task() is not None
+
+    async def _wait_poke_or_reader(self, task: asyncio.Future | None = None) -> bool:
+        """Waits one pace interval for a poke task or a reader batch.
+
+        Like `_wait_poke_lands`, plus the reader thread's next batch:
+        the drain sets `_reader_arrived` as it queues frames on this
+        loop thread, so a generator waiting out a slow inline poke
+        (or with no inline poke at all, the reader owning the poke)
+        wakes the moment real frames land instead of burning cover
+        repeats until the inline poke's own timeout.
+        """
+        interval = max(
+            1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS,
+            0.04,
+        )
+        if self._queue or self._pending:
+            return True
+        self._reader_arrived.clear()
+        arrived = asyncio.ensure_future(self._reader_arrived.wait())
+        waiters = {arrived} if task is None else {task, arrived}
+        try:
+            done, _pending = await asyncio.wait(waiters, timeout=interval)
+            return bool(done)
+        finally:
+            arrived.cancel()
 
     async def _wait_poke_lands(self, task: asyncio.Future) -> bool:
         """Waits one pace interval for a background poke; True when it landed.
