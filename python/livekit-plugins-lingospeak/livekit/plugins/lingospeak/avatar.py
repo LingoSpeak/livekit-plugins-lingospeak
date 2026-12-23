@@ -2053,6 +2053,11 @@ class LingospeakVideoGenerator(
                 interrupted = segment.end_interrupted
                 self._out_resampler = None
                 self._out_rate = None
+                if self._fatal and not segment.started:
+                    # The helper died before this segment presented: no
+                    # end is owed for playback that never happened.
+                    await self._finish_fatal()
+                    return
                 self._emit_playback_finished(segment, interrupted)
                 self._submit_pending_state()
                 yield AudioSegmentEnd(interrupted=interrupted)
@@ -3168,6 +3173,12 @@ class LingospeakVideoGenerator(
         self._pending.clear()
         self._reset_feed_credit()
         for pending in self._segments:
+            # Only a started segment is owed an end: a segment that
+            # never presented (the helper died before its first frame)
+            # ends silently with the session, or it would yield an
+            # interrupted end for playback that never happened.
+            if not pending.started:
+                continue
             pending.end_pending = True
             pending.end_interrupted = True
             pending.end_after_frame = False
