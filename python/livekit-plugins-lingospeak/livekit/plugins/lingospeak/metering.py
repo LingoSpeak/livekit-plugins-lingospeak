@@ -48,6 +48,8 @@ __all__ = [
     "METER_ENVELOPE_V2",
     "USER_AGENT",
     "DEFAULT_REPORT_INTERVAL_S",
+    "DEFAULT_CALLER_DISCONNECT_GRACE_S",
+    "DEFAULT_CALLER_GONE_END_S",
     "retry_backoff_delay_s",
     "path_digest",
     "sha256_digest",
@@ -60,6 +62,10 @@ METER_ENVELOPE_V2: int = 2
 USER_AGENT: str = f"livekit-plugins-lingospeak/{_PACKAGE_VERSION} (+https://lingospeak.ai)"
 
 DEFAULT_REPORT_INTERVAL_S: float = 5.0
+
+DEFAULT_CALLER_DISCONNECT_GRACE_S: float = 5.0
+
+DEFAULT_CALLER_GONE_END_S: float = 60.0
 
 REPORT_RETRY_INITIAL_DELAY_S: float = 0.25
 
@@ -94,6 +100,7 @@ class StopReason(str, Enum):
     UNAUTHENTICATED = "unauthenticated"
     NO_LEASE = "no_lease"
     STOPPED = "stopped"
+    CALLER_DISCONNECTED_TIMEOUT = "caller_disconnected_timeout"
 
 
 _ERROR_CODE_REASONS = {
@@ -1278,6 +1285,8 @@ class IntervalAccumulator:
         *,
         frame_s: float = 0.04,
         report_interval_s: float = DEFAULT_REPORT_INTERVAL_S,
+        caller_disconnect_grace_s: float = DEFAULT_CALLER_DISCONNECT_GRACE_S,
+        caller_gone_end_s: float = DEFAULT_CALLER_GONE_END_S,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
         emit: Callable[[MeterInterval], None],
@@ -1288,10 +1297,23 @@ class IntervalAccumulator:
         avatar_digest: str = "",
     ) -> None:
         """Accumulates `frame_s` seconds per recorded frame into pending
-        counters, handing each flushed `MeterInterval` to `emit`."""
+        counters, handing each flushed `MeterInterval` to `emit`.
+
+        Speech counts only while the caller is connected, plus up to
+        `caller_disconnect_grace_s` after the caller disconnects.
+        `set_caller_connected` feeds that state; it starts connected,
+        so callers that never report presence keep the legacy
+        behavior. Raises `ValueError` for a negative grace or gone
+        timeout."""
+        if float(caller_disconnect_grace_s) < 0 or float(caller_gone_end_s) < 0:
+            raise ValueError("caller disconnect grace and gone timeout must be non-negative")
         self.guard = guard
         self.frame_s = float(frame_s)
         self.report_interval_s = float(report_interval_s)
+        self.caller_disconnect_grace_s = float(caller_disconnect_grace_s)
+        self.caller_gone_end_s = float(caller_gone_end_s)
+        self._caller_connected = True
+        self._caller_disconnected_mono: float | None = None
         self.clock = clock
         self.wall = wall
         self.emit = emit
@@ -1343,18 +1365,69 @@ class IntervalAccumulator:
         """Alias of `pending_speaking_s` (the same counter)."""
         return self._speaking_s
 
+    def set_caller_connected(self, connected: bool) -> None:
+        """Records caller presence. The first disconnect starts the
+        grace and gone clocks; reconnecting clears both. A repeated
+        disconnect while already disconnected changes nothing, so the
+        absence stays measured from the original drop."""
+        if connected:
+            self._caller_connected = True
+            self._caller_disconnected_mono = None
+            return
+        if self._caller_connected:
+            self._caller_connected = False
+            try:
+                self._caller_disconnected_mono = float(self.clock())
+            except Exception:
+                self._caller_disconnected_mono = 0.0
+
+    @property
+    def caller_connected(self) -> bool:
+        """Whether the caller is currently reported connected."""
+        return self._caller_connected
+
+    @property
+    def caller_disconnected_s(self) -> float | None:
+        """Seconds since the caller disconnected, or `None` while connected."""
+        if self._caller_connected or self._caller_disconnected_mono is None:
+            return None
+        try:
+            return max(0.0, float(self.clock()) - self._caller_disconnected_mono)
+        except Exception:
+            return 0.0
+
+    def caller_speech_allowed(self) -> bool:
+        """Whether this moment's speech counts: the caller is connected,
+        or the disconnect is still within the grace window."""
+        disconnected_for = self.caller_disconnected_s
+        if disconnected_for is None:
+            return True
+        return disconnected_for < self.caller_disconnect_grace_s
+
+    def caller_gone_timed_out(self) -> bool:
+        """Whether the caller has been continuously disconnected for at
+        least `caller_gone_end_s`."""
+        disconnected_for = self.caller_disconnected_s
+        return disconnected_for is not None and disconnected_for >= self.caller_gone_end_s
+
     def record_frame(self, *, speech: bool, idle: bool) -> bool:
         """Records one frame; returns `False` (recording nothing) when
         the guard rejects it.
 
-        Adds `frame_s` to served time, and to speaking time only for a
-        speech frame that is not idle. Flushes a non-final interval
-        when pending served time reaches `report_interval_s`."""
+        Adds `frame_s` to served time always (served measures the
+        worker's own frame production, which does not stop at a caller
+        drop), and to speaking time only for a speech frame that is not
+        idle while speech counts (see `caller_speech_allowed`).
+        Speaking is the priced quantity, so freezing it is what stops
+        charging unheard speech; served keeps flowing so intervals
+        keep flushing on cadence through a drop and a reconnect
+        continues the same lease. Flushes a non-final interval when
+        pending served time reaches `report_interval_s`."""
         if not self.guard.check():
             return False
         self._served_s += self.frame_s
         self._total_served_s += self.frame_s
-        if speech and not idle:
+        if speech and not idle and self.caller_speech_allowed():
             self._speaking_s += self.frame_s
             self._total_speaking_s += self.frame_s
         self._frame_seq += 1
@@ -1439,6 +1512,8 @@ class MeteringSession:
         poll_s: float = 0.05,
         renew_before_s: float = 3.0,
         drain_timeout_s: float = 5.0,
+        caller_disconnect_grace_s: float = DEFAULT_CALLER_DISCONNECT_GRACE_S,
+        caller_gone_end_s: float = DEFAULT_CALLER_GONE_END_S,
         on_stop: Callable[[StopReason], None] | None = None,
         retry_sleep: Callable[[float], Awaitable[None]] | None = None,
         retry_jitter: Callable[[], float] | None = None,
@@ -1469,6 +1544,8 @@ class MeteringSession:
         self._poll_s = float(poll_s)
         self._renew_before_s = float(renew_before_s)
         self._drain_timeout_s = float(drain_timeout_s)
+        self._caller_disconnect_grace_s = float(caller_disconnect_grace_s)
+        self._caller_gone_end_s = float(caller_gone_end_s)
         self._user_on_stop = on_stop
         resolved_clock = clock if clock is not None else getattr(guard, "clock", time.monotonic)
         resolved_wall = wall if wall is not None else getattr(guard, "wall", time.time)
@@ -1495,6 +1572,8 @@ class MeteringSession:
             guard,
             frame_s=frame_s,
             report_interval_s=report_interval_s,
+            caller_disconnect_grace_s=caller_disconnect_grace_s,
+            caller_gone_end_s=caller_gone_end_s,
             clock=resolved_clock,
             wall=resolved_wall,
             emit=self._enqueue,
@@ -1553,6 +1632,15 @@ class MeteringSession:
         if not self.enabled:
             return True
         return self.accumulator.record_frame(speech=speech, idle=idle)
+
+    def set_caller_connected(self, connected: bool) -> None:
+        """Feeds caller presence to the accumulator (see
+        `IntervalAccumulator.set_caller_connected`). The watchdog
+        stops the guard with `CALLER_DISCONNECTED_TIMEOUT` once the
+        caller has been continuously gone for `caller_gone_end_s`;
+        a reconnect before that clears the timer and counting
+        resumes on the same lease and interval sequence."""
+        self.accumulator.set_caller_connected(connected)
 
     def flush(self, *, final: bool = False) -> MeterInterval | None:
         """Flushes the accumulator; `None` when metering is disabled
@@ -1734,6 +1822,9 @@ class MeteringSession:
     async def _watchdog_loop(self) -> None:
         last_attempt_mono: float | None = None
         while self.guard.stop_reason is None:
+            if self.accumulator.caller_gone_timed_out():
+                self.guard.stop(StopReason.CALLER_DISCONNECTED_TIMEOUT)
+                break
             if self.guard.enabled and self.guard.lease is not None:
                 remaining = self.guard.remaining_s()
                 if remaining is not None and remaining <= self._renew_before_s:

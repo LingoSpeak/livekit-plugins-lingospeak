@@ -11,6 +11,8 @@ import pytest
 
 from livekit.plugins.lingospeak.version import __version__
 from livekit.plugins.lingospeak.metering import (
+    DEFAULT_CALLER_DISCONNECT_GRACE_S,
+    DEFAULT_CALLER_GONE_END_S,
     DEFAULT_REPORT_INTERVAL_S,
     HostedLease,
     HttpServiceReporter,
@@ -87,6 +89,18 @@ class FakeTransport:
 
     def successful_interval_bodies(self):
         return [call[3] for call in self.interval_calls() if call[4] is not None and 200 <= call[4] < 300]
+
+
+def _record_speech_chunk(recorder, clock: FakeClock, seconds: float = 1.0) -> int:
+    """Records one second of speech frames at the current fake instant,
+    then advances the fake clock by that second. Returns frames recorded."""
+    frames = int(round(seconds / 0.04))
+    recorded = 0
+    for _ in range(frames):
+        if recorder.record_frame(speech=True, idle=False):
+            recorded += 1
+    clock.advance(seconds)
+    return recorded
 
 
 async def wait_until(predicate, attempts: int = 300) -> None:
@@ -2322,5 +2336,219 @@ def test_aclose_drains_immediately_during_retry_backoff_sleep():
         assert reporter.pending_count == 0
         assert session.pending_count == 0
         assert sleep_completed is False
+
+    asyncio.run(scenario())
+
+
+def _make_caller_presence_accumulator(clock: FakeClock, **overrides):
+    emitted: list[MeterInterval] = []
+    guard = LeaseGuard(
+        make_lease(expires_at_unix_ms=1700003600000, stop_after_ms=3600000),
+        enabled=True,
+        clock=clock.monotonic,
+        wall=clock.wall_time,
+    )
+    params = {
+        "frame_s": 0.04,
+        "report_interval_s": 3600.0,
+        "clock": clock.monotonic,
+        "wall": clock.wall_time,
+        "emit": emitted.append,
+    }
+    params.update(overrides)
+    return IntervalAccumulator(guard, **params), emitted
+
+
+def test_caller_cut_at_3s_counts_all_speech_and_resumes():
+    clock = FakeClock()
+    accumulator, _emitted = _make_caller_presence_accumulator(clock)
+    assert accumulator.caller_disconnect_grace_s == DEFAULT_CALLER_DISCONNECT_GRACE_S == 5.0
+    assert accumulator.caller_gone_end_s == DEFAULT_CALLER_GONE_END_S == 60.0
+    assert accumulator.caller_connected is True
+    for _ in range(3):
+        _record_speech_chunk(accumulator, clock)
+    accumulator.set_caller_connected(False)
+    for _ in range(3):
+        _record_speech_chunk(accumulator, clock)
+    assert accumulator.caller_disconnected_s == pytest.approx(3.0)
+    accumulator.set_caller_connected(True)
+    assert accumulator.caller_disconnected_s is None
+    for _ in range(2):
+        _record_speech_chunk(accumulator, clock)
+    assert accumulator.total_speaking_s == pytest.approx(8.0)
+    assert accumulator.total_served_s == pytest.approx(8.0)
+
+
+def test_caller_cut_at_20s_freezes_speech_after_grace_and_resumes():
+    clock = FakeClock()
+    accumulator, _emitted = _make_caller_presence_accumulator(clock)
+    for _ in range(2):
+        _record_speech_chunk(accumulator, clock)
+    accumulator.set_caller_connected(False)
+    # A repeated disconnect report must not restart the absence clock.
+    _record_speech_chunk(accumulator, clock)
+    accumulator.set_caller_connected(False)
+    for _ in range(19):
+        _record_speech_chunk(accumulator, clock)
+    assert accumulator.caller_disconnected_s == pytest.approx(20.0)
+    assert accumulator.caller_gone_timed_out() is False
+    # Connected and grace speech: 2s before the drop plus the first 5s
+    # of the drop. The remaining 15s is served but not speaking.
+    assert accumulator.total_speaking_s == pytest.approx(7.0)
+    assert accumulator.total_served_s == pytest.approx(22.0)
+    accumulator.set_caller_connected(True)
+    for _ in range(3):
+        _record_speech_chunk(accumulator, clock)
+    assert accumulator.total_speaking_s == pytest.approx(10.0)
+    assert accumulator.total_served_s == pytest.approx(25.0)
+
+
+def test_caller_presence_parameters_override_and_validate():
+    clock = FakeClock()
+    accumulator, _emitted = _make_caller_presence_accumulator(
+        clock, caller_disconnect_grace_s=2.0, caller_gone_end_s=30.0
+    )
+    accumulator.set_caller_connected(False)
+    for _ in range(5):
+        _record_speech_chunk(accumulator, clock)
+    assert accumulator.total_speaking_s == pytest.approx(2.0)
+    assert accumulator.caller_gone_timed_out() is False
+    clock.advance(25.0)
+    assert accumulator.caller_gone_timed_out() is True
+    with pytest.raises(ValueError):
+        _make_caller_presence_accumulator(clock, caller_disconnect_grace_s=-1.0)
+    with pytest.raises(ValueError):
+        _make_caller_presence_accumulator(clock, caller_gone_end_s=-1.0)
+
+
+def test_caller_gone_90s_cut_auto_ends_at_60s_with_seq_continuity():
+    async def scenario() -> None:
+        clock = FakeClock(mono=1000.0, wall_s=1700000000.0)
+        reasons: list[StopReason] = []
+        reported: list[MeterInterval] = []
+
+        class CapturingReporter:
+            async def report(self, interval):
+                reported.append(interval)
+                return ReportOutcome(status="ack")
+
+            async def renew(self, lease, **kwargs):
+                return None
+
+        guard = LeaseGuard(
+            make_lease(expires_at_unix_ms=1700003600000, stop_after_ms=3600000),
+            enabled=True,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            on_stop=reasons.append,
+        )
+        session = MeteringSession(
+            guard,
+            CapturingReporter(),
+            report_interval_s=1.0,
+            frame_s=0.04,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            poll_s=0.01,
+            renew_before_s=3.0,
+            drain_timeout_s=0.5,
+        )
+        assert session.accumulator.caller_disconnect_grace_s == 5.0
+        assert session.accumulator.caller_gone_end_s == 60.0
+        await session.start()
+        try:
+            session.set_caller_connected(False)
+            stopped_after_chunks: int | None = None
+            for chunk in range(90):
+                _record_speech_chunk(session, clock)
+                await asyncio.sleep(0.01)
+                if guard.stop_reason is not None:
+                    stopped_after_chunks = chunk + 1
+                    break
+            await wait_until(
+                lambda: guard.stop_reason is StopReason.CALLER_DISCONNECTED_TIMEOUT
+            )
+            if stopped_after_chunks is None:
+                stopped_after_chunks = 90
+            # The watchdog fires once the fake clock passes 60s of
+            # continuous absence, well before the 90s cut would end.
+            assert 58 <= stopped_after_chunks <= 65
+            assert reasons == [StopReason.CALLER_DISCONNECTED_TIMEOUT]
+            assert session.record_frame(speech=True, idle=False) is False
+            speaking_at_stop = session.accumulator.total_speaking_s
+            # Only the 5s grace after the drop counted.
+            assert speaking_at_stop == pytest.approx(5.0)
+            assert session.accumulator.total_speaking_s == pytest.approx(5.0)
+            assert session.accumulator.caller_gone_timed_out() is True
+        finally:
+            await session.aclose(final=True)
+        seqs = [interval.seq for interval in reported]
+        assert seqs == list(range(1, len(seqs) + 1))
+        assert sum(interval.speaking_ms for interval in reported) == pytest.approx(
+            speaking_at_stop * 1000, abs=1.0
+        )
+        assert all(
+            interval.speaking_ms == 0
+            for interval in reported
+            if interval.seq > 5
+        )
+        assert sum(interval.served_ms for interval in reported) >= 58000
+        # A second final flush emits nothing, so no interval can be
+        # double counted by replaying the flush path.
+        emitted_after_close = session.stats["intervals_emitted"]
+        assert session.flush(final=True) is None or (
+            session.stats["intervals_emitted"] == emitted_after_close
+        )
+
+    asyncio.run(scenario())
+
+
+def test_caller_reconnect_before_gone_clears_watchdog_timer():
+    async def scenario() -> None:
+        clock = FakeClock(mono=1000.0, wall_s=1700000000.0)
+
+        class AckReporter:
+            async def report(self, interval):
+                return ReportOutcome(status="ack")
+
+            async def renew(self, lease, **kwargs):
+                return None
+
+        guard = LeaseGuard(
+            make_lease(expires_at_unix_ms=1700003600000, stop_after_ms=3600000),
+            enabled=True,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+        )
+        session = MeteringSession(
+            guard,
+            AckReporter(),
+            report_interval_s=3600.0,
+            frame_s=0.04,
+            clock=clock.monotonic,
+            wall=clock.wall_time,
+            poll_s=0.01,
+            drain_timeout_s=0.5,
+        )
+        await session.start()
+        try:
+            session.set_caller_connected(False)
+            clock.advance(30.0)
+            session.set_caller_connected(True)
+            clock.advance(45.0)
+            await asyncio.sleep(0.1)
+            assert guard.stop_reason is None
+            assert session.accumulator.caller_gone_timed_out() is False
+            # A fresh drop starts a fresh 60s absence clock.
+            session.set_caller_connected(False)
+            clock.advance(59.0)
+            await asyncio.sleep(0.05)
+            assert guard.stop_reason is None
+            clock.advance(2.0)
+            await wait_until(
+                lambda: guard.stop_reason is StopReason.CALLER_DISCONNECTED_TIMEOUT
+            )
+        finally:
+            await session.aclose(final=False)
 
     asyncio.run(scenario())

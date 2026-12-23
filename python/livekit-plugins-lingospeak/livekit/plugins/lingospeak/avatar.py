@@ -149,7 +149,7 @@ import sys
 import time
 from array import array
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -180,6 +180,8 @@ from ._engine import (
 )
 from ._frame_tap import FrameTap, frame_tap_dir_from_env
 from .metering import (
+    DEFAULT_CALLER_DISCONNECT_GRACE_S,
+    DEFAULT_CALLER_GONE_END_S,
     HostedLease,
     HttpServiceReporter,
     IntervalReporter,
@@ -613,6 +615,8 @@ class LingospeakAvatarConfig:
     interval_reporter: IntervalReporter | None = None
     report_key: str = ""
     meter_report_interval_s: float = 5.0
+    caller_disconnect_grace_s: float = DEFAULT_CALLER_DISCONNECT_GRACE_S
+    caller_gone_end_s: float = DEFAULT_CALLER_GONE_END_S
     meter_run_id: str = ""
     meter_run_digest: str = ""
     meter_scenario_digest: str = ""
@@ -737,6 +741,8 @@ class LingospeakAvatarConfig:
             guard,
             reporter,
             report_interval_s=self.meter_report_interval_s,
+            caller_disconnect_grace_s=self.caller_disconnect_grace_s,
+            caller_gone_end_s=self.caller_gone_end_s,
             on_stop=_on_stop,
             run_id=self.meter_run_id,
             run_digest=self.meter_run_digest,
@@ -3447,6 +3453,109 @@ def _forward_playback_events(generator: LingospeakVideoGenerator, target) -> Non
     generator.on("playback_scheduled", lambda ev: target.emit("playback_scheduled", ev))
 
 
+def _is_caller_participant(
+    participant, *, local_identity: str | None, sender_identity: str | None
+) -> bool:
+    """Whether a room participant is a caller, not the agent or this worker.
+
+    The participant kind decides when present (a caller joins as a
+    standard participant; the agent and any egress join with other
+    kinds). Without a kind, identity decides: anyone who is neither
+    the local worker nor the bound sender (the agent) is a caller.
+    """
+    identity = getattr(participant, "identity", None)
+    if not identity or identity == local_identity:
+        return False
+    kind = getattr(participant, "kind", None)
+    standard = getattr(rtc.ParticipantKind, "PARTICIPANT_KIND_STANDARD", None)
+    if kind is not None and standard is not None:
+        return kind == standard
+    return identity != sender_identity
+
+
+def _wire_caller_presence(
+    room: rtc.Room, config: LingospeakAvatarConfig, metering: MeteringSession | None
+) -> list:
+    """Tracks caller presence on `room` into hosted metering.
+
+    Seeds presence from the room's current remote participants, then
+    follows participant connect/disconnect events: speech counting
+    continues while any caller participant remains, and the metering
+    grace/gone clocks run from the last caller leaving. Agent and
+    worker participants never count as callers. A no-op returning no
+    handlers when metering is off. Returns `(room, event, callback)`
+    triples for `_unwire_caller_presence`.
+    """
+    if metering is None or not metering.enabled:
+        return []
+    local_identity = getattr(
+        getattr(room, "local_participant", None), "identity", None
+    )
+    caller_identities: set[str] = set()
+
+    def _note(participant, *, joining: bool) -> None:
+        identity = getattr(participant, "identity", None)
+        if not identity:
+            return
+        if joining:
+            caller_identities.add(identity)
+            metering.set_caller_connected(True)
+        else:
+            caller_identities.discard(identity)
+            if not caller_identities:
+                metering.set_caller_connected(False)
+
+    def _on_participant_connected(participant) -> None:
+        if _is_caller_participant(
+            participant,
+            local_identity=local_identity,
+            sender_identity=config.sender_identity,
+        ):
+            _note(participant, joining=True)
+
+    def _on_participant_disconnected(participant) -> None:
+        if _is_caller_participant(
+            participant,
+            local_identity=local_identity,
+            sender_identity=config.sender_identity,
+        ):
+            _note(participant, joining=False)
+
+    remote_participants = getattr(room, "remote_participants", None)
+    remotes = (
+        list(remote_participants.values())
+        if isinstance(remote_participants, Mapping)
+        else []
+    )
+    for participant in remotes:
+        if _is_caller_participant(
+            participant,
+            local_identity=local_identity,
+            sender_identity=config.sender_identity,
+        ):
+            caller_identities.add(participant.identity)
+    if remotes:
+        metering.set_caller_connected(bool(caller_identities))
+    room.on("participant_connected", _on_participant_connected)
+    room.on("participant_disconnected", _on_participant_disconnected)
+    return [
+        (room, "participant_connected", _on_participant_connected),
+        (room, "participant_disconnected", _on_participant_disconnected),
+    ]
+
+
+def _unwire_caller_presence(handlers: list) -> None:
+    """Removes handlers registered by `_wire_caller_presence`."""
+    for room, event, callback in handlers:
+        off = getattr(room, "off", None)
+        if not callable(off):
+            continue
+        try:
+            off(event, callback)
+        except Exception:
+            pass
+
+
 def _register_set_state_rpc(
     room: rtc.Room, config: LingospeakAvatarConfig, generator: LingospeakVideoGenerator
 ) -> None:
@@ -4274,6 +4383,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._sender_sent_state: AvatarState = "idle"
         self._sender_task: asyncio.Task | None = None
         self._sender_outputs: set[_ValidatedDataStreamAudioOutput] = set()
+        self._caller_presence_handlers: list = []
 
     @property
     def config(self) -> LingospeakAvatarConfig:
@@ -4619,6 +4729,9 @@ class LingospeakAvatarSession(_BaseAvatarSession):
                     schedule_rpc=False,
                 )
             _forward_playback_events(self._generator, self)
+            self._caller_presence_handlers = _wire_caller_presence(
+                worker_room, self._config, self._generator.metering
+            )
             await self._runner.start()
             self._wire_agent_state_events(agent_session)
             self._started = True
@@ -4661,6 +4774,8 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             await super().aclose()
 
     async def _teardown_worker(self) -> None:
+        _unwire_caller_presence(self._caller_presence_handlers)
+        self._caller_presence_handlers = []
         self._unwire_agent_state_events()
         self._sender_room = None
         self._clear_sender_output()
@@ -4723,6 +4838,7 @@ class AvatarWorker(
         self._receiver: DataStreamAudioReceiver | None = None
         self._disconnected: asyncio.Event | None = None
         self._started = False
+        self._caller_presence_handlers: list = []
 
     @property
     def config(self) -> LingospeakAvatarConfig:
@@ -4792,6 +4908,9 @@ class AvatarWorker(
                     on_engine_fatal=self._handle_generator_fatal,
                 )
             _forward_playback_events(self._generator, self)
+            self._caller_presence_handlers = _wire_caller_presence(
+                room, self._config, self._generator.metering
+            )
             await self._runner.start()
             self._started = True
         except BaseException:
@@ -4865,6 +4984,8 @@ class AvatarWorker(
         disconnects before the process exits; the first failure is
         re-raised after the last step.
         """
+        _unwire_caller_presence(self._caller_presence_handlers)
+        self._caller_presence_handlers = []
         runner, self._runner = self._runner, None
         generator, self._generator = self._generator, None
         self._receiver = None
