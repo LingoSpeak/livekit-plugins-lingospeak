@@ -17,8 +17,11 @@ from livekit.plugins.lingospeak import (
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
 )
-from livekit.plugins.lingospeak._engine import EngineFrame
-from livekit.plugins.lingospeak.avatar import _forward_playback_events
+from livekit.plugins.lingospeak._engine import EngineError, EngineFrame
+from livekit.plugins.lingospeak.avatar import (
+    LingospeakVideoGenerator,
+    _forward_playback_events,
+)
 from test_unit import FakeEngine, make_generator, tone_frames
 
 
@@ -585,6 +588,161 @@ def test_background_poke_failures_surface_as_fatal_engine_errors() -> None:
         finally:
             fake.armed = False
             task.cancel()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class _DyingEngine(FakeEngine):
+    """FakeEngine whose helper dies on the next poke once armed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.armed = False
+
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        if self.armed:
+            raise EngineError("helper died")
+        return super().pump_frames(presented)
+
+    def idle_frame(self, presented=None):  # type: ignore[override]
+        if self.armed:
+            raise EngineError("helper died")
+        return super().idle_frame(presented)
+
+
+def _fatal_generator(fake: FakeEngine, fatal_calls: list) -> LingospeakVideoGenerator:
+    config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0)
+    return LingospeakVideoGenerator(
+        config, engine=fake, on_engine_fatal=lambda: fatal_calls.append(1)
+    )
+
+
+async def _collect_items(gen, items: list) -> None:
+    async for item in gen:
+        items.append(item)
+
+
+def _segment_ends(items: list) -> list:
+    return [item for item in items if isinstance(item, AudioSegmentEnd)]
+
+
+def _speech_video_count(items: list) -> int:
+    return len(
+        [
+            item
+            for item in items
+            if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
+        ]
+    )
+
+
+async def _wait_speech_videos(items: list, count: int) -> None:
+    deadline = time.monotonic() + 10
+    while _speech_video_count(items) < count:
+        assert time.monotonic() < deadline, "speech never presented"
+        await asyncio.sleep(0.001)
+
+
+def test_helper_death_before_first_picture_ends_every_open_reply() -> None:
+    """Helper dies at the start: every queued reply still gets its end.
+
+    Both replies are pushed (and flushed) before any presentation.
+    The fatal path must yield one interrupted end per reply —
+    never-presented playback included — and then finish, instead of
+    returning silently for segments whose first picture never came.
+    """
+
+    async def scenario() -> None:
+        fake = _DyingEngine()
+        fake.armed = True
+        fatal_calls: list = []
+        gen = _fatal_generator(fake, fatal_calls)
+        items: list = []
+        try:
+            for _ in range(2):
+                for frame in tone_frames(24000, 0.4):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            task = asyncio.create_task(_collect_items(gen, items))
+            try:
+                await asyncio.wait_for(task, timeout=10)
+            finally:
+                task.cancel()
+            ends = _segment_ends(items)
+            assert len(ends) == 2, f"expected one end per reply, got {ends}"
+            assert all(end.interrupted for end in ends)
+            assert fatal_calls == [1]
+            assert gen.stats["engine_fatal"] == 1
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_helper_death_mid_speech_ends_every_open_reply() -> None:
+    """Helper dies mid-reply: playing and queued replies both end."""
+
+    async def scenario() -> None:
+        fake = _DyingEngine()
+        fatal_calls: list = []
+        gen = _fatal_generator(fake, fatal_calls)
+        items: list = []
+        try:
+            # Long first reply (100 frames) plus a short queued one:
+            # the queue only runs low (top-up pokes begin) while the
+            # first reply is presenting, so the death lands mid-speech
+            # with the second reply still unstarted.
+            for seconds in (4.0, 0.4):
+                for frame in tone_frames(24000, seconds):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            task = asyncio.create_task(_collect_items(gen, items))
+            try:
+                await _wait_speech_videos(items, 3)
+                fake.armed = True
+                await asyncio.wait_for(task, timeout=10)
+            finally:
+                task.cancel()
+            ends = _segment_ends(items)
+            assert len(ends) == 2, f"expected one end per reply, got {ends}"
+            assert all(end.interrupted for end in ends)
+            assert fatal_calls == [1]
+            assert gen.stats["engine_fatal"] == 1
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_helper_death_near_end_ends_the_reply() -> None:
+    """Helper dies near the end: the almost-played reply still gets its end."""
+
+    async def scenario() -> None:
+        fake = _DyingEngine()
+        fatal_calls: list = []
+        gen = _fatal_generator(fake, fatal_calls)
+        items: list = []
+        try:
+            for frame in tone_frames(24000, 0.8):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            task = asyncio.create_task(_collect_items(gen, items))
+            try:
+                # 0.8 s at 25 fps presents 20 speech frames; die with
+                # only the last few unpresented.
+                await _wait_speech_videos(items, 15)
+                fake.armed = True
+                await asyncio.wait_for(task, timeout=10)
+            finally:
+                task.cancel()
+            ends = _segment_ends(items)
+            assert len(ends) == 1, f"expected exactly one end, got {ends}"
+            assert ends[0].interrupted
+            assert _speech_video_count(items) >= 15
+            assert fatal_calls == [1]
+            assert gen.stats["engine_fatal"] == 1
+        finally:
             await gen.aclose()
 
     asyncio.run(scenario())

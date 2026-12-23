@@ -2038,6 +2038,40 @@ class LingospeakVideoGenerator(
             self._drain_reader_queue()
             self._top_up_queue()
             segment = self._yield_segment()
+            if self._fatal and segment is not None and not segment.end_pending:
+                # A reply opened after the fatal marking (a push racing
+                # the teardown) still owes its end ahead of the fatal
+                # return, exactly like the segments marked at death.
+                segment.end_pending = True
+                segment.end_interrupted = True
+                segment.end_after_frame = False
+            if (
+                not self._fatal
+                and segment is not None
+                and segment.flushed
+                and not segment.started
+                and not segment.end_interrupted
+                and not segment.end_after_frame
+                and not self._closing_drain_pending
+                and self._last_yielded_frame is None
+                and not self._queue
+                and not self._pending
+                and not self._background_poke_running()
+            ):
+                # A flushed segment that never presented, with nothing
+                # ever yielded (no cover picture exists to present
+                # while drawing), must prove the engine alive with one
+                # poke before the end branch can take its empty-queue
+                # shortcut: if the helper died before the first
+                # picture, that shortcut would yield a normal end for
+                # playback that never happened (and no poke would ever
+                # run again to notice the death). The poke's error path
+                # marks every open segment interrupted
+                # (clear-on-error), so the ends below come out fatal.
+                # Every other state keeps its existing cover/poke path
+                # (started segments cover with repeats behind a
+                # background poke; interrupted segments end at once).
+                await self._pump_pending()
             if (
                 segment is not None
                 and segment.end_pending
@@ -2050,18 +2084,15 @@ class LingospeakVideoGenerator(
                 self._segments.popleft()
                 if self._producer_segment is segment:
                     self._producer_segment = None
-                interrupted = segment.end_interrupted
+                interrupted = segment.end_interrupted or self._fatal
                 self._out_resampler = None
                 self._out_rate = None
-                if self._fatal and not segment.started:
-                    # The helper died before this segment presented: no
-                    # end is owed for playback that never happened.
-                    await self._finish_fatal()
-                    return
                 self._emit_playback_finished(segment, interrupted)
                 self._submit_pending_state()
                 yield AudioSegmentEnd(interrupted=interrupted)
-                if self._fatal:
+                if self._fatal and not self._segments:
+                    # Every open reply has had its end; only now may
+                    # the fatal finish run, never mid-queue.
                     await self._finish_fatal()
                     return
                 # Drain after the segment end, not before it: the runner
@@ -2069,7 +2100,7 @@ class LingospeakVideoGenerator(
                 # end, so closing frames yielded before the end would be
                 # truncated there (the presented fade cut to rest). After
                 # the end they present in full before the next idle frame.
-                if interrupted and self._closing_drain_pending:
+                if interrupted and self._closing_drain_pending and not self._fatal:
                     async for closing_frame in self._drain_closing_frames():
                         if self._tap is not None:
                             self._tap.video(
@@ -3173,12 +3204,6 @@ class LingospeakVideoGenerator(
         self._pending.clear()
         self._reset_feed_credit()
         for pending in self._segments:
-            # Only a started segment is owed an end: a segment that
-            # never presented (the helper died before its first frame)
-            # ends silently with the session, or it would yield an
-            # interrupted end for playback that never happened.
-            if not pending.started:
-                continue
             pending.end_pending = True
             pending.end_interrupted = True
             pending.end_after_frame = False
