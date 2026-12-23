@@ -2410,7 +2410,9 @@ class SlowPumpEngine(FakeEngine):
         if len(frames) >= 40:
             self.big_pump_started.set()
         if frames:
-            time.sleep(self.seconds_per_frame * len(frames))
+            # Parallel draw workers (six): batch wall time is one
+            # picture's draw per worker round, not per picture.
+            time.sleep(self.seconds_per_frame * -(-len(frames) // 6))
         return frames
 
 
@@ -2710,7 +2712,11 @@ def test_downstream_suspension_resume_drops_no_speech_and_never_bursts_past_cap(
             await producer
             videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
             tags = [bytes(v.data)[0] for v in videos if bytes(v.data)[0] != 255]
-            assert tags == list(range(61))
+            # Cover repeats may repeat the head picture while the
+            # first batch draws; the distinct sequence (and the drop
+            # counter below) is the completeness contract.
+            distinct = [t for i, t in enumerate(tags) if i == 0 or t != tags[i - 1]]
+            assert distinct == list(range(61))
             assert gen.stats["frames_dropped"] == 0
             assert max_queue <= 8
         finally:

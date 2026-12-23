@@ -2244,21 +2244,22 @@ class LingospeakVideoGenerator(
                         self._drain_reader_queue()
                         if self._queue or self._pending:
                             continue
-                    stop, item = await self._repeat_frame_paced(
-                        self._cover_source(),
-                        f"repeat-speech-start seg={segment.seq}",
-                        pair_silence=True,
-                    )
-                    if item is not None:
-                        for _paired in item if isinstance(item, tuple) else (item,):
-                            if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
-                                self._tap.video(_paired, idle=True, segment_seq=None)
-                            if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
-                                self._tap.audio(_paired, segment_seq=None)
-                            yield _paired
-                    if stop:
-                        return
-                    continue
+                    else:
+                        stop, item = await self._repeat_frame_paced(
+                            self._cover_source(),
+                            f"repeat-speech-start seg={segment.seq}",
+                            pair_silence=True,
+                        )
+                        if item is not None:
+                            for _paired in item if isinstance(item, tuple) else (item,):
+                                if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                    self._tap.video(_paired, idle=True, segment_seq=None)
+                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                    self._tap.audio(_paired, segment_seq=None)
+                                yield _paired
+                        if stop:
+                            return
+                        continue
                 if self._last_yielded_frame is not None:
                     # The reader thread owns mid-segment pokes now: wait
                     # for its next batch (repeats pace while it draws)
@@ -2274,11 +2275,18 @@ class LingospeakVideoGenerator(
                             self._drain_reader_queue()
                             if self._queue or self._pending:
                                 break
-                        # Empty landings pace like timeouts (a repeat
-                        # per cycle): the reader loops on empty batches
-                        # at whatever rate the engine answers, and an
-                        # unpaced landed-empty cycle floods the loop
-                        # (drain wakeups) and starves the feeder.
+                            # An empty landing falls through like an
+                            # empty inline poke did (segment-end checks
+                            # and the idle path below own the cadence
+                            # from here; repeating here instead would
+                            # starve the idle grace that ends segments).
+                            break
+                        if segment is not None and segment.end_pending:
+                            # An interrupt landed during the wait: fall
+                            # through to the segment-end checks now
+                            # instead of repeating out the wait bound
+                            # (the interrupted end owes prompt yields).
+                            break
                         waits += 1
                         if waits > 25:
                             break
@@ -2924,6 +2932,13 @@ class LingospeakVideoGenerator(
             if not self._reader_put(("batch", epoch)):
                 return
             self._wake_drain()
+            if not frames:
+                # Pace empty pokes: the real helper's sender already
+                # waits for its first frame, but an engine that answers
+                # empty instantly would otherwise spin this loop (and
+                # the drain wakeups) as fast as it can answer, starving
+                # the event loop and the executor behind the pump lock.
+                time.sleep(0.005)
 
     def _drain_reader_queue(self) -> None:
         """Moves reader-thread batches into the yield queues (event loop).
