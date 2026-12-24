@@ -305,6 +305,44 @@ def test_lead_in_frames_do_not_duplicate_voice_chunks():
     assert all(any(a.data) for a in audios), "silent audio frame yielded"
 
 
+def test_one_poke_drains_queued_holds_up_to_the_next_picture():
+    """The helper caps a poke at four frames; queued holds must not make the
+    drawn picture behind them wait for later pokes."""
+
+    def frame(hold):
+        return EngineFrame(
+            bgra=b"" if hold else bytes(WIDTH * HEIGHT * 4),
+            width=0 if hold else WIDTH,
+            height=0 if hold else HEIGHT,
+            audio_rate=RATE,
+            audio=array("f", [0.1] * CHUNK),
+            is_speech=True,
+            hold=hold,
+        )
+
+    class CappedEngine(TimedDrawEngine):
+        def __init__(self):
+            super().__init__()
+            self.queued = [frame(True) for _ in range(10)] + [frame(False)]
+
+        def pump_frames(self, presented=None):
+            batch, self.queued = self.queued[:4], self.queued[4:]
+            return batch
+
+    async def scenario():
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=CappedEngine())
+        try:
+            return gen._pump_with_lag(None, None)
+        finally:
+            await gen.aclose()
+
+    frames = asyncio.run(scenario())
+    assert [f.hold for f in frames] == [True] * 10 + [False]
+
+
 class HoldEngine(TimedDrawEngine):
     """Emits hold marks (no picture, the slot's own audio) for one
     window of drawn indexes, fast drawn frames elsewhere."""

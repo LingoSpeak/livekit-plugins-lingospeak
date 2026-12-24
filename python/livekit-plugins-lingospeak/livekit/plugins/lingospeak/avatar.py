@@ -237,6 +237,14 @@ HELPER_FEED_HEADROOM = 6
 # window then binds the feeder before the helper can draw anything, and
 # feeding crawls at the watchdog pace, so it gets a wide one.
 SKIP_AHEAD_FEED_HEADROOM = 32
+# The helper answers one poke with at most this many frames, holds
+# included, so skipped slots queue up in front of the next drawn picture.
+# While a full batch is nothing but holds, poke again (bounded) to drain
+# them: at one batch per poke the backlog outruns the voice and never
+# clears. A batch with a drawn picture ends the drain, so no newer picture
+# is queued behind a slightly late one to get it dropped.
+HELPER_POKE_BATCH_FRAMES = 4
+HOLD_DRAIN_MAX_POKES = 16
 # Draw-ahead buffer, in frames (~240 ms at 25 fps): drawn pictures are
 # built up to this level before a reply's first word, and a background
 # poke refills toward it in batches while the reply presents. Audio is
@@ -3726,7 +3734,17 @@ class LingospeakVideoGenerator(
         report = getattr(self._engine, "report_lag", None)
         if lag is not None and report is not None:
             report(lag)
-        return self._engine.pump_frames(presented)
+        frames = batch = self._engine.pump_frames(presented)
+        for _ in range(HOLD_DRAIN_MAX_POKES):
+            if (
+                len(batch) < HELPER_POKE_BATCH_FRAMES
+                or batch[-1].ends_reply
+                or not all(getattr(frame, "hold", False) for frame in batch)
+            ):
+                break
+            batch = self._engine.pump_frames(presented)
+            frames = [*frames, *batch]
+        return frames
 
     async def _pace(self) -> None:
         interval = 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
