@@ -46,6 +46,11 @@ class TimedDrawEngine:
         self.stall_at_drawn = 110
         self.stall_end = None
         self._stalled = False
+        self._lag = 0
+
+    def report_lag(self, lag):
+        """Jump-ahead like the helper: pictures the voice has passed become holds."""
+        self._lag = lag
 
     def feed(self, samples, sample_rate):
         self._pending.extend(samples)
@@ -86,12 +91,27 @@ class TimedDrawEngine:
             time.sleep(0.5)
             self.stall_end = time.monotonic()
         frames = []
+        jump_to = self._drawn + self._lag if self._lag > VIDEO_LAG_TOLERANCE_FRAMES else 0
+        self._lag = 0
         while self._pieces and (
             self._flushed or len(self._pieces) > LOOKAHEAD
         ):
             piece = self._pieces.popleft()
             index = self._drawn
             self._drawn += 1
+            if 0 < index < jump_to and not (self._flushed and index == self._fed - 1):
+                frames.append(
+                    EngineFrame(
+                        bgra=b"",
+                        width=WIDTH,
+                        height=HEIGHT,
+                        audio_rate=RATE,
+                        audio=array("f", piece),
+                        is_speech=any(abs(s) > 0.05 for s in piece),
+                        hold=True,
+                    )
+                )
+                continue
             slow = (
                 self.slow_range is not None
                 and self.slow_range[0] <= index < self.slow_range[1]

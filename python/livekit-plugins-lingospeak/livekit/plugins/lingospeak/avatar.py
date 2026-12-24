@@ -2017,7 +2017,10 @@ class LingospeakVideoGenerator(
             if cached is None:
                 await self._wait_audio_event(interval)
                 continue
-            stop, item = await self._repeat_frame_paced(cached, "repeat-pre-roll")
+            # The first word waits for this buffer, so no voice here.
+            stop, item = await self._repeat_frame_paced(
+                cached, "repeat-pre-roll", voice=False
+            )
             if item is not None:
                 yield item
             if stop:
@@ -2663,6 +2666,9 @@ class LingospeakVideoGenerator(
                         self._tap.video(repeat_frame, idle=True, segment_seq=None)
                     yield repeat_frame
                     continue
+                # Lateness is judged against the voice before this slot's
+                # chunk goes out with the picture.
+                voice_index = self._next_audio_index
                 audio = None
                 if audio_already_out:
                     # This chunk's voice already went out on the audio
@@ -2728,8 +2734,7 @@ class LingospeakVideoGenerator(
                 _late_drop = (
                     not frame.idle
                     and chunk_index is not None
-                    and chunk_index
-                    < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
+                    and chunk_index < voice_index - VIDEO_LAG_TOLERANCE_FRAMES
                     and any(
                         not queued.idle
                         and (queued_chunk := getattr(queued, "_lingospeak_chunk", None))
@@ -2851,13 +2856,10 @@ class LingospeakVideoGenerator(
                             time.monotonic() - wait_started
                         )
                         if late_item is not None:
-                            if self._tap is not None and isinstance(
-                                late_item, rtc.VideoFrame
-                            ):
-                                self._tap.video(
-                                    late_item, idle=True, segment_seq=None
-                                )
-                            yield late_item
+                            for _paired in late_item if isinstance(late_item, tuple) else (late_item,):
+                                if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                    self._tap.video(_paired, idle=True, segment_seq=None)
+                                yield _paired
                         if stop:
                             return
                     else:
@@ -2912,8 +2914,6 @@ class LingospeakVideoGenerator(
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                     self._tap.video(_paired, idle=True, segment_seq=None)
-                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
-                                    self._tap.audio(_paired, segment_seq=None)
                                 yield _paired
                         if stop:
                             return
@@ -2939,8 +2939,6 @@ class LingospeakVideoGenerator(
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                     self._tap.video(_paired, idle=True, segment_seq=None)
-                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
-                                    self._tap.audio(_paired, segment_seq=None)
                                 yield _paired
                         if stop:
                             return
@@ -3013,8 +3011,6 @@ class LingospeakVideoGenerator(
                                 for _paired in item if isinstance(item, tuple) else (item,):
                                     if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                         self._tap.video(_paired, idle=True, segment_seq=None)
-                                    if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
-                                        self._tap.audio(_paired, segment_seq=None)
                                     yield _paired
                             if stop:
                                 return
@@ -3104,8 +3100,6 @@ class LingospeakVideoGenerator(
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                     self._tap.video(_paired, idle=True, segment_seq=None)
-                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
-                                    self._tap.audio(_paired, segment_seq=None)
                                 yield _paired
                         if stop:
                             return
@@ -3155,9 +3149,10 @@ class LingospeakVideoGenerator(
                         self._cover_source(), "repeat-idle"
                     )
                     if item is not None:
-                        if self._tap is not None and isinstance(item, rtc.VideoFrame):
-                            self._tap.video(item, idle=True, segment_seq=None)
-                        yield item
+                        for _paired in item if isinstance(item, tuple) else (item,):
+                            if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                self._tap.video(_paired, idle=True, segment_seq=None)
+                            yield _paired
                     if stop:
                         return
                     continue
@@ -3201,8 +3196,6 @@ class LingospeakVideoGenerator(
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
                                     self._tap.video(_paired, idle=True, segment_seq=None)
-                                if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
-                                    self._tap.audio(_paired, segment_seq=None)
                                 yield _paired
                         if stop:
                             return
@@ -3789,24 +3782,31 @@ class LingospeakVideoGenerator(
         return task in done
 
     async def _repeat_frame_paced(
-        self, cached, kind: str
-    ) -> tuple[bool, rtc.VideoFrame | AudioSegmentEnd | None]:
+        self, cached, kind: str, *, voice: bool = True
+    ) -> tuple[bool, rtc.VideoFrame | tuple | AudioSegmentEnd | None]:
         """Paces one repeat of `cached` while an engine draw runs.
 
         Returns `(lease_stopped, item)`: item is the repeat VideoFrame,
-        or the interrupted AudioSegmentEnd (or None) when the hosted
-        lease stopped the generator mid-repeat, in which case the
-        caller yields the item if present and returns. Repeats carry
-        no audio at all (silence is never added inside a reply; the
-        voice presents from the fed audio path, see
-        `_audio_master_items`) and charge no playback or heard
-        counts; metering records them as idle frames, like every
-        other repeat site. Callers guard on a picture existing.
+        `(AudioFrame, VideoFrame)` when the reply's next voice chunk
+        is due in this slot, or the interrupted AudioSegmentEnd (or
+        None) when the hosted lease stopped the generator mid-repeat,
+        in which case the caller yields the item if present and
+        returns. Audio is the master clock: a slot inside a reply
+        that carried only a picture would put silence into the voice,
+        so the chunk goes out with it unless `voice` is false (before
+        the first word). Callers guard on a picture existing.
         """
         await self._pace()
+        segment = self._yield_segment() if voice else None
+        due = (
+            segment is not None
+            and not segment.end_pending
+            and (segment.started or segment.pre_roll_done)
+            and self._audio_out_head_for(segment)
+        )
         self.stats["idle_frames"] += 1
         if self.metering is not None:
-            ok = self.metering.record_frame(speech=False, idle=True)
+            ok = self.metering.record_frame(speech=due, idle=not due)
             if not ok:
                 lease_segment = await self._lease_stop_pending_end()
                 if lease_segment is None:
@@ -3820,6 +3820,9 @@ class LingospeakVideoGenerator(
                 kind,
             )
         repeat = self._repeat_frame(cached)
+        if due:
+            self.stats["frames_yielded"] += 1
+            return False, (self._pop_audio_out_frame(segment), repeat)
         return False, repeat
 
     def _repeat_frame(
