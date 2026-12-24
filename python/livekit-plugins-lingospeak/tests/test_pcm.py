@@ -497,7 +497,7 @@ def test_segment_longer_than_the_cap_is_interrupted() -> None:
             assert isinstance(item, AudioSegmentEnd)
             assert item.interrupted is True
             # The engine interrupt is queued on the feeder without
-            # awaiting it (ruling S); poll briefly for it to land.
+            # awaiting it; poll briefly for it to land.
             for _ in range(200):
                 if fake.interrupts >= 1:
                     break

@@ -229,7 +229,7 @@ DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 250
-# Feeder credit headroom, in 40 ms chunks (ENG-0.15 ruling S): the
+# Feeder credit headroom, in 40 ms chunks: the
 # feeder submits a feed to the helper only while helper-fed minus
 # helper-drawn stays within this. At 250 the writer queue holds up to
 # ten seconds of sound: the helper draws ahead on its own workers
@@ -240,7 +240,7 @@ FEED_CREDIT_FRAMES = 250
 HELPER_FEED_HEADROOM = 250
 POKE_TOPUP_FRAMES = 25
 # Pictures the reader thread may hold ahead of presentation in its
-# bounded queue (the ENG-0.15 split): the poke loop pauses at this
+# bounded queue: the poke loop pauses at this
 # depth, so the helper's own draw-ahead is the only deeper buffer.
 READER_QUEUE_FRAMES = 25
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
@@ -1100,7 +1100,7 @@ class LingospeakVideoGenerator(
             tap = FrameTap(tap_root)
             self._tap = tap if tap.enabled else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
-        # Writer thread (ENG-0.15 split): feeds, flush and interrupts
+        # Writer thread: feeds, flush and interrupts
         # run FIFO here, so a drawing poke on the reader thread never
         # delays voice behind it. Stale-epoch feeds drop at execution.
         self._write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-writer")
@@ -1116,7 +1116,7 @@ class LingospeakVideoGenerator(
         self._reader_arrived = asyncio.Event()
         self._reader_loop_ref: asyncio.AbstractEventLoop | None = None
         self._pump_lock = threading.Lock()
-        # Ruling S feeder: push_audio/push_pcm only enqueue voice chunks
+        # Feeder task: push_audio/push_pcm only enqueue voice chunks
         # here and return; _feed_loop owns the helper feed/flush/interrupt
         # submissions in FIFO order on the same executor.
         self._feed_queue: asyncio.Queue | None = None
@@ -1343,7 +1343,7 @@ class LingospeakVideoGenerator(
     async def _feed_loop(self) -> None:
         """Owns every push-path engine feed/flush/interrupt submission, in order.
 
-        Pushes only enqueue and return (ruling S), so a slow drawing
+        Pushes only enqueue and return, so a slow drawing
         batch on the single engine executor delays pictures only,
         never the voice entrance. Feeds are submitted without awaiting
         each one; feeding is credit-gated (helper-fed minus
@@ -1510,7 +1510,7 @@ class LingospeakVideoGenerator(
         and at most 384000, or `ValueError` is raised. After close, or
         while a hosted lease is dead, audio is dropped silently instead
         of raised. Audio frames only enqueue voice chunks and return at
-        once (ruling S: push never awaits the engine executor); the
+        once (push never awaits the engine executor); the
         feeder task owns helper feeds, and `flush_segment()` is the
         barrier that waits for queued feeds plus the engine tail flush.
         The interrupted end marker drops locally and queues the engine
@@ -1519,7 +1519,7 @@ class LingospeakVideoGenerator(
             return
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
-                # Ruling S: never await the executor here; the local drop
+                # never await the executor here; the local drop
                 # is synchronous and the engine interrupt follows queued
                 # feeds in the feeder's order.
                 self._interrupt_local()
@@ -1616,7 +1616,7 @@ class LingospeakVideoGenerator(
         expects one notification per stream segment it opened.
         """
         self._flush_input_buffer()
-        # Barrier (ruling S): the flush submits behind every queued feed
+        # Barrier: the flush submits behind every queued feed
         # on the feeder, so the engine tail lands after the segment's
         # last chunk; awaiting it here is bounded by the feeder credit
         # cap (one drawing batch), never by a whole reply's drawing.
@@ -1690,7 +1690,7 @@ class LingospeakVideoGenerator(
         self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
-        # Ruling S: chunk and queue for the feeder synchronously; the
+        # chunk and queue for the feeder synchronously; the
         # helper feed happens in the feeder task (credit and
         # segment-start gates live there), so push never waits behind a
         # drawing batch. Fed-chunk accounting moves to submit time.
@@ -1789,7 +1789,7 @@ class LingospeakVideoGenerator(
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
-        # Ruling S: atomically drop unsubmitted feeder work (event-loop
+        # atomically drop unsubmitted feeder work (event-loop
         # thread); the epoch bump below invalidates anything in flight.
         queue = self._feed_queue
         if queue is not None:
@@ -2086,7 +2086,7 @@ class LingospeakVideoGenerator(
                 if warmed_idle is not None:
                     warmed.append(warmed_idle)
                     # Seed the idle cover picture from the warmup draw:
-                    # with feeder pushes (ruling S) speech can present
+                    # with feeder pushes speech can present
                     # before any idle frame has yielded, and gap cover
                     # repeats must hold the rest picture, never the
                     # last speech pose frozen in silence.
@@ -2733,7 +2733,7 @@ class LingospeakVideoGenerator(
                 self._next_serial += 1
                 if not frame.idle:
                     drawn += 1
-        # Ruling S feeder credit: pictures the helper has actually
+        # Feeder credit: pictures the helper has actually
         # drawn (counted once, at first tagging) release feeder
         # headroom; counting yields or receives would drift across
         # replies and disable or wedge the cap.

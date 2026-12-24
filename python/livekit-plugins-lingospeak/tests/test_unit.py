@@ -2446,7 +2446,7 @@ class _SlowedBatchEngine(SlowPumpEngine):
 
 
 def test_slowed_draw_never_blocks_voice_push_and_keeps_mouth_span():
-    """Ruling S at 50 ms/picture: pushes return at once (the feeder owns
+    """At 50 ms per picture: pushes return at once (the feeder owns
     helper feeds), no pump batch exceeds the feeder headroom, the
     speech span has no yield hole, idle pictures stay under 2% of the
     span, and the mouth strip shows every speech picture once, in
@@ -2835,7 +2835,7 @@ def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
         try:
             # Eight 40 ms chunks fed ahead of any yield: at least the
             # engine lookahead, so drawable frames are merely in flight.
-            # Pushes only enqueue (ruling S); poll until the feeder has
+            # Pushes only enqueue; poll until the feeder has
             # submitted them to the helper.
             for frame in tone_frames(24000, 0.32):
                 await gen.push_audio(frame)
@@ -3188,7 +3188,7 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
 
     With generation running but the consumer parked (the loop suspended
     at a yield, so nothing can poke or interleave), a burst producer's
-    pushes all enqueue and return at once (ruling S: push is ungated),
+    pushes all enqueue and return at once (push is ungated),
     while the feeder stalls helper submissions at the frontier until
     the first speech frame yields and lifts the gate. The gate
     expiry is parked far away so the stall assertion cannot race the
@@ -3218,7 +3218,7 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
                     await gen.push_audio(frame)
 
             push_task = asyncio.ensure_future(push_all())
-            # Ruling S: push enqueues ungated and returns at once; the
+            # push enqueues ungated and returns at once; the
             # feeder applies the frontier gate to helper submissions.
             await asyncio.wait_for(push_task, timeout=5)
             push_task = None
