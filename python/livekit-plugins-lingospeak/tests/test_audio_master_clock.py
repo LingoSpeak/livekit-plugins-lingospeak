@@ -343,6 +343,33 @@ def test_one_poke_drains_queued_holds_up_to_the_next_picture():
     assert [f.hold for f in frames] == [True] * 10 + [False]
 
 
+def test_rest_lead_ins_do_not_fill_the_pre_roll():
+    """Only speech pictures count as drawn ahead of the first word."""
+
+    def frame(is_speech):
+        return EngineFrame(
+            bgra=bytes(WIDTH * HEIGHT * 4),
+            width=WIDTH,
+            height=HEIGHT,
+            audio_rate=RATE,
+            audio=array("f", [0.0] * CHUNK),
+            is_speech=is_speech,
+        )
+
+    async def scenario():
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=TimedDrawEngine())
+        try:
+            gen._queue_pumped([frame(False) for _ in range(6)] + [frame(True)])
+            return gen._drawn_buffered_count()
+        finally:
+            await gen.aclose()
+
+    assert asyncio.run(scenario()) == 1
+
+
 class HoldEngine(TimedDrawEngine):
     """Emits hold marks (no picture, the slot's own audio) for one
     window of drawn indexes, fast drawn frames elsewhere."""

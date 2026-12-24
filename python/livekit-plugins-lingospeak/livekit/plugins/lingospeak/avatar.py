@@ -1908,9 +1908,14 @@ class LingospeakVideoGenerator(
         return sum(1 for entry in self._audio_out if entry[1] == segment.seq)
 
     def _drawn_buffered_count(self) -> int:
-        """Drawn speech pictures queued ahead of presentation right now."""
-        return sum(1 for f in self._queue if not f.idle) + sum(
-            1 for f in self._pending if not f.idle
+        """Drawn speech pictures queued ahead of presentation right now.
+
+        Rest lead-ins hand their chunk indexes back, so they buffer
+        nothing: counting them starts the voice before enough input has
+        arrived for the helper to stay ahead of it.
+        """
+        return sum(
+            1 for f in (*self._queue, *self._pending) if f.is_speech and not f.idle
         )
 
     def _drawn_ahead_count(self) -> int:
