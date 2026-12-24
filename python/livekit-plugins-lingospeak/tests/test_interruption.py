@@ -270,7 +270,7 @@ def test_interrupt_does_not_preserve_tail_without_ends_reply_or_speech_tail() ->
         # run until the accounted frame count (queued + pending +
         # presented + dropped) stops growing. Queue depth alone is
         # not stable across the segment-start frontier (11 fed chunks
-        # since the mouth-check pre-roll cut) and the
+        # since the pre-roll cut) and the
         # newest-available stale sweep; quiescence is the stable
         # precondition the interrupt assertions below rely on.
         deadline = time.monotonic() + 5

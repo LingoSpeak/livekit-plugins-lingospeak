@@ -256,7 +256,7 @@ def test_midsegment_slow_poke_does_not_stall_capture():
 
 def test_slow_draws_do_not_shift_speech_pairing():
     # the voice-clock fix contract (audio is the master clock), as amended by the
-    # mouth-check: with every draw slow, the voice still presents
+    # With every draw slow, the voice still presents
     # every fed chunk on cadence, no silence frame is ever yielded
     # inside the reply, and speech pictures present in chunk order.
     # A late picture is skipped only to a newer queued speech picture;
@@ -264,7 +264,7 @@ def test_slow_draws_do_not_shift_speech_pairing():
     # two-frame tolerance (bounded by batch draw latency), so the
     # mouth stays on speech instead of falling to idle. Dropping
     # whole late batches (the previous contract) left dev replies
-    # 98% idle-loop pictures.
+    # idle-loop pictures.
     async def scenario():
         engine = SlowTransitionEngine(slow_mid=True)
         config = LingospeakAvatarConfig(
@@ -334,7 +334,7 @@ def test_slow_draws_do_not_shift_speech_pairing():
 
 
 def test_slow_tail_pump_does_not_shift_speech_pairing():
-    # The same the voice-clock fix contract (mouth-check amendment) on the
+    # The same contract on the
     # no-producer tail path: a reply segment can still be presenting
     # (started, tail frames not yet drawn) after the producer segment
     # is gone. The paced repeats covering a slow tail pump carry no

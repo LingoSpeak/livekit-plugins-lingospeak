@@ -2500,7 +2500,7 @@ class LingospeakVideoGenerator(
             # its voice time), presenting it late keeps the mouth on
             # speech while later draws catch up; sweeping it too hands
             # the slot to idle fallback and loses the mouth for the
-            # whole burst (the voice-clock fix mouth-check: 98% idle in speech).
+            # whole burst).
             while self._queue:
                 stale = self._queue[0]
                 stale_chunk = getattr(stale, "_lingospeak_chunk", None)

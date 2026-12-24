@@ -1992,7 +1992,7 @@ def test_late_batch_newest_speech_picture_presents_not_idle() -> None:
     stale sweep may skip ahead within the batch, but the newest queued
     speech picture still presents (late mouth), instead of the whole
     batch being dropped and idle fallback filling the reply
-    (the voice-clock fix mouth-check: 98% idle in speech on dev).
+   .
     """
 
     async def scenario() -> None:
