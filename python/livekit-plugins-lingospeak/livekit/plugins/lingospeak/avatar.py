@@ -2673,8 +2673,9 @@ class LingospeakVideoGenerator(
                 if audio_already_out:
                     # This chunk's voice already went out on the audio
                     # path; only its picture may still be owed (and may
-                    # be dropped as stale below).
-                    audio = None
+                    # be dropped as stale below). Its slot still carries the
+                    # next due chunk: a slot without voice is silence.
+                    audio = self._pop_audio_out_frame(segment)
                 elif (
                     not frame.idle
                     and chunk_index is not None
