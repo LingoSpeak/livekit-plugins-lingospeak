@@ -34,6 +34,7 @@ CMD_INTERRUPT = 3
 CMD_POKE = 4
 CMD_IDLE = 5
 CMD_STATE = 6
+CMD_LAG = 13
 CMD_SHUTDOWN = 11
 
 log = logging.getLogger("livekit.plugins.lingospeak")
@@ -71,6 +72,16 @@ def _parse_version_tuple(text) -> tuple[int, int, int] | None:
         return tuple(int(part) for part in parts)  # type: ignore[return-value]
     except ValueError:
         return None
+
+
+def _ready_names_cap(payload: bytes, cap: str) -> bool:
+    """True when the ready payload's `caps` list names `cap`."""
+    try:
+        parsed = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    caps = parsed.get("caps") if isinstance(parsed, dict) else None
+    return isinstance(caps, list) and cap in caps
 
 
 def _parse_ready_capability(payload: bytes) -> tuple[str | None, bool]:
@@ -218,7 +229,7 @@ def _parse_frame(payload: bytes) -> EngineFrame:
 
 
 def _parse_hold(payload: bytes) -> EngineFrame:
-    """One RC2 hold mark (kind 12): a skipped due-grid slot, audio only.
+    """One hold mark (kind 12): a skipped picture slot, audio only.
 
     The picture is a repeat of the previous one; the slot's own audio
     rides along so the caller can present it on the sound clock (the
@@ -283,6 +294,7 @@ class SubprocessEngine:
         self._broken = False
         self.helper_version: str | None = None
         self._state_supported = False
+        self._skip_supported = False
         self._warned_legacy_state = False
         self._stderr_lines: deque[str] = deque(maxlen=50)
         self._stderr_log_window_start = time.monotonic()
@@ -341,6 +353,7 @@ class SubprocessEngine:
         if kind != MSG_READY:
             raise EngineError(f"the helper sent an unexpected first message (kind {kind})")
         self.helper_version, self._state_supported = _parse_ready_capability(payload)
+        self._skip_supported = _ready_names_cap(payload, "skip_ahead")
 
     def _drain_stderr(self) -> None:
         assert self._proc.stderr is not None
@@ -472,6 +485,15 @@ class SubprocessEngine:
         payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
             self._write_message(CMD_INTERRUPT, payload)
+
+    def report_lag(self, lag: int) -> None:
+        """Tells a helper that supports it how many pictures the voice is past
+        the newest picture received (negative while pictures are ahead), so it
+        skips pictures the voice has passed instead of drawing them late."""
+        if not self._skip_supported:
+            return
+        with self._lock:
+            self._write_message(CMD_LAG, struct.pack("<q", lag))
 
     def pump_frames(self, presented: int | None = None) -> list[EngineFrame]:
         """Pokes the engine until it has nothing drawn, and returns every frame drawn.

@@ -84,12 +84,16 @@ async def _collect(gen, until_end: bool = True) -> list:
 
 def _audio_samples(items: list) -> array:
     out = array("f")
-    for item in items:
-        if isinstance(item, rtc.AudioFrame):
-            assert any(item.data), "silent audio frame yielded inside a reply"
-            data = array("h")
-            data.frombytes(bytes(item.data))
-            out.extend(v / 32768.0 for v in data)
+    voice = [item for item in items if isinstance(item, rtc.AudioFrame)]
+    # The helper draws a closing fade after the last fed chunk; its
+    # silent frames follow the voice and are not part of it.
+    while voice and not any(voice[-1].data):
+        voice.pop()
+    for item in voice:
+        assert any(item.data), "silent audio frame yielded inside a reply"
+        data = array("h")
+        data.frombytes(bytes(item.data))
+        out.extend(v / 32768.0 for v in data)
     return out
 
 

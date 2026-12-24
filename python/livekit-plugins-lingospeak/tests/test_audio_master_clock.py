@@ -286,7 +286,7 @@ def test_lead_in_frames_do_not_duplicate_voice_chunks():
 
 
 class HoldEngine(TimedDrawEngine):
-    """Emits RC2 hold marks (no picture, the slot's own audio) for one
+    """Emits hold marks (no picture, the slot's own audio) for one
     window of drawn indexes, fast drawn frames elsewhere."""
 
     def __init__(self):

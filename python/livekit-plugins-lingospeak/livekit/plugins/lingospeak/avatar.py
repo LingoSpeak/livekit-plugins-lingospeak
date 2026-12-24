@@ -228,15 +228,15 @@ SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 # HELPER_FEED_HEADROOM chunks: the feeder submits a
-# feed only while helper-fed minus helper-drawn stays within this.
-# The bound must stay well above one poke batch plus the helper
-# look-ahead: at single-batch headroom a real-time sender binds the
-# credit before the drawable backlog lands, and the feeder then
-# crawls at the watchdog pace (one feed per wait expiry) while the
-# helper starves. One poke batch is bounded on the helper side, and
-# late pictures are dropped here, so a wider feed window only risks
-# drawing pictures presentation later drops, never added silence.
-HELPER_FEED_HEADROOM = 32
+# feed only while helper-fed minus helper-drawn stays within this, so
+# one pump batch draws at most HEADROOM - ENGINE_LOOKAHEAD_FRAMES
+# pictures (~4) and never occupies the executor for seconds.
+HELPER_FEED_HEADROOM = 6
+# A helper that skips pictures bounds its own poke batch, and holds a
+# quiet stretch undrawn until it has heard well past it. A narrow
+# window then binds the feeder before the helper can draw anything, and
+# feeding crawls at the watchdog pace, so it gets a wide one.
+SKIP_AHEAD_FEED_HEADROOM = 32
 # Draw-ahead buffer, in frames (~240 ms at 25 fps): drawn pictures are
 # built up to this level before a reply's first word, and a background
 # poke refills toward it in batches while the reply presents. Audio is
@@ -1419,7 +1419,11 @@ class LingospeakVideoGenerator(
                         or segment is not self._yield_segment()
                     )
                     and self._helper_fed_chunks - self._helper_drawn_chunks
-                    > HELPER_FEED_HEADROOM
+                    > (
+                        SKIP_AHEAD_FEED_HEADROOM
+                        if getattr(self._engine, "_skip_supported", False)
+                        else HELPER_FEED_HEADROOM
+                    )
                 ):
                     # Watchdog: a consumer parked with no draws must not
                     # wedge the feeder (and with it the flush barrier)
@@ -2512,14 +2516,19 @@ class LingospeakVideoGenerator(
                 # non-speech lead-in/tail pictures whose chunk
                 # the voice has already passed are stale too; presenting
                 # them burns pace slots with no audio (voice stalls).
-                if not (
+                passed_hold = (
+                    getattr(stale, "hold", False)
+                    and stale_chunk is not None
+                    and stale_chunk < self._next_audio_index
+                )
+                if not passed_hold and not (
                     not stale.idle
                     and stale_chunk is not None
                     and stale_chunk
                     < self._next_audio_index - VIDEO_LAG_TOLERANCE_FRAMES
                 ):
                     break
-                if not any(
+                if not passed_hold and not any(
                     not queued.idle
                     and (queued_chunk := getattr(queued, "_lingospeak_chunk", None))
                     is not None
@@ -2528,8 +2537,9 @@ class LingospeakVideoGenerator(
                 ):
                     break
                 self._queue.popleft()
-                self.stats["frames_dropped"] += 1
-                self.stats["late_video_dropped"] += 1
+                if not passed_hold:
+                    self.stats["frames_dropped"] += 1
+                    self.stats["late_video_dropped"] += 1
                 if stale.ends_reply:
                     stale_segment = self._yield_segment()
                     if stale_segment is None:
@@ -2671,20 +2681,11 @@ class LingospeakVideoGenerator(
                     # Idle/rest pictures never block the voice: present
                     # the next fed chunk with this slot if one is due.
                     audio = self._pop_audio_out_frame(segment)
-                if (
-                    audio is None
-                    and not frame.idle
-                    and not audio_already_out
-                    and frame.is_speech
-                ):
+                if audio is None and not frame.idle and not audio_already_out:
                     # Fallback: no matching voice chunk (helper audio
                     # only, or an attribution the voice queue does not
                     # match) - present the drawn frame's own audio with
-                    # the original accounting. Non-speech pictures
-                    # (lead-in and tail) never take this fallback: with
-                    # no fed chunk due they present video-only, so a
-                    # tail picture's drawn silence is never yielded as
-                    # segment audio. The voice entries this
+                    # the original accounting. The voice entries this
                     # chunk supersedes are dropped unpresented, never
                     # yielded again later: a helper whose first reply
                     # frames are non-speech lead-ins shifts drawn
@@ -2755,11 +2756,13 @@ class LingospeakVideoGenerator(
                             segment.end_interrupted = False
                             segment.end_after_frame = True
                     continue
-                self._note_yielded(frame)
+                if not getattr(frame, "hold", False):
+                    # A hold names no delivered picture, so it never anchors.
+                    self._note_yielded(frame)
                 self._last_yielded_chunk = chunk_index
                 self._log_frame_yield(self._yield_kind(frame), frame)
                 if getattr(frame, "hold", False):
-                    # RC2 hold: no picture was drawn for this slot; repeat
+                    # Skipped picture: no picture was drawn for this slot; repeat
                     # the last presented one (this slot's voice already
                     # presented above). With no picture to hold yet the
                     # slot presents audio only.
@@ -3677,7 +3680,8 @@ class LingospeakVideoGenerator(
             # presentation has passed. Older helpers get the legacy
             # empty payload.
             frames = await self._run_engine(
-                self._engine.pump_frames,
+                self._pump_with_lag,
+                self._voice_lag(),
                 self._last_presented_serial
                 if self._helper_anchored((0, 2, 20))
                 else None,
@@ -3714,6 +3718,21 @@ class LingospeakVideoGenerator(
         self._midsegment_waits = 0
         self._queue_pumped(frames)
         return True
+
+    def _voice_lag(self) -> int | None:
+        """Pictures the presented voice is past the newest picture received,
+        while a segment is presenting; None otherwise."""
+        segment = self._yield_segment()
+        if segment is None or not segment.started or segment.first_chunk_index is None:
+            return None
+        return self._next_audio_index - self._next_drawn_index
+
+    def _pump_with_lag(self, lag: int | None, presented: int | None) -> list:
+        """Engine-thread poke: reports the voice lag, then pumps."""
+        report = getattr(self._engine, "report_lag", None)
+        if lag is not None and report is not None:
+            report(lag)
+        return self._engine.pump_frames(presented)
 
     async def _pace(self) -> None:
         interval = 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
