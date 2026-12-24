@@ -2670,11 +2670,20 @@ class LingospeakVideoGenerator(
                     # Idle/rest pictures never block the voice: present
                     # the next fed chunk with this slot if one is due.
                     audio = self._pop_audio_out_frame(segment)
-                if audio is None and not frame.idle and not audio_already_out:
+                if (
+                    audio is None
+                    and not frame.idle
+                    and not audio_already_out
+                    and frame.is_speech
+                ):
                     # Fallback: no matching voice chunk (helper audio
                     # only, or an attribution the voice queue does not
                     # match) - present the drawn frame's own audio with
-                    # the original accounting. The voice entries this
+                    # the original accounting. Non-speech pictures
+                    # (lead-in and tail) never take this fallback: with
+                    # no fed chunk due they present video-only, so a
+                    # tail picture's drawn silence is never yielded as
+                    # segment audio. The voice entries this
                     # chunk supersedes are dropped unpresented, never
                     # yielded again later: a helper whose first reply
                     # frames are non-speech lead-ins shifts drawn
