@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The standalone avatar worker now publishes served-by participant
+  attributes after joining the room: the package version, the helper
+  digest hashed from the resolved helper binary at startup, and the
+  serving image digest when the deployment supplies it through the
+  environment. An image digest that was not supplied is left unset.
 - Added public compatibility checks covering the supported Python
   and Node versions, the Pipecat package, package metadata, and the
   open-source LiveKit server.
@@ -23,6 +28,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Hosted speech metering now stops counting while the caller is
+  disconnected, with a 5 second grace after a drop and the call
+  ending after 60 seconds without a caller.
+- Failed interval reports now back off instead of retrying immediately,
+  and repeated failures log at most once per minute per call.
 - Fixed the missing helper binary message and a stall when closing
   the avatar iterator on Python 3.11.
 - Removed internal build details from shipped engine documentation

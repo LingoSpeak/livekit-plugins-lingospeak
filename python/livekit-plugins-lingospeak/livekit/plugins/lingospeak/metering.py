@@ -20,6 +20,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import random
 import time
 import urllib.error
 import urllib.request
@@ -46,6 +47,10 @@ __all__ = [
     "MeteringSession",
     "METER_ENVELOPE_V2",
     "USER_AGENT",
+    "DEFAULT_REPORT_INTERVAL_S",
+    "DEFAULT_CALLER_DISCONNECT_GRACE_S",
+    "DEFAULT_CALLER_GONE_END_S",
+    "retry_backoff_delay_s",
     "path_digest",
     "sha256_digest",
 ]
@@ -55,6 +60,33 @@ log = logging.getLogger(__name__)
 METER_ENVELOPE_V2: int = 2
 
 USER_AGENT: str = f"livekit-plugins-lingospeak/{_PACKAGE_VERSION} (+https://lingospeak.ai)"
+
+DEFAULT_REPORT_INTERVAL_S: float = 5.0
+
+DEFAULT_CALLER_DISCONNECT_GRACE_S: float = 5.0
+
+DEFAULT_CALLER_GONE_END_S: float = 60.0
+
+REPORT_RETRY_INITIAL_DELAY_S: float = 0.25
+
+REPORT_RETRY_MAX_DELAY_S: float = 30.0
+
+REPORT_FAILURE_LOG_INTERVAL_S: float = 60.0
+
+
+def retry_backoff_delay_s(consecutive_failures: int, jitter_factor: float) -> float:
+    """Pause before the next retry after `consecutive_failures` failures.
+
+    The base delay starts at 0.25s and doubles per consecutive failure,
+    capped at 30s, scaled by `jitter_factor` (1.0 is no jitter; the
+    session default draws uniformly from 0.75 to 1.25) and capped again
+    at 30s so jitter never exceeds the cap."""
+    failures = max(0, int(consecutive_failures))
+    if failures >= 7:
+        base = REPORT_RETRY_MAX_DELAY_S
+    else:
+        base = REPORT_RETRY_INITIAL_DELAY_S * (2.0**failures)
+    return min(REPORT_RETRY_MAX_DELAY_S, max(0.0, base * float(jitter_factor)))
 
 
 class StopReason(str, Enum):
@@ -68,6 +100,7 @@ class StopReason(str, Enum):
     UNAUTHENTICATED = "unauthenticated"
     NO_LEASE = "no_lease"
     STOPPED = "stopped"
+    CALLER_DISCONNECTED_TIMEOUT = "caller_disconnected_timeout"
 
 
 _ERROR_CODE_REASONS = {
@@ -760,11 +793,14 @@ class MeterInterval:
 class ReportOutcome:
     """One report attempt's outcome: `status` is `ack`, `retry` or
     `stop`; `reason` carries the stop reason's value on `stop`; `lease`
-    carries any lease returned with an `ack`."""
+    carries any lease returned with an `ack`; `http_status` carries the
+    last HTTP status seen when `status` is `retry` (`None` when the
+    transport raised instead of answering)."""
 
     status: str
     reason: str = ""
     lease: HostedLease | None = None
+    http_status: int | None = None
 
 
 @runtime_checkable
@@ -960,12 +996,12 @@ class HttpServiceReporter:
 
     async def _send_interval_once(
         self, interval: MeterInterval, url: str, headers: dict, body: bytes
-    ) -> ReportOutcome | None:
+    ) -> tuple[ReportOutcome | None, int | None]:
         status, response_body = await self._call_transport("POST", url, headers, body)
         if status is None or status == 429 or status >= 500:
-            return None
+            return None, status
         if 200 <= status < 300:
-            return ReportOutcome(status="ack", lease=self._lease_from_interval_ack(interval, response_body))
+            return ReportOutcome(status="ack", lease=self._lease_from_interval_ack(interval, response_body)), status
         if status == 409:
             reason = _stop_reason_from_body(response_body)
         elif status == 402:
@@ -983,11 +1019,12 @@ class HttpServiceReporter:
                     interval.seq,
                     status,
                 )
-        return ReportOutcome(status="stop", reason=reason.value)
+        return ReportOutcome(status="stop", reason=reason.value), status
 
     async def _send_interval(self, interval: MeterInterval, attempts: int) -> ReportOutcome:
         attempts = max(1, int(attempts))
         url = f"{self.base_url}/v1/service/hosted/intervals"
+        last_status: int | None = None
         for attempt in range(attempts):
             try:
                 body = json.dumps(interval.envelope(), sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -999,7 +1036,7 @@ class HttpServiceReporter:
                 signature = self._signature_header(body)
                 if signature is not None:
                     headers["X-Lingospeak-Signature"] = signature
-                outcome = await self._send_interval_once(interval, url, headers, body)
+                outcome, last_status = await self._send_interval_once(interval, url, headers, body)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1008,7 +1045,7 @@ class HttpServiceReporter:
                 return outcome
             if attempt + 1 < attempts:
                 await self._sleep_delay(self.backoff_s * (2**attempt))
-        return ReportOutcome(status="retry")
+        return ReportOutcome(status="retry", http_status=last_status)
 
     async def _drain_locked(self, attempts_per_interval: int) -> ReportOutcome:
         last_lease: HostedLease | None = None
@@ -1247,7 +1284,9 @@ class IntervalAccumulator:
         guard: LeaseGuard,
         *,
         frame_s: float = 0.04,
-        report_interval_s: float = 5.0,
+        report_interval_s: float = DEFAULT_REPORT_INTERVAL_S,
+        caller_disconnect_grace_s: float = DEFAULT_CALLER_DISCONNECT_GRACE_S,
+        caller_gone_end_s: float = DEFAULT_CALLER_GONE_END_S,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
         emit: Callable[[MeterInterval], None],
@@ -1258,10 +1297,23 @@ class IntervalAccumulator:
         avatar_digest: str = "",
     ) -> None:
         """Accumulates `frame_s` seconds per recorded frame into pending
-        counters, handing each flushed `MeterInterval` to `emit`."""
+        counters, handing each flushed `MeterInterval` to `emit`.
+
+        Speech counts only while the caller is connected, plus up to
+        `caller_disconnect_grace_s` after the caller disconnects.
+        `set_caller_connected` feeds that state; it starts connected,
+        so callers that never report presence keep the legacy
+        behavior. Raises `ValueError` for a negative grace or gone
+        timeout."""
+        if float(caller_disconnect_grace_s) < 0 or float(caller_gone_end_s) < 0:
+            raise ValueError("caller disconnect grace and gone timeout must be non-negative")
         self.guard = guard
         self.frame_s = float(frame_s)
         self.report_interval_s = float(report_interval_s)
+        self.caller_disconnect_grace_s = float(caller_disconnect_grace_s)
+        self.caller_gone_end_s = float(caller_gone_end_s)
+        self._caller_connected = True
+        self._caller_disconnected_mono: float | None = None
         self.clock = clock
         self.wall = wall
         self.emit = emit
@@ -1313,18 +1365,69 @@ class IntervalAccumulator:
         """Alias of `pending_speaking_s` (the same counter)."""
         return self._speaking_s
 
+    def set_caller_connected(self, connected: bool) -> None:
+        """Records caller presence. The first disconnect starts the
+        grace and gone clocks; reconnecting clears both. A repeated
+        disconnect while already disconnected changes nothing, so the
+        absence stays measured from the original drop."""
+        if connected:
+            self._caller_connected = True
+            self._caller_disconnected_mono = None
+            return
+        if self._caller_connected:
+            self._caller_connected = False
+            try:
+                self._caller_disconnected_mono = float(self.clock())
+            except Exception:
+                self._caller_disconnected_mono = 0.0
+
+    @property
+    def caller_connected(self) -> bool:
+        """Whether the caller is currently reported connected."""
+        return self._caller_connected
+
+    @property
+    def caller_disconnected_s(self) -> float | None:
+        """Seconds since the caller disconnected, or `None` while connected."""
+        if self._caller_connected or self._caller_disconnected_mono is None:
+            return None
+        try:
+            return max(0.0, float(self.clock()) - self._caller_disconnected_mono)
+        except Exception:
+            return 0.0
+
+    def caller_speech_allowed(self) -> bool:
+        """Whether this moment's speech counts: the caller is connected,
+        or the disconnect is still within the grace window."""
+        disconnected_for = self.caller_disconnected_s
+        if disconnected_for is None:
+            return True
+        return disconnected_for < self.caller_disconnect_grace_s
+
+    def caller_gone_timed_out(self) -> bool:
+        """Whether the caller has been continuously disconnected for at
+        least `caller_gone_end_s`."""
+        disconnected_for = self.caller_disconnected_s
+        return disconnected_for is not None and disconnected_for >= self.caller_gone_end_s
+
     def record_frame(self, *, speech: bool, idle: bool) -> bool:
         """Records one frame; returns `False` (recording nothing) when
         the guard rejects it.
 
-        Adds `frame_s` to served time, and to speaking time only for a
-        speech frame that is not idle. Flushes a non-final interval
-        when pending served time reaches `report_interval_s`."""
+        Adds `frame_s` to served time always (served measures the
+        worker's own frame production, which does not stop at a caller
+        drop), and to speaking time only for a speech frame that is not
+        idle while speech counts (see `caller_speech_allowed`).
+        Speaking is the priced quantity, so freezing it is what stops
+        charging unheard speech; served keeps flowing so intervals
+        keep flushing on cadence through a drop and a reconnect
+        continues the same lease. Flushes a non-final interval when
+        pending served time reaches `report_interval_s`."""
         if not self.guard.check():
             return False
         self._served_s += self.frame_s
         self._total_served_s += self.frame_s
-        if speech and not idle:
+        if speech and not idle and self.caller_speech_allowed():
             self._speaking_s += self.frame_s
             self._total_speaking_s += self.frame_s
         self._frame_seq += 1
@@ -1402,14 +1505,18 @@ class MeteringSession:
         guard: LeaseGuard,
         reporter: IntervalReporter,
         *,
-        report_interval_s: float = 5.0,
+        report_interval_s: float = DEFAULT_REPORT_INTERVAL_S,
         frame_s: float = 0.04,
         clock: Callable[[], float] | None = None,
         wall: Callable[[], float] | None = None,
         poll_s: float = 0.05,
         renew_before_s: float = 3.0,
         drain_timeout_s: float = 5.0,
+        caller_disconnect_grace_s: float = DEFAULT_CALLER_DISCONNECT_GRACE_S,
+        caller_gone_end_s: float = DEFAULT_CALLER_GONE_END_S,
         on_stop: Callable[[StopReason], None] | None = None,
+        retry_sleep: Callable[[float], Awaitable[None]] | None = None,
+        retry_jitter: Callable[[], float] | None = None,
         queue_max: int = 240,
         run_id: str = "",
         run_digest: str = "",
@@ -1420,7 +1527,10 @@ class MeteringSession:
         """Owns an `IntervalAccumulator` feeding `reporter` through a
         bounded queue (`queue_max` intervals).
 
-        `clock`/`wall` default to the guard's. `on_stop(reason)`, when
+        `clock`/`wall` default to the guard's. `retry_sleep` defaults to
+        `asyncio.sleep` and pauses between a failed interval report and
+        its drain retry; `retry_jitter` defaults to a uniform draw from
+        0.75 to 1.25 scaling the retry backoff. `on_stop(reason)`, when
         given, runs after the guard's own stop callback; stop callback
         exceptions are logged, not raised. Raises `ValueError` when
         `queue_max` is below 1."""
@@ -1434,9 +1544,19 @@ class MeteringSession:
         self._poll_s = float(poll_s)
         self._renew_before_s = float(renew_before_s)
         self._drain_timeout_s = float(drain_timeout_s)
+        self._caller_disconnect_grace_s = float(caller_disconnect_grace_s)
+        self._caller_gone_end_s = float(caller_gone_end_s)
         self._user_on_stop = on_stop
         resolved_clock = clock if clock is not None else getattr(guard, "clock", time.monotonic)
         resolved_wall = wall if wall is not None else getattr(guard, "wall", time.time)
+        self._clock = resolved_clock
+        self._retry_sleep = retry_sleep if retry_sleep is not None else asyncio.sleep
+        self._retry_jitter = (
+            retry_jitter if retry_jitter is not None else (lambda: random.uniform(0.75, 1.25))
+        )
+        self._consecutive_report_failures = 0
+        self._last_failure_log_mono: float | None = None
+        self._suppressed_failure_logs = 0
         self._queue: asyncio.Queue | None = None
         self._reporter_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
@@ -1452,6 +1572,8 @@ class MeteringSession:
             guard,
             frame_s=frame_s,
             report_interval_s=report_interval_s,
+            caller_disconnect_grace_s=caller_disconnect_grace_s,
+            caller_gone_end_s=caller_gone_end_s,
             clock=resolved_clock,
             wall=resolved_wall,
             emit=self._enqueue,
@@ -1510,6 +1632,15 @@ class MeteringSession:
         if not self.enabled:
             return True
         return self.accumulator.record_frame(speech=speech, idle=idle)
+
+    def set_caller_connected(self, connected: bool) -> None:
+        """Feeds caller presence to the accumulator (see
+        `IntervalAccumulator.set_caller_connected`). The watchdog
+        stops the guard with `CALLER_DISCONNECTED_TIMEOUT` once the
+        caller has been continuously gone for `caller_gone_end_s`;
+        a reconnect before that clears the timer and counting
+        resumes on the same lease and interval sequence."""
+        self.accumulator.set_caller_connected(connected)
 
     def flush(self, *, final: bool = False) -> MeterInterval | None:
         """Flushes the accumulator; `None` when metering is disabled
@@ -1570,31 +1701,58 @@ class MeteringSession:
         self._intervals_dropped += queued + 1
         self._clear_queue()
 
+    def _reset_report_failures(self) -> None:
+        self._consecutive_report_failures = 0
+        self._last_failure_log_mono = None
+        self._suppressed_failure_logs = 0
+
+    def _log_report_failure(self, interval: MeterInterval, http_status: object) -> None:
+        try:
+            now_mono = float(self._clock())
+        except Exception:
+            now_mono = time.monotonic()
+        if (
+            self._last_failure_log_mono is not None
+            and now_mono - self._last_failure_log_mono < REPORT_FAILURE_LOG_INTERVAL_S
+        ):
+            self._suppressed_failure_logs += 1
+            return
+        suppressed = self._suppressed_failure_logs
+        self._suppressed_failure_logs = 0
+        self._last_failure_log_mono = now_mono
+        log.warning(
+            "hosted interval report failed lease_id=%s seq=%s http_status=%s attempt=%s suppressed=%s",
+            interval.lease_id,
+            interval.seq,
+            http_status if http_status is not None else "none",
+            self._consecutive_report_failures,
+            suppressed,
+        )
+
     async def _reporter_loop(self) -> None:
         queue = self._queue
         assert queue is not None
         while True:
             interval = await queue.get()
             try:
+                failure_status: object = None
                 try:
                     outcome = await _maybe_await(self.reporter.report(interval))
                 except LeaseRejected as exc:
                     outcome = ReportOutcome(status="stop", reason=exc.reason.value)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    log.warning(
-                        "hosted interval report failed lease_id=%s seq=%s",
-                        interval.lease_id,
-                        interval.seq,
-                    )
+                except Exception as exc:
+                    failure_status = type(exc).__name__
                     outcome = ReportOutcome(status="retry")
                 if outcome is None:
                     self._intervals_acked += 1
+                    self._reset_report_failures()
                     continue
                 status = getattr(outcome, "status", "")
                 if status == "ack":
                     self._intervals_acked += 1
+                    self._reset_report_failures()
                     lease = getattr(outcome, "lease", None)
                     if lease is not None:
                         self.guard.accept_renewal(lease)
@@ -1602,12 +1760,14 @@ class MeteringSession:
                     self._handle_stop(_to_stop_reason(getattr(outcome, "reason", "")))
                     break
                 else:
-                    log.warning(
-                        "hosted interval retry lease_id=%s seq=%s reporter retains the interval",
-                        interval.lease_id,
-                        interval.seq,
+                    if failure_status is None:
+                        failure_status = getattr(outcome, "http_status", None)
+                    failure_index = self._consecutive_report_failures
+                    self._consecutive_report_failures += 1
+                    self._log_report_failure(interval, failure_status)
+                    await self._maybe_retry_sleep(
+                        retry_backoff_delay_s(failure_index, self._retry_jitter())
                     )
-                    await asyncio.sleep(0.25)
                     drain = getattr(self.reporter, "drain", None)
                     if callable(drain):
                         try:
@@ -1626,8 +1786,13 @@ class MeteringSession:
                         if drain_outcome is not None and getattr(drain_outcome, "status", None) == "stop":
                             self._handle_stop(_to_stop_reason(getattr(drain_outcome, "reason", "")))
                             break
+                        if drain_outcome is not None and getattr(drain_outcome, "status", None) == "ack":
+                            self._reset_report_failures()
             finally:
                 queue.task_done()
+
+    async def _maybe_retry_sleep(self, delay: float) -> None:
+        await _maybe_await(self._retry_sleep(delay))
 
     async def _call_renew(self, lease: HostedLease):
         renew = getattr(self.reporter, "renew", None)
@@ -1657,6 +1822,9 @@ class MeteringSession:
     async def _watchdog_loop(self) -> None:
         last_attempt_mono: float | None = None
         while self.guard.stop_reason is None:
+            if self.accumulator.caller_gone_timed_out():
+                self.guard.stop(StopReason.CALLER_DISCONNECTED_TIMEOUT)
+                break
             if self.guard.enabled and self.guard.lease is not None:
                 remaining = self.guard.remaining_s()
                 if remaining is not None and remaining <= self._renew_before_s:
