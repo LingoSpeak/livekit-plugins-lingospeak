@@ -496,6 +496,12 @@ def test_segment_longer_than_the_cap_is_interrupted() -> None:
             item = await asyncio.wait_for(gen.__aiter__().__anext__(), timeout=3)
             assert isinstance(item, AudioSegmentEnd)
             assert item.interrupted is True
+            # The engine interrupt is submitted by the feeder task, not
+            # awaited by the push; poll briefly for it to land.
+            for _ in range(50):
+                if fake.interrupts >= 1:
+                    break
+                await asyncio.sleep(0.02)
             assert fake.interrupts >= 1
         finally:
             await gen.aclose()
