@@ -228,10 +228,15 @@ SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 # HELPER_FEED_HEADROOM chunks: the feeder submits a
-# feed only while helper-fed minus helper-drawn stays within this, so
-# one pump batch draws at most HEADROOM - ENGINE_LOOKAHEAD_FRAMES
-# pictures (~4) and never occupies the executor for seconds.
-HELPER_FEED_HEADROOM = 6
+# feed only while helper-fed minus helper-drawn stays within this.
+# The bound must stay well above one poke batch plus the helper
+# look-ahead: at single-batch headroom a real-time sender binds the
+# credit before the drawable backlog lands, and the feeder then
+# crawls at the watchdog pace (one feed per wait expiry) while the
+# helper starves. One poke batch is bounded on the helper side, and
+# late pictures are dropped here, so a wider feed window only risks
+# drawing pictures presentation later drops, never added silence.
+HELPER_FEED_HEADROOM = 32
 # Draw-ahead buffer, in frames (~240 ms at 25 fps): drawn pictures are
 # built up to this level before a reply's first word, and a background
 # poke refills toward it in batches while the reply presents. Audio is
