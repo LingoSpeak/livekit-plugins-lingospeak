@@ -2709,7 +2709,10 @@ class LingospeakVideoGenerator(
                         )
                     if not self._config.publish_audio:
                         self._emit_playback_scheduled(segment, frame)
-                    segment.heard_frames += 1
+                    # The helper's closing fade carries drawn silence
+                    # that nobody pushed, so it is not heard time.
+                    if frame.is_speech or any(frame.audio):
+                        segment.heard_frames += 1
                     segment.idle_after_reply_end = 0
                     self._credit_yielded += 1
                     if self._fed_ahead() < FEED_CREDIT_FRAMES:
