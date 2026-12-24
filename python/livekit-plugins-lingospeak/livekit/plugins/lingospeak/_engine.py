@@ -108,14 +108,12 @@ MSG_FRAME = 7
 MSG_BATCH_END = 8
 MSG_ENGINE_ERROR = 9
 MSG_READY = 10
-MSG_HOLD = 12
 
 FLAG_SPEECH = 1
 FLAG_ENDS_REPLY = 2
 FLAG_IDLE = 4
 
 _FRAME_HEADER = struct.Struct("<IIIIB")
-_HOLD_HEADER = struct.Struct("<QIIB")
 _HEADER = struct.Struct("<BI")
 
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
@@ -144,7 +142,6 @@ class EngineFrame:
     is_speech: bool = False
     ends_reply: bool = False
     idle: bool = False
-    hold: bool = False
 
 
 class Engine(Protocol):
@@ -214,36 +211,6 @@ def _parse_frame(payload: bytes) -> EngineFrame:
         is_speech=bool(flags & FLAG_SPEECH),
         ends_reply=bool(flags & FLAG_ENDS_REPLY),
         idle=bool(flags & FLAG_IDLE),
-    )
-
-
-def _parse_hold(payload: bytes) -> EngineFrame:
-    """One RC2 hold mark (kind 12): a skipped due-grid slot, audio only.
-
-    The picture is a repeat of the previous one; the slot's own audio
-    rides along so the caller can present it on the sound clock (the
-    fed voice queue carries the same chunk, matched by chunk index;
-    this copy only backs the fallback path).
-    """
-    if len(payload) < _HOLD_HEADER.size:
-        raise EngineError("the helper sent a malformed hold mark")
-    _seq, audio_rate, count, flags = _HOLD_HEADER.unpack_from(payload, 0)
-    audio = array("f")
-    audio.frombytes(payload[_HOLD_HEADER.size :])
-    if sys.byteorder == "big":
-        audio.byteswap()
-    if len(audio) != count:
-        raise EngineError("the helper sent a malformed hold mark")
-    return EngineFrame(
-        bgra=b"",
-        width=0,
-        height=0,
-        audio_rate=audio_rate,
-        audio=audio,
-        is_speech=bool(flags & FLAG_SPEECH),
-        ends_reply=bool(flags & FLAG_ENDS_REPLY),
-        idle=False,
-        hold=True,
     )
 
 
@@ -505,12 +472,6 @@ class SubprocessEngine:
                 if kind == MSG_FRAME:
                     try:
                         frames.append(_parse_frame(payload))
-                    except EngineError:
-                        self._broken = True
-                        raise
-                elif kind == MSG_HOLD:
-                    try:
-                        frames.append(_parse_hold(payload))
                     except EngineError:
                         self._broken = True
                         raise
