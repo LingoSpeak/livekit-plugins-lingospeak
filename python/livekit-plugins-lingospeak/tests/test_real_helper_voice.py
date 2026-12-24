@@ -1,4 +1,4 @@
-"""Real-helper voice integrity (ENG-0.15): every fed chunk presents
+"""Real-helper voice integrity (voice-clock fix): every fed chunk presents
 exactly once, in order, through the plugin with the real subprocess
 helper - no duplicated, missing, or added (silence) voice samples.
 

@@ -227,7 +227,7 @@ DEFAULT_AVATAR_IDENTITY = "lingospeak-avatar"
 SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
-# HELPER_FEED_HEADROOM chunks (ENG-0.15 ruling S): the feeder submits a
+# HELPER_FEED_HEADROOM chunks: the feeder submits a
 # feed only while helper-fed minus helper-drawn stays within this, so
 # one pump batch draws at most HEADROOM - ENGINE_LOOKAHEAD_FRAMES
 # pictures (~4) and never occupies the executor for seconds.
@@ -1117,7 +1117,7 @@ class LingospeakVideoGenerator(
             tap = FrameTap(tap_root)
             self._tap = tap if tap.enabled else None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lingospeak-engine")
-        # Ruling S feeder: push_audio only enqueues voice chunks here;
+        # Feeder task: push_audio only enqueues voice chunks here;
         # _feed_loop owns engine feed/flush/interrupt submissions.
         self._feed_queue: asyncio.Queue | None = None
         self._feeder_task: asyncio.Task | None = None
@@ -1361,7 +1361,7 @@ class LingospeakVideoGenerator(
     async def _feed_loop(self) -> None:
         """Owns every engine feed/flush/interrupt submission, in order.
 
-        push_audio only enqueues and returns (ruling S): submissions go
+        push_audio only enqueues and returns: submissions go
         to the single engine executor without awaiting each feed, so a
         slow drawing batch delays pictures only, never the voice
         entrance. Feeding is credit-gated (fed minus drawn within
@@ -1519,7 +1519,7 @@ class LingospeakVideoGenerator(
         and at most 384000, or `ValueError` is raised. After close, or
         while a hosted lease is dead, audio is dropped silently instead
         of raised. Audio frames only enqueue voice chunks and return at
-        once (ruling S: push never awaits the engine executor); the
+        once (push never awaits the engine executor); the
         feeder task owns helper feeds, and `flush_segment()` is the
         barrier that waits for queued feeds plus the engine tail flush.
         The interrupted end marker drops locally and queues the engine
@@ -1528,7 +1528,7 @@ class LingospeakVideoGenerator(
             return
         if isinstance(frame, AudioSegmentEnd):
             if frame.interrupted:
-                # Ruling S: never await the executor here; the local drop
+                # never await the executor here; the local drop
                 # is synchronous and the engine interrupt follows queued
                 # feeds in the feeder's order.
                 self._interrupt_local()
@@ -1629,7 +1629,7 @@ class LingospeakVideoGenerator(
         expects one notification per stream segment it opened.
         """
         self._flush_input_buffer()
-        # Barrier (ruling S): the flush submits behind every queued feed
+        # Barrier: the flush submits behind every queued feed
         # on the feeder, so the engine tail lands after the segment's
         # last chunk; awaiting it here is bounded by the feeder credit
         # cap (one drawing batch), never by a whole reply's drawing.
@@ -1704,7 +1704,7 @@ class LingospeakVideoGenerator(
         self._inbuf_rate = sample_rate
         self._inbuf.extend(samples)
         chunk = max(1, int(sample_rate * FRAME_SECONDS))
-        # Ruling S: chunk, account and queue for playback synchronously;
+        # chunk, account and queue for playback synchronously;
         # the helper feed happens in the feeder task (credit and
         # segment-start gates live there), so push never waits behind a
         # drawing batch.
@@ -1753,7 +1753,7 @@ class LingospeakVideoGenerator(
         pipelined producer behind a presenting segment feeds under the
         normal credit bound, exactly as before this gate existed. The
         frontier counts chunks actually submitted to the helper
-        (push enqueues ungated since ruling S, so the enqueued count
+        (push enqueues ungated since the feeder design, so the enqueued count
         no longer measures feeding).
         """
         return (
@@ -2083,7 +2083,7 @@ class LingospeakVideoGenerator(
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
-        # Ruling S: atomically drop unsubmitted feeder work (event-loop
+        # atomically drop unsubmitted feeder work (event-loop
         # thread); the epoch bump below invalidates anything in flight.
         queue = self._feed_queue
         if queue is not None:
@@ -2093,7 +2093,7 @@ class LingospeakVideoGenerator(
                 except asyncio.QueueEmpty:
                     break
                 if discarded[0] == "flush":
-                    # Release any flush barrier waiter (ruling S review):
+                    # Release any flush barrier waiter (the feeder design review):
                     # a discarded flush must never wedge _flush_segment.
                     discarded[2].set()
         self._epoch += 1
@@ -2500,11 +2500,11 @@ class LingospeakVideoGenerator(
             # its voice time), presenting it late keeps the mouth on
             # speech while later draws catch up; sweeping it too hands
             # the slot to idle fallback and loses the mouth for the
-            # whole burst (ENG-0.15 mouth-check: 98% idle in speech).
+            # whole burst (the voice-clock fix mouth-check: 98% idle in speech).
             while self._queue:
                 stale = self._queue[0]
                 stale_chunk = getattr(stale, "_lingospeak_chunk", None)
-                # Ruling S: non-speech lead-in/tail pictures whose chunk
+                # non-speech lead-in/tail pictures whose chunk
                 # the voice has already passed are stale too; presenting
                 # them burns pace slots with no audio (voice stalls).
                 if not (
@@ -2565,7 +2565,7 @@ class LingospeakVideoGenerator(
                             return
                     continue
                 frame = self._queue.popleft()
-                # Ruling S: pace only at yield points below. Pacing here
+                # pace only at yield points below. Pacing here
                 # charged stale-drop iterations a presentation slot each
                 # with no yield, pushing the schedule floor ahead of the
                 # wall clock and stalling voice supply by whole batches.
@@ -3425,7 +3425,7 @@ class LingospeakVideoGenerator(
                     self._reply_speech_seen = False
         self._pending.extend(frames)
         self._top_up_queue()
-        # Ruling S feeder credit: drawn index (net of lead-in/tail
+        # Feeder credit: drawn index (net of lead-in/tail
         # handbacks) releases feeder headroom; counting received frames
         # would drift negative across replies and disable the cap.
         self._helper_drawn_chunks = self._next_drawn_index

@@ -1,4 +1,4 @@
-"""ENG-0.15 proof: audio is the master clock.
+"""the voice-clock fix proof: audio is the master clock.
 
 With a slow engine (draws 1.5x too slow for a window of frames, plus one
 500 ms stall), the generator must present the full voice with zero added

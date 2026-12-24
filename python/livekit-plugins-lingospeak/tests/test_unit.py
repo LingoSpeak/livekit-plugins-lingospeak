@@ -1992,7 +1992,7 @@ def test_late_batch_newest_speech_picture_presents_not_idle() -> None:
     stale sweep may skip ahead within the batch, but the newest queued
     speech picture still presents (late mouth), instead of the whole
     batch being dropped and idle fallback filling the reply
-    (ENG-0.15 mouth-check: 98% idle in speech on dev).
+    (the voice-clock fix mouth-check: 98% idle in speech on dev).
     """
 
     async def scenario() -> None:
@@ -2754,7 +2754,7 @@ def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
             assert gen._fed_ahead() >= avatar_module.ENGINE_LOOKAHEAD_FRAMES
             assert gen._producer_segment is not None
             assert not gen._producer_segment.flushed
-            # ENG-0.15: while the first pumps stay empty the pre-roll
+            # the voice-clock fix: while the first pumps stay empty the pre-roll
             # cover may repeat the idle picture paced, but no idle
             # fallback is yielded as a segment frame: the voice presents
             # from the fed chunks and the first speech picture follows
@@ -2779,7 +2779,7 @@ def test_producer_branch_waits_for_fed_ahead_frames_instead_of_idling() -> None:
 
 
 def test_producer_branch_presents_voice_when_pumps_stay_empty() -> None:
-    # ENG-0.15: with the producer segment open and every pump empty, the
+    # the voice-clock fix: with the producer segment open and every pump empty, the
     # fed voice still presents chunk by chunk from the audio path and
     # the last (idle) picture is held with paced repeats - no idle draw
     # is needed to keep presentation moving, and no silence is added.
@@ -3099,7 +3099,7 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
 
     With generation running but the consumer parked (the loop suspended
     at a yield, so nothing can poke or interleave), a burst producer's
-    pushes all enqueue and return at once (ruling S: push is ungated),
+    pushes all enqueue and return at once (push is ungated),
     while the feeder stalls helper submissions at the frontier until
     the first speech frame yields and lifts the gate. The gate
     expiry is parked far away so the stall assertion cannot race the
@@ -3129,7 +3129,7 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
                     await gen.push_audio(frame)
 
             push_task = asyncio.ensure_future(push_all())
-            # Ruling S: push enqueues ungated and returns at once; the
+            # push enqueues ungated and returns at once; the
             # feeder applies the frontier gate to helper submissions.
             await asyncio.wait_for(push_task, timeout=5)
             push_task = None
@@ -3176,7 +3176,7 @@ def test_segment_start_gate_stalls_producer_until_first_yield(monkeypatch):
 
 
 def test_feeder_batch_cap_holds_in_later_reply():
-    """Ruling S credit: pump batches stay small in a later reply.
+    """Feeder design credit: pump batches stay small in a later reply.
 
     The feeder submits only while helper-fed minus drawn-index stays
     within HELPER_FEED_HEADROOM, so batches drawn per poke stay

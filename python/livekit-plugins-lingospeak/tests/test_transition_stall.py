@@ -218,7 +218,7 @@ def test_held_idle_fallbacks_do_not_stall_segment_head_capture():
     # slot fills with a cover repeat instead, so video yields stay on
     # cadence through the head. The bound is tighter than the transition
     # bound above because the unfixed gap sits under it. With every draw
-    # slow (slow_mid), ENG-0.15 drops every speech picture as stale and
+    # slow (slow_mid), the voice-clock fix drops every speech picture as stale and
     # the first speech pair never presents; the cadence window then runs
     # to the scenario interrupt instead. The bound allows two pace
     # intervals plus scheduling overshoot (a poke-wait interval followed
@@ -255,7 +255,7 @@ def test_midsegment_slow_poke_does_not_stall_capture():
 
 
 def test_slow_draws_do_not_shift_speech_pairing():
-    # ENG-0.15 contract (audio is the master clock), as amended by the
+    # the voice-clock fix contract (audio is the master clock), as amended by the
     # mouth-check: with every draw slow, the voice still presents
     # every fed chunk on cadence, no silence frame is ever yielded
     # inside the reply, and speech pictures present in chunk order.
@@ -334,7 +334,7 @@ def test_slow_draws_do_not_shift_speech_pairing():
 
 
 def test_slow_tail_pump_does_not_shift_speech_pairing():
-    # The same ENG-0.15 contract (mouth-check amendment) on the
+    # The same the voice-clock fix contract (mouth-check amendment) on the
     # no-producer tail path: a reply segment can still be presenting
     # (started, tail frames not yet drawn) after the producer segment
     # is gone. The paced repeats covering a slow tail pump carry no
@@ -412,7 +412,7 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
 
 
 def test_first_speech_pairing_does_not_depend_on_pump_timing():
-    # ENG-0.15 segment head: the voice presents from the fed audio
+    # the voice-clock fix segment head: the voice presents from the fed audio
     # path, so once the first audio frame has yielded, video-only
     # yields before the first speech pair are held pictures only (the
     # idle cover or a repeat of the last presented picture) - never a
