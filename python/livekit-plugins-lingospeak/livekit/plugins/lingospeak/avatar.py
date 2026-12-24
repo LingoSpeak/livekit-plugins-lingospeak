@@ -2029,7 +2029,16 @@ class LingospeakVideoGenerator(
                 or time.monotonic() >= deadline
             ):
                 return
-            cached = self._cover_source()
+            if self._queue and self._queue[0].idle:
+                # The pokes above hand out moving idle pictures: show each
+                # one instead of holding one still until the first word.
+                idle = self._queue.popleft()
+                self._cached_idle_frame = (idle.bgra, idle.width, idle.height)
+                self._cached_idle_time = time.monotonic()
+                self._note_yielded(idle)
+                cached = self._cached_idle_frame
+            else:
+                cached = self._cover_source()
             if cached is None:
                 await self._wait_audio_event(interval)
                 continue
