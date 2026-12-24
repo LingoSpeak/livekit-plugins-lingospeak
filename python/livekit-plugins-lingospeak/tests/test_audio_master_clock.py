@@ -370,6 +370,43 @@ def test_rest_lead_ins_do_not_fill_the_pre_roll():
     assert asyncio.run(scenario()) == 1
 
 
+def test_late_closing_pictures_add_no_audio_after_an_interrupt():
+    """An interrupt's closing pictures can arrive after the drain gave up;
+    they present as video only."""
+
+    def closing(ends):
+        return EngineFrame(
+            bgra=bytes(WIDTH * HEIGHT * 4),
+            width=WIDTH,
+            height=HEIGHT,
+            audio_rate=RATE,
+            audio=array("f", [0.0] * CHUNK),
+            is_speech=False,
+            ends_reply=ends,
+        )
+
+    async def scenario():
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=TimedDrawEngine())
+        try:
+            gen._closing_expected = True
+            first = [closing(False) for _ in range(4)]
+            last = [closing(False), closing(True)]
+            later = closing(False)
+            gen._queue_pumped(first)
+            gen._queue_pumped(last)
+            gen._queue_pumped([later])
+            return [f.idle for f in first + last], later.idle
+        finally:
+            await gen.aclose()
+
+    marked, later_idle = asyncio.run(scenario())
+    assert marked == [True] * 6
+    assert not later_idle, "pictures after the closing end belong to the next reply"
+
+
 class HoldEngine(TimedDrawEngine):
     """Emits hold marks (no picture, the slot's own audio) for one
     window of drawn indexes, fast drawn frames elsewhere."""

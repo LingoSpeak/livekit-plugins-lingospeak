@@ -1198,6 +1198,9 @@ class LingospeakVideoGenerator(
         self._epoch = 0
         self._closing_drain_pending = False
         self._closing_tail: deque = deque()
+        # True from an interrupt of a live reply until the engine's closing
+        # picture (ends_reply) is in, however many pokes that takes.
+        self._closing_expected = False
         # Handed-out frame serials for anchored interrupts: every frame the
         # engine hands this generator takes the next serial (frames dropped
         # on an epoch change included, so the count stays aligned with the
@@ -2158,6 +2161,7 @@ class LingospeakVideoGenerator(
             s.flushed and not s.end_pending for s in self._segments
         ):
             self.stats["interrupts"] += 1
+            self._closing_expected = True
         for segment in self._segments:
             segment.end_pending = True
             segment.end_interrupted = True
@@ -3437,6 +3441,15 @@ class LingospeakVideoGenerator(
             self._draw_pending_s = 0.0
             self._draw_pending_n = 0
         for frame in frames:
+            if self._closing_expected:
+                # Closing pictures the drain did not get belong to the
+                # interrupted reply: video only, never a new segment's
+                # silence or playback start.
+                if frame.is_speech:
+                    self._closing_expected = False
+                else:
+                    frame.idle = True
+                    self._closing_expected = not frame.ends_reply
             if not frame.idle and getattr(frame, "_lingospeak_chunk", None) is None:
                 # Non-speech lead-in frames before a reply's first speech
                 # frame, and rest-tail frames past its last chunk,
@@ -3623,6 +3636,7 @@ class LingospeakVideoGenerator(
                     break
                 closing.append(frame)
                 if frame.ends_reply:
+                    self._closing_expected = False
                     remainder = frames[index + 1:]
                     break
             deferred: list = []
