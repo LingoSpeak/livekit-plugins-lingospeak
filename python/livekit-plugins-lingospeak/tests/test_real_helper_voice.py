@@ -125,7 +125,9 @@ def _run_clip(binary: str, package: str) -> None:
         f"got {len(got)} chunks, want {CHUNKS}"
     )
     assert len(finished) == 1
-    assert abs(finished[0].playback_position - CHUNKS * 0.04) < 0.041
+    # Playback position also counts the closing fade's frames.
+    fade = sum(isinstance(i, rtc.AudioFrame) for i in items) - CHUNKS
+    assert abs(finished[0].playback_position - (CHUNKS + fade) * 0.04) < 0.041
 
 
 def _run_interrupt(binary: str, package: str) -> None:

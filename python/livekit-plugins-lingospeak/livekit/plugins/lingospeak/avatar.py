@@ -265,7 +265,7 @@ POKE_TOPUP_FRAMES = PRE_ROLL_FRAMES
 # between waiting for the pump and drawing a direct idle, so a stale
 # mirror with an older helper self-corrects within
 # MIDSEGMENT_PUMP_WAIT_MAX_FRAMES pace intervals.
-ENGINE_LOOKAHEAD_FRAMES = 3
+ENGINE_LOOKAHEAD_FRAMES = 4
 # Segment-start feed frontier, in fed 40 ms chunks: until a segment's
 # first speech frame yields, the producer feeds the engine only this
 # many chunks ahead. A poke draws every drawable frame before returning
@@ -2709,10 +2709,7 @@ class LingospeakVideoGenerator(
                         )
                     if not self._config.publish_audio:
                         self._emit_playback_scheduled(segment, frame)
-                    # The helper's closing fade carries drawn silence
-                    # that nobody pushed, so it is not heard time.
-                    if frame.is_speech or any(frame.audio):
-                        segment.heard_frames += 1
+                    segment.heard_frames += 1
                     segment.idle_after_reply_end = 0
                     self._credit_yielded += 1
                     if self._fed_ahead() < FEED_CREDIT_FRAMES:
