@@ -48,7 +48,6 @@ class PausingEngine:
 
     def __init__(self, pauses: dict[int, float]) -> None:
         self.pauses = dict(pauses)
-        self.resumed: list[float] = []
         self.interrupt(None)
 
     def feed(self, samples, sample_rate):
@@ -78,7 +77,6 @@ class PausingEngine:
         pause = self.pauses.pop(self.drawn, None)
         if pause is not None:
             time.sleep(pause)
-            self.resumed.append(time.monotonic())
         due = self.started_at + self.drawn * 0.04 - 0.03
         time.sleep(max(0.002, due - time.monotonic()))
         self.drawn += 1
@@ -152,7 +150,7 @@ class _Run:
         async def consume():
             async for item in self.gen:
                 self.items.append((time.monotonic(), item))
-                if isinstance(self.engine, SlowEngine) and isinstance(item, rtc.AudioFrame):
+                if isinstance(self.engine, SlotEngine) and isinstance(item, rtc.AudioFrame):
                     self.engine.published += 1
                 if isinstance(item, AudioSegmentEnd):
                     self.ended.set()
@@ -212,47 +210,44 @@ def test_late_pictures_leave_the_sound_whole_and_the_mouth_catches_up():
     pcm = _speech(75)
 
     async def scenario():
-        engine = PausingEngine({12: 0.08, 30: 0.2, 48: 0.6})
+        engine = SlotEngine({12: 2, 30: 5, 48: 15})
         async with _Run(engine) as run:
             await _push(run.gen, pcm)
             await run.gen.flush_segment()
             await asyncio.wait_for(run.ended.wait(), timeout=10)
-        return engine, run
+        return run
 
-    engine, run = asyncio.run(scenario())
-    sound, silent = run.sound()
-    assert silent == 0
+    run = asyncio.run(scenario())
+    sound, _ = run.sound()
+    assert run.silence_inside_voice(pcm) == 0
     assert sound == _published(pcm)
     mouth = run.mouth()
     stats = run.gen.stats
     assert stats["held_sound_frames"] >= 15
-    assert 0 < stats["late_pictures_dropped"] <= stats["held_sound_frames"] + len(engine.resumed)
+    assert 0 < stats["late_pictures_dropped"] <= stats["held_sound_frames"] + 3
     # Held, never ahead, and in step again soon after each pause.
     assert all(picture <= slot for _, slot, picture in mouth)
-    for resumed in engine.resumed:
-        assert all(
-            picture == slot
-            for when, slot, picture in mouth
-            if resumed + 0.4 < when < resumed + 0.6
-        )
+    in_step = [*range(22, 30), *range(45, 48), *range(73, 75 + TAIL)]
+    shown = {slot: picture for _, slot, picture in mouth}
+    assert [shown[slot] for slot in in_step] == in_step
     assert mouth[-1][1] == mouth[-1][2] == 74 + TAIL
     assert [e.playback_position for e in run.finished] == [pytest.approx(3.4)]
     assert not run.finished[0].interrupted
 
 
-class SlowEngine(PausingEngine):
-    """Pictures in `slow` take one and a half sound slots each, counted in the
+class SlotEngine(PausingEngine):
+    """A picture in `slots` takes that many sound slots to draw, counted in the
     audio frames published meanwhile: a loaded machine slows both alike."""
 
-    def __init__(self, slow: range) -> None:
+    def __init__(self, slots: dict[int, int]) -> None:
         super().__init__({})
-        self.slow = slow
+        self.slots = slots
         self.published = 0
 
     def pump_frames(self, presented=None):
         chunks, flushed = self.replies[0] if self.replies else ([], False)
-        if self.drawn in self.slow and len(chunks) >= self.position + (1 if flushed else 3):
-            target = self.published + 1 + self.drawn % 2
+        if self.drawn in self.slots and len(chunks) >= self.position + (1 if flushed else 3):
+            target = self.published + self.slots[self.drawn]
             # The clock only keeps a broken generator from hanging the test.
             give_up = time.monotonic() + 5
             while self.published < target and time.monotonic() < give_up:
@@ -265,7 +260,7 @@ def test_a_slow_engine_keeps_the_mouth_moving_and_the_sound_whole():
 
     async def scenario():
         # 2 pictures per 3 sound slots, for over 4 s of them.
-        engine = SlowEngine(range(5, 75))
+        engine = SlotEngine({i: 1 + i % 2 for i in range(5, 75)})
         async with _Run(engine) as run:
             await _push(run.gen, pcm)
             await run.gen.flush_segment()
