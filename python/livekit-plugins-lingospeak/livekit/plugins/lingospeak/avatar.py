@@ -1577,6 +1577,8 @@ class LingospeakVideoGenerator(
             piece = self._inbuf[:]
             rate = self._inbuf_rate
             self._inbuf = array("f")
+            # A push waiting for feed credit has nothing left to feed.
+            self._release_feed_credit()
             fed = max(1, len(piece) // max(1, int(rate * FRAME_SECONDS)))
             self._fed_chunks += fed
             producer = self._producer_segment
@@ -1719,7 +1721,8 @@ class LingospeakVideoGenerator(
     async def _wait_feed_credit(self, chunk: int) -> None:
         """Waits until fed-ahead audio drops below the credit bound.
 
-        Released by frame yields, interrupts, the iterator ending and close.
+        Released by frame yields, interrupts, a flush taking the buffered
+        input, the iterator ending and close.
         """
         if self._credit_event is None:
             self._credit_event = asyncio.Event()

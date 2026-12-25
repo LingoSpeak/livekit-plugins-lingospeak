@@ -477,3 +477,24 @@ def test_a_late_feed_failure_at_the_flush_ends_the_reply_once():
     run = asyncio.run(scenario())
     ends = [item for _, item in run.items if isinstance(item, AudioSegmentEnd)]
     assert [end.interrupted for end in ends] == [True]
+
+
+def test_a_flush_releases_a_push_waiting_for_feed_credit():
+    async def scenario():
+        config = LingospeakAvatarConfig(avatar_package="unused", width=2, height=2)
+        gen = LingospeakVideoGenerator(config, engine=PausingEngine({}))
+        frames = gen.__aiter__()
+        # One item starts the iterator; nothing is taken after it, so no
+        # published frame ever frees credit.
+        await anext(frames)
+        blocked = asyncio.create_task(gen.push_pcm(_speech(60), RATE))
+        await asyncio.wait([blocked], timeout=1.5)
+        assert not blocked.done()
+        await gen.flush_segment()
+        try:
+            await asyncio.wait_for(blocked, timeout=5)
+        finally:
+            await frames.aclose()
+            await gen.aclose()
+
+    asyncio.run(scenario())
