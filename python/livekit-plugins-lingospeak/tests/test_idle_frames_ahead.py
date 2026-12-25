@@ -21,7 +21,7 @@ class BatchingEngine(SlowTransitionEngine):
     def pump_frames(self, presented=None):
         frames = super().pump_frames(presented)
         if frames and frames[0].idle:
-            return frames * 3
+            return frames * 2
         return frames
 
 
