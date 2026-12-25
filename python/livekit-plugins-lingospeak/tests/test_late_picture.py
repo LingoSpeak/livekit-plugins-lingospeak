@@ -11,13 +11,21 @@ import asyncio
 import logging
 import time
 from array import array
+from itertools import groupby
 
 import pytest
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
 from livekit.plugins.lingospeak import LingospeakAvatarConfig, LingospeakVideoGenerator
-from livekit.plugins.lingospeak._engine import EngineError, EngineFrame
+from livekit.plugins.lingospeak._engine import (
+    _FRAME_HEADER,
+    FLAG_ENDS_REPLY,
+    FLAG_SPEECH,
+    MSG_FRAME,
+    EngineError,
+    EngineFrame,
+)
 from livekit.plugins.lingospeak._resample import (
     Resampler,
     float_to_int16_bytes,
@@ -167,6 +175,22 @@ class _Run:
             sum(silent[first : last + 1]),
         )
 
+    def silence_inside_voice(self, pcm: bytes) -> int:
+        """Silent frames between the reply's first sample and its last voiced one.
+
+        Past the voice only the silent fade tail is left to publish.
+        """
+        voice = 2 * len(pcm)  # 48 kHz out of 24 kHz in
+        published = silent = 0
+        for _, item in self.items:
+            if not isinstance(item, rtc.AudioFrame):
+                continue
+            if not hasattr(item, "_lingospeak_silence"):
+                published += len(bytes(item.data))
+            elif 0 < published < voice - 2 * SLOT_SAMPLES:
+                silent += 1
+        return silent
+
     def mouth(self):
         """(time, sound slot, picture shown) for every picture from the first one."""
         samples = 0
@@ -199,7 +223,7 @@ def test_late_pictures_leave_the_sound_whole_and_the_mouth_catches_up():
     mouth = run.mouth()
     stats = run.gen.stats
     assert stats["held_sound_frames"] >= 15
-    assert stats["late_pictures_dropped"] == stats["held_sound_frames"]
+    assert 0 < stats["late_pictures_dropped"] <= stats["held_sound_frames"] + len(engine.resumed)
     # Held, never ahead, and in step again soon after each pause.
     assert all(picture <= slot for _, slot, picture in mouth)
     for resumed in engine.resumed:
@@ -211,6 +235,90 @@ def test_late_pictures_leave_the_sound_whole_and_the_mouth_catches_up():
     assert mouth[-1][1] == mouth[-1][2] == 74 + TAIL
     assert [e.playback_position for e in run.finished] == [pytest.approx(3.4)]
     assert not run.finished[0].interrupted
+
+
+def test_a_slow_engine_keeps_the_mouth_moving_and_the_sound_whole():
+    pcm = _speech(100)
+
+    async def scenario():
+        # Pictures 5 to 74 take 60 ms each: 3 per 2 sound slots, for over 4 s.
+        engine = PausingEngine({i: 0.06 for i in range(5, 75)})
+        async with _Run(engine) as run:
+            await _push(run.gen, pcm)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=20)
+        return run
+
+    run = asyncio.run(scenario())
+    sound, silent = run.sound()
+    assert silent == 0
+    assert sound == _published(pcm)
+    mouth = run.mouth()
+    pictures = [picture for _, _, picture in mouth]
+    # No picture stays on screen for more than a few slots.
+    assert max(len(list(same)) for _, same in groupby(pictures)) <= 5
+    assert all(picture <= slot for _, slot, picture in mouth)
+    # In step again once the engine is fast.
+    assert mouth[-1][1] == mouth[-1][2] == 99 + TAIL
+    assert [e.playback_position for e in run.finished] == [pytest.approx(4.4)]
+
+
+class BatchingEngine(PausingEngine):
+    """Like the helper: a poke draws everything drawable and returns it at the
+    end, reading one picture message at a time as they are drawn."""
+
+    def __init__(self, slow: range) -> None:
+        super().__init__({})
+        self.slow = slow
+
+    def pump_frames(self, presented=None):
+        frames = []
+        while True:
+            chunks, flushed = self.replies[0] if self.replies else ([], False)
+            k = self.position
+            if len(chunks) < k + (1 if flushed else 3):
+                return frames or [self.idle_frame()]
+            time.sleep(0.06 if self.drawn in self.slow else 0.002)
+            self.drawn += 1
+            self.position += 1
+            ends = flushed and self.position == len(chunks)
+            speech = not flushed or k < len(chunks) - TAIL
+            frames.append(self._frame(k, chunks[k], speech=speech, ends=ends))
+            self._pending_message = frames[-1]
+            self._read_message()
+            if ends:
+                self.replies.pop(0)
+                self.position = 0
+                return frames
+
+    def _read_message(self, *args):
+        f = self._pending_message
+        flags = FLAG_SPEECH * f.is_speech | FLAG_ENDS_REPLY * f.ends_reply
+        header = _FRAME_HEADER.pack(f.width, f.height, f.audio_rate, len(f.audio), flags)
+        return MSG_FRAME, header + f.bgra + f.audio.tobytes()
+
+
+def test_a_slow_batch_shows_its_pictures_before_it_returns():
+    pcm = _speech(100)
+
+    async def scenario():
+        # Over 4 s of 60 ms pictures, returned a batch at a time.
+        async with _Run(BatchingEngine(range(10, 80))) as run:
+            await _push(run.gen, pcm)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=20)
+        return run
+
+    run = asyncio.run(scenario())
+    sound, _ = run.sound()
+    assert run.silence_inside_voice(pcm) == 0
+    assert sound == _published(pcm)
+    mouth = run.mouth()
+    pictures = [picture for _, _, picture in mouth]
+    assert max(len(list(same)) for _, same in groupby(pictures)) <= 6
+    assert pictures == sorted(pictures)
+    assert all(picture <= slot for _, slot, picture in mouth)
+    assert mouth[-1][1] == mouth[-1][2] == 99 + TAIL
 
 
 def test_interrupt_under_a_held_picture_leaves_no_audio_behind():

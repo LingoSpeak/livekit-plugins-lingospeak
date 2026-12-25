@@ -13,8 +13,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - When a picture is late in the middle of a reply, the reply's sound now
   keeps playing under the last picture instead of pausing for silence. The
-  pictures for sound already played are skipped, so the mouth gets back in
-  step. After 2 seconds without a picture the sound waits as before.
+  newest picture that has arrived is shown, so the mouth keeps moving while
+  pictures are slow and gets back in step once they are on time again. After
+  2 seconds without any picture arriving the sound waits as before.
 
 ### Added
 

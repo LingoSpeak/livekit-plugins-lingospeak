@@ -176,7 +176,9 @@ from ._engine import (
     STATE_LISTENING,
     STATE_THINKING,
     Engine,
+    MSG_FRAME,
     EngineError,
+    _parse_frame,
     EngineFrame,
     SubprocessEngine,
     _parse_version_tuple,
@@ -263,10 +265,11 @@ SEGMENT_START_GATE_MAX_S = 0.6
 # and well under SEGMENT_END_IDLE_GRACE_FRAMES of stall.
 MIDSEGMENT_PUMP_WAIT_MAX_FRAMES = 4
 # A late picture does not stop the sound: the reply's next 40 ms plays
-# while the last picture is held, and the pictures for sound already
-# played are dropped as they arrive. After this many held frames with no
-# picture from the engine at all (2 s) the helper counts as stuck and the
-# held picture goes out with silence.
+# under the newest picture that has arrived. Older pictures for sound
+# already played are dropped, so a slow engine still moves the mouth at
+# the rate it draws. After this many frames of sound with no picture
+# received from the engine (2 s) the helper counts as stuck and the held
+# picture goes out with silence.
 HELD_SOUND_MAX_FRAMES = 50
 # How long a push waits for its feed command. A feed queued behind a
 # drawing poke completes later, so the audio behind it keeps arriving and
@@ -1125,6 +1128,8 @@ class LingospeakVideoGenerator(
             self.metering = config.create_metering_session()
         self._idle_frames_ahead = _idle_frames_ahead(config.idle_frames_ahead)
         self._engine = engine if engine is not None else config.create_engine()
+        self._poking = False
+        self._watch_drawing()
         tap_root = frame_tap_dir if frame_tap_dir is not None else frame_tap_dir_from_env()
         self._tap: FrameTap | None = None
         if tap_root:
@@ -1146,6 +1151,15 @@ class LingospeakVideoGenerator(
         self._unheard: deque[tuple[_SegmentState, int, array]] = deque()
         self._sound_ahead = 0
         self._held_run = 0
+        # The newest picture that arrived after its sound had played.
+        self._behind: tuple[_SegmentState, Any] | None = None
+        # The same for a poke still drawing: the picture messages read so
+        # far, the epoch it was started in, how many have been counted, and
+        # the one shown early.
+        self._drawing: list[bytes] = []
+        self._drawing_epoch = -1
+        self._drawn_seen = 0
+        self._previewed: int | None = None
         self._credit_event: asyncio.Event | None = None
         self._start_gate_event: asyncio.Event | None = None
         self._generating = False
@@ -1698,6 +1712,8 @@ class LingospeakVideoGenerator(
         self._unheard.clear()
         self._sound_ahead = 0
         self._held_run = 0
+        self._behind = None
+        self._previewed = None
         self._release_feed_credit()
 
     async def _wait_feed_credit(self, chunk: int) -> None:
@@ -2083,7 +2099,6 @@ class LingospeakVideoGenerator(
                 frame = self._queue.popleft()
                 late = False
                 if not frame.idle:
-                    self._held_run = 0
                     # Only the segment being presented: the fade-tail
                     # pictures past its audio take nothing, least of all
                     # the next reply's.
@@ -2091,12 +2106,21 @@ class LingospeakVideoGenerator(
                         self._unheard.popleft()
                         late = self._sound_ahead > 0
                 if late:
-                    # Its sound has played: drop the picture without
-                    # taking a frame slot, so the mouth gets back in step.
+                    # Its sound has played: take no frame slot, so the
+                    # mouth gets back in step. It is shown only if a slot
+                    # comes due before a newer picture arrives.
                     self._sound_ahead -= 1
                     self.stats["late_pictures_dropped"] += 1
+                    # Nothing older than a picture already shown early may
+                    # follow it.
+                    serial = getattr(frame, "_lingospeak_serial", 0)
+                    stale = self._previewed is not None and serial <= self._previewed
+                    if self._previewed is not None and serial >= self._previewed:
+                        self._previewed = None
                     segment = self._yield_segment()
                     if segment is not None:
+                        if not stale:
+                            self._behind = (segment, frame)
                         segment.idle_after_reply_end = 0
                         if frame.ends_reply:
                             tail = self._finish_resampler()
@@ -2106,8 +2130,10 @@ class LingospeakVideoGenerator(
                                 yield tail
                             self._note_ends_reply(segment)
                     continue
-                if not frame.idle and (shown := self._yield_segment()) is not None:
-                    shown.hold_run = 0
+                if not frame.idle:
+                    self._behind = self._previewed = None
+                    if (shown := self._yield_segment()) is not None:
+                        shown.hold_run = 0
                 if frame.idle and self._held_sound_segment() is not None:
                     # An idle stand-in while the reply's sound is waiting
                     # for its picture: hold the last picture instead. The
@@ -2306,7 +2332,7 @@ class LingospeakVideoGenerator(
                     pump_task = asyncio.ensure_future(
                         self._pump_pending(reset_idle=True)
                     )
-                    while not pump_task.done():
+                    while not pump_task.done() and not self._queue:
                         if await self._wait_poke_lands(pump_task):
                             break
                         stop, item = await self._repeat_frame_paced(
@@ -2323,6 +2349,11 @@ class LingospeakVideoGenerator(
                                 yield _paired
                         if stop:
                             return
+                    if not pump_task.done():
+                        # Another poke delivered pictures meanwhile: present
+                        # them now and leave this one running.
+                        self._topup_task = pump_task
+                        continue
                     pumped = await pump_task
                 else:
                     pumped = await self._pump_pending(reset_idle=True)
@@ -2472,7 +2503,7 @@ class LingospeakVideoGenerator(
                     # iteration, so a slow host draw stalled presentation
                     # for its whole duration even before any reply.
                     pump_task = asyncio.ensure_future(self._pump_pending())
-                    while not pump_task.done():
+                    while not pump_task.done() and not self._queue:
                         if await self._wait_poke_lands(pump_task):
                             break
                         # A presenting or head-pending tail segment still
@@ -2509,6 +2540,11 @@ class LingospeakVideoGenerator(
                                 yield _paired
                         if stop:
                             return
+                    if not pump_task.done():
+                        # Another poke delivered pictures meanwhile: present
+                        # them now and leave this one running.
+                        self._topup_task = pump_task
+                        continue
                     pumped = await pump_task
                 else:
                     pumped = await self._pump_pending()
@@ -2825,6 +2861,8 @@ class LingospeakVideoGenerator(
         room.
         """
         self._tag_received(frames)
+        if any(not frame.idle for frame in frames):
+            self._held_run = 0
         self._pending.extend(frames)
         self._top_up_queue()
 
@@ -3042,8 +3080,18 @@ class LingospeakVideoGenerator(
         frames and segments for the queue-empty poke to handle.
         """
         epoch = self._epoch
+
+        def _poke():
+            self._drawing, self._drawing_epoch = [], epoch
+            self._poking = True
+            try:
+                return self._engine.pump_frames()
+            finally:
+                self._poking = False
+                self._drawing = []
+
         try:
-            frames = await self._run_engine(self._engine.pump_frames)
+            frames = await self._run_engine(_poke)
         except EngineError as exc:
             self._note_engine_error(exc, "pump")
             if clear_on_error:
@@ -3155,6 +3203,9 @@ class LingospeakVideoGenerator(
     ) -> tuple[bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None]:
         """Paces one repeat of `cached` while an engine draw runs.
 
+        Mid-segment, a late picture not yet shown goes out in place of
+        `cached`, one from a poke still drawing included.
+
         Returns `(lease_stopped, item)`: item is the repeat VideoFrame,
         a `(silence, repeat)` tuple when `pair_silence` is set, or the
         interrupted AudioSegmentEnd (or None) when the hosted lease
@@ -3176,7 +3227,12 @@ class LingospeakVideoGenerator(
         through the draw wait.
         """
         await self._pace()
+        drawn = self._newest_drawn() if pair_silence else None
         segment = self._held_sound_segment() if pair_silence else None
+        behind = self._take_behind() if pair_silence else None
+        serial = None
+        if drawn is not None:
+            behind, serial = drawn
         self.stats["idle_frames"] += 1
         if self.metering is not None:
             ok = self.metering.record_frame(
@@ -3194,15 +3250,87 @@ class LingospeakVideoGenerator(
                 time.monotonic(),
                 kind,
             )
-        repeat = self._repeat_frame(cached)
+        if behind is None:
+            repeat = self._repeat_frame(cached)
+        else:
+            repeat = self._show_behind(behind, serial)
         if segment is not None:
-            return False, (self._take_held_sound(segment), repeat)
+            return False, (self._take_held_sound(segment, repeated=behind is None), repeat)
         if pair_silence:
             silence = self._silence_frame()
             self.stats["audio_frames_yielded"] += 1
             self.stats["audio_samples_yielded"] += silence.samples_per_channel
             return False, (silence, repeat)
         return False, repeat
+
+    def _take_behind(self) -> Any:
+        """The newest late picture of the presenting segment, once."""
+        behind, self._behind = self._behind, None
+        if behind is None or behind[0] is not self._yield_segment() or behind[0].end_pending:
+            return None
+        return behind[1]
+
+    def _watch_drawing(self) -> None:
+        """Collects each picture of a poke as the engine reads it.
+
+        `pump_frames` returns a batch only once all of it is drawn, which a
+        slow helper reaches long after the first picture. An engine without
+        a message reader is left alone.
+        """
+        read = getattr(self._engine, "_read_message", None)
+        if read is None:
+            return
+
+        def _read(*args):
+            message = read(*args)
+            if message[0] == MSG_FRAME and self._poking:
+                self._drawing.append(message[1])
+            return message
+
+        setattr(self._engine, "_read_message", _read)
+
+    def _newest_drawn(self) -> tuple[Any, int] | None:
+        """The newest late picture a running poke has delivered, with its serial.
+
+        Also restarts the stuck count whenever that poke has drawn more.
+        """
+        drawing = self._drawing
+        count = len(drawing)
+        if count != self._drawn_seen:
+            self._drawn_seen = count
+            if count:
+                self._held_run = 0
+        # Only pictures whose sound has played: never ahead of the voice.
+        index = min(count, self._sound_ahead) - 1
+        if index < 0 or self._drawing_epoch != self._epoch or self._queue or self._pending:
+            return None
+        # Tagged only when the poke returns, in this order.
+        serial = self._next_serial + index
+        if self._previewed is not None and serial <= self._previewed:
+            return None
+        frame = _parse_frame(drawing[index])
+        if frame.idle:
+            return None
+        self._previewed = serial
+        return frame, serial
+
+    def _show_behind(self, frame, serial: int | None = None) -> rtc.VideoFrame:
+        """Presents a late picture: newer than the one on screen."""
+        picture = (frame.bgra, frame.width, frame.height)
+        self._last_yielded_frame = picture
+        if not frame.is_speech:
+            self._cached_idle_frame = picture
+            self._cached_idle_time = time.monotonic()
+        self._note_yielded(frame)
+        self.stats["late_pictures_dropped"] -= 1
+        if (segment := self._yield_segment()) is not None:
+            segment.hold_run = 0
+        video = self._to_video_frame(frame)
+        if serial is not None:
+            setattr(video, "_lingospeak_serial", serial)
+            self._last_yielded_serial = serial
+            self._last_yielded_epoch = self._epoch
+        return video
 
     def _held_sound_segment(self) -> _SegmentState | None:
         """The segment whose next 40 ms may play under a held picture, or None.
@@ -3228,8 +3356,11 @@ class LingospeakVideoGenerator(
                 return None
         return segment
 
-    def _take_held_sound(self, segment: _SegmentState) -> rtc.AudioFrame:
-        """Plays the next unplayed 40 ms of `segment` and counts it as heard."""
+    def _take_held_sound(self, segment: _SegmentState, *, repeated: bool) -> rtc.AudioFrame:
+        """Plays the next unplayed 40 ms of `segment` and counts it as heard.
+
+        `repeated` says the picture beside it is the one already on screen.
+        """
         _, rate, samples = self._unheard[self._sound_ahead]
         self._sound_ahead += 1
         self._held_run += 1
@@ -3242,13 +3373,14 @@ class LingospeakVideoGenerator(
                 segment, SimpleNamespace(audio_rate=rate, audio=samples)
             )
         segment.heard_frames += 1
-        self.stats["held_sound_frames"] += 1
-        segment.held_frames += 1
-        segment.hold_run += 1
-        segment.longest_hold = max(segment.longest_hold, segment.hold_run)
-        self.stats["longest_held_sound_ms"] = max(
-            self.stats["longest_held_sound_ms"], segment.longest_hold * 40
-        )
+        if repeated:
+            self.stats["held_sound_frames"] += 1
+            segment.held_frames += 1
+            segment.hold_run += 1
+            segment.longest_hold = max(segment.longest_hold, segment.hold_run)
+            self.stats["longest_held_sound_ms"] = max(
+                self.stats["longest_held_sound_ms"], segment.longest_hold * 40
+            )
         self.stats["audio_frames_yielded"] += 1
         self.stats["audio_samples_yielded"] += audio.samples_per_channel
         return audio
