@@ -7,6 +7,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Removed
+
+- Node: the playback-finished message is read in its snake_case form only
+  (`playback_position`, `synchronized_transcript`), the form the avatar
+  worker sends.
+
 ## [0.3.14] - 2026-12-25
 
 ### Changed

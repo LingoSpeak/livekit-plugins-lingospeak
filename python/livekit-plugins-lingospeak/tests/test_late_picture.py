@@ -141,6 +141,7 @@ class _Run:
 
     def __init__(self, engine):
         config = LingospeakAvatarConfig(avatar_package="unused", width=2, height=2)
+        self.engine = engine
         self.gen = LingospeakVideoGenerator(config, engine=engine)
         self.items: list = []
         self.finished: list = []
@@ -151,6 +152,8 @@ class _Run:
         async def consume():
             async for item in self.gen:
                 self.items.append((time.monotonic(), item))
+                if isinstance(self.engine, SlowEngine) and isinstance(item, rtc.AudioFrame):
+                    self.engine.published += 1
                 if isinstance(item, AudioSegmentEnd):
                     self.ended.set()
 
@@ -237,12 +240,32 @@ def test_late_pictures_leave_the_sound_whole_and_the_mouth_catches_up():
     assert not run.finished[0].interrupted
 
 
+class SlowEngine(PausingEngine):
+    """Pictures in `slow` take one and a half sound slots each, counted in the
+    audio frames published meanwhile: a loaded machine slows both alike."""
+
+    def __init__(self, slow: range) -> None:
+        super().__init__({})
+        self.slow = slow
+        self.published = 0
+
+    def pump_frames(self, presented=None):
+        chunks, flushed = self.replies[0] if self.replies else ([], False)
+        if self.drawn in self.slow and len(chunks) >= self.position + (1 if flushed else 3):
+            target = self.published + 1 + self.drawn % 2
+            # The clock only keeps a broken generator from hanging the test.
+            give_up = time.monotonic() + 5
+            while self.published < target and time.monotonic() < give_up:
+                time.sleep(0.001)
+        return super().pump_frames()
+
+
 def test_a_slow_engine_keeps_the_mouth_moving_and_the_sound_whole():
     pcm = _speech(100)
 
     async def scenario():
-        # Pictures 5 to 74 take 60 ms each: 3 per 2 sound slots, for over 4 s.
-        engine = PausingEngine({i: 0.06 for i in range(5, 75)})
+        # 2 pictures per 3 sound slots, for over 4 s of them.
+        engine = SlowEngine(range(5, 75))
         async with _Run(engine) as run:
             await _push(run.gen, pcm)
             await run.gen.flush_segment()
@@ -250,13 +273,15 @@ def test_a_slow_engine_keeps_the_mouth_moving_and_the_sound_whole():
         return run
 
     run = asyncio.run(scenario())
-    sound, silent = run.sound()
-    assert silent == 0
+    sound, _ = run.sound()
+    # Past the voice a late engine may still owe the silent tail's pictures.
+    assert run.silence_inside_voice(pcm) == 0
     assert sound == _published(pcm)
     mouth = run.mouth()
     pictures = [picture for _, _, picture in mouth]
     # No picture stays on screen for more than a few slots.
     assert max(len(list(same)) for _, same in groupby(pictures)) <= 5
+    assert run.gen.stats["held_sound_frames"] > 0
     assert all(picture <= slot for _, slot, picture in mouth)
     # In step again once the engine is fast.
     assert mouth[-1][1] == mouth[-1][2] == 99 + TAIL

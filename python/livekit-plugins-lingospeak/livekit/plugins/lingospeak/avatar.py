@@ -1719,8 +1719,7 @@ class LingospeakVideoGenerator(
     async def _wait_feed_credit(self, chunk: int) -> None:
         """Waits until fed-ahead audio drops below the credit bound.
 
-        Released by frame yields, interrupts and close; the timeout is a
-        recheck fallback so a missed release can never hang a push.
+        Released by frame yields, interrupts, the iterator ending and close.
         """
         if self._credit_event is None:
             self._credit_event = asyncio.Event()
@@ -1732,16 +1731,7 @@ class LingospeakVideoGenerator(
             and self._fed_ahead() >= FEED_CREDIT_FRAMES
         ):
             event.clear()
-            if (
-                self._closed
-                or not self._generating
-                or self._fed_ahead() < FEED_CREDIT_FRAMES
-            ):
-                break
-            try:
-                await asyncio.wait_for(event.wait(), timeout=0.25)
-            except TimeoutError:
-                pass
+            await event.wait()
 
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
