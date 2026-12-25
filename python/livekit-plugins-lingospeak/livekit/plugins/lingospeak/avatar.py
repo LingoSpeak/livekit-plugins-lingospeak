@@ -228,6 +228,11 @@ SEGMENT_END_IDLE_GRACE_FRAMES = 25
 DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 POKE_TOPUP_FRAMES = 25
+# Idle pictures the yield queue is topped up to at rest. A reply's first
+# picture waits behind every one of them, one 40 ms slot each.
+IDLE_FRAMES_AHEAD_ENV_VAR = "LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD"
+DEFAULT_IDLE_FRAMES_AHEAD = 8
+IDLE_FRAMES_AHEAD_RANGE = (4, 25)
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
 # once this many fed frames are ahead of it (3 on current helpers). The
 # mid-segment wait below only decides
@@ -365,6 +370,26 @@ def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
                 "LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE must be positive and finite"
             )
     return rtc.VideoEncoding(max_bitrate=max_bitrate, max_framerate=max_framerate)
+
+
+def _idle_frames_ahead(configured: int | None) -> int:
+    """The config's value, else the environment's, else the default."""
+    value: object = configured
+    if value is None:
+        value = os.environ.get(IDLE_FRAMES_AHEAD_ENV_VAR, "").strip() or None
+    if value is None:
+        return DEFAULT_IDLE_FRAMES_AHEAD
+    low, high = IDLE_FRAMES_AHEAD_RANGE
+    try:
+        frames = int(str(value))
+    except ValueError:
+        frames = 0
+    if not low <= frames <= high:
+        raise ValueError(
+            f"idle_frames_ahead / {IDLE_FRAMES_AHEAD_ENV_VAR} must be a whole "
+            f"number from {low} to {high}, not {value!r}"
+        )
+    return frames
 
 
 def _video_degradation_preference_from_env() -> rtc.DegradationPreference | None:
@@ -668,6 +693,9 @@ class LingospeakAvatarConfig:
     audio_channels: int = 1
     codec: str = "h264"
     max_queued_frames: int = 125
+    # Pictures drawn ahead of presentation; None reads
+    # LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD, then 8. Allowed: 4 to 25.
+    idle_frames_ahead: int | None = None
     max_segment_seconds: float = 120.0
     hosted_billing: bool = False
     hosted_lease: HostedLease | None = None
@@ -1078,6 +1106,7 @@ class LingospeakVideoGenerator(
         else:
             config.validate_hosted_start()
             self.metering = config.create_metering_session()
+        self._idle_frames_ahead = _idle_frames_ahead(config.idle_frames_ahead)
         self._engine = engine if engine is not None else config.create_engine()
         tap_root = frame_tap_dir if frame_tap_dir is not None else frame_tap_dir_from_env()
         self._tap: FrameTap | None = None
@@ -1936,7 +1965,7 @@ class LingospeakVideoGenerator(
                 return
             if (
                 self._queue
-                and len(self._queue) + len(self._pending) < POKE_TOPUP_FRAMES
+                and len(self._queue) + len(self._pending) < self._topup_target()
                 and (self._producer_segment is not None or self._segments)
             ):
                 # Top up in the background and yield a queued frame now:
@@ -2638,6 +2667,13 @@ class LingospeakVideoGenerator(
         cap = max(1, self._config.max_queued_frames)
         while self._pending and len(self._queue) < cap:
             self._queue.append(self._pending.popleft())
+
+    def _topup_target(self) -> int:
+        """While reply pictures are queued, the full cover against slow
+        draws; at rest only what the next reply should have to wait behind."""
+        if any(not frame.idle for frame in self._queue):
+            return POKE_TOPUP_FRAMES
+        return self._idle_frames_ahead
 
     def _start_topup_poke(self) -> None:
         """Starts a background top-up poke when none is running.
