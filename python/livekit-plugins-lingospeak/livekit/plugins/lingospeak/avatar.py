@@ -1136,6 +1136,7 @@ class LingospeakVideoGenerator(
         self._feeder_task: asyncio.Task | None = None
         self._helper_fed_chunks = 0
         self._helper_drawn_chunks = 0
+        self._helper_starved = False
         self._helper_fed_by_segment: dict[int, int] = {}
         self._on_engine_fatal = on_engine_fatal
         self._consecutive_engine_errors = 0
@@ -1433,6 +1434,7 @@ class LingospeakVideoGenerator(
                     > (
                         SKIP_AHEAD_FEED_HEADROOM
                         if getattr(self._engine, "_skip_supported", False)
+                        or self._helper_starved
                         else HELPER_FEED_HEADROOM
                     )
                 ):
@@ -1776,6 +1778,11 @@ class LingospeakVideoGenerator(
         (push enqueues ungated since the feeder design, so the enqueued count
         no longer measures feeding).
         """
+        if self._frames_carry_chunks():
+            # Such a helper bounds its own poke batch, and its silent lead-in
+            # pictures use up fed chunks: a frontier here would hold back the
+            # very chunks the first pictures need until the gate expires.
+            return False
         return (
             self._producer_segment is segment
             and segment is self._yield_segment()
@@ -1824,6 +1831,11 @@ class LingospeakVideoGenerator(
             ):
                 segment.start_gate_expired = True
                 break
+
+    def _frames_carry_chunks(self) -> bool:
+        """True for a helper whose every reply picture, the silent lead-in
+        included, is the picture of one fed chunk, in order."""
+        return bool(getattr(self._engine, "_skip_supported", False))
 
     def _reset_feed_credit(self) -> None:
         self._fed_chunks = 0
@@ -1911,14 +1923,16 @@ class LingospeakVideoGenerator(
         return sum(1 for entry in self._audio_out if entry[1] == segment.seq)
 
     def _drawn_buffered_count(self) -> int:
-        """Drawn speech pictures queued ahead of presentation right now.
+        """Drawn reply pictures queued ahead of presentation right now.
 
-        Rest lead-ins hand their chunk indexes back, so they buffer
-        nothing: counting them starts the voice before enough input has
-        arrived for the helper to stay ahead of it.
+        Rest lead-ins of an older helper hand their chunk indexes back, so
+        they buffer nothing there and only speech pictures count.
         """
+        rest_counts = self._frames_carry_chunks()
         return sum(
-            1 for f in (*self._queue, *self._pending) if f.is_speech and not f.idle
+            1
+            for f in (*self._queue, *self._pending)
+            if not f.idle and (rest_counts or f.is_speech)
         )
 
     def _drawn_ahead_count(self) -> int:
@@ -2029,7 +2043,10 @@ class LingospeakVideoGenerator(
                 or time.monotonic() >= deadline
             ):
                 return
-            if self._queue and (self._queue[0].idle or not self._queue[0].is_speech):
+            if self._queue and (
+                self._queue[0].idle
+                or (not self._queue[0].is_speech and not self._frames_carry_chunks())
+            ):
                 # Idle pictures and rest lead-ins move and belong to no
                 # voice chunk: show each one instead of holding one still
                 # until the first word.
@@ -3469,7 +3486,8 @@ class LingospeakVideoGenerator(
                 # forgiven when the next speech frame resets the run),
                 # so drawn indexes stay aligned with fed chunks.
                 if frame.is_speech and not self._reply_speech_seen:
-                    self._next_drawn_index -= self._tail_run
+                    if not self._frames_carry_chunks():
+                        self._next_drawn_index -= self._tail_run
                     self._reply_speech_seen = True
                 frame._lingospeak_chunk = self._next_drawn_index
                 self._next_drawn_index += 1
@@ -3740,6 +3758,12 @@ class LingospeakVideoGenerator(
         self._tag_received(frames)
         if epoch != self._epoch:
             return None
+        # A helper may hold a quiet stretch undrawn until it has heard well
+        # past it: a poke with no reply picture widens the feed window, or
+        # the narrow one would keep from it the audio it is waiting for.
+        self._helper_starved = not any(not f.idle for f in frames)
+        if self._helper_starved:
+            self._release_feed_credit()
         if not frames:
             return False
         if reset_idle:
