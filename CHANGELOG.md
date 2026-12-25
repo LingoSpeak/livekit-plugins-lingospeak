@@ -7,6 +7,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-25
+
+### Changed
+
+- A reply starts sooner: the avatar worker now draws 8 pictures ahead
+  instead of 25, so a reply that arrives at rest no longer waits behind
+  about a second of idle pictures. Set `idle_frames_ahead` on
+  `LingospeakAvatarConfig` or `LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD`
+  (4 to 25) to change it.
+
 ### Added
 
 - The standalone avatar worker now publishes served-by participant
