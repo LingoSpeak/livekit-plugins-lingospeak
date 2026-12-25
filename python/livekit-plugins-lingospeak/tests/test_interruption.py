@@ -17,8 +17,11 @@ from livekit.plugins.lingospeak import (
     LingospeakAvatarConfig,
     LingospeakAvatarSession,
 )
-from livekit.plugins.lingospeak._engine import EngineFrame
-from livekit.plugins.lingospeak.avatar import _forward_playback_events
+from livekit.plugins.lingospeak._engine import EngineError, EngineFrame
+from livekit.plugins.lingospeak.avatar import (
+    LingospeakVideoGenerator,
+    _forward_playback_events,
+)
 from test_unit import FakeEngine, make_generator, tone_frames
 
 
@@ -583,6 +586,78 @@ def test_background_poke_failures_surface_as_fatal_engine_errors() -> None:
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+class _DyingEngine(FakeEngine):
+    """Draws a few pictures per poke, and dies once armed."""
+
+    def __init__(self, batch: int = 3) -> None:
+        super().__init__()
+        self.batch = batch
+        self.drawn: list = []
+        self.armed = False
+
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        if self.armed:
+            raise EngineError("helper died")
+        self.drawn.extend(super().pump_frames(presented))
+        batch, self.drawn = self.drawn[: self.batch], self.drawn[self.batch :]
+        return batch
+
+    def idle_frame(self, presented=None):  # type: ignore[override]
+        if self.armed:
+            raise EngineError("helper died")
+        return super().idle_frame(presented)
+
+
+def _run_helper_death(seconds: tuple[float, ...], *, arm_after: int, batch: int = 3):
+    """Queues one reply per duration, kills the helper after `arm_after`
+    speech pictures, and returns the generator's output and fatal calls."""
+
+    async def scenario():
+        fake = _DyingEngine(batch)
+        fake.armed = arm_after == 0
+        fatal_calls: list = []
+        gen = LingospeakVideoGenerator(
+            LingospeakAvatarConfig(avatar_package="unused", fps=25.0),
+            engine=fake,
+            on_engine_fatal=lambda: fatal_calls.append(1),
+        )
+        items: list = []
+
+        async def collect() -> None:
+            async for item in gen:
+                items.append(item)
+                if (
+                    isinstance(item, rtc.VideoFrame)
+                    and bytes(item.data)[0] != 255
+                    and arm_after
+                ):
+                    speech.append(item)
+                    fake.armed = len(speech) >= arm_after
+
+        speech: list = []
+        try:
+            for duration in seconds:
+                for frame in tone_frames(24000, duration):
+                    await gen.push_audio(frame)
+                await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await asyncio.wait_for(collect(), timeout=10)
+        finally:
+            await gen.aclose()
+        return items, fatal_calls
+
+    return asyncio.run(scenario())
+
+
+def _ends(items: list) -> list[bool]:
+    return [i.interrupted for i in items if isinstance(i, AudioSegmentEnd)]
+
+
+def test_helper_death_mid_speech_ends_every_open_reply_as_interrupted() -> None:
+    items, fatal_calls = _run_helper_death((4.0, 0.4), arm_after=3)
+    assert _ends(items) == [True, True]
+    assert fatal_calls == [1]
 
 
 def test_abandoned_agen_close_does_not_cancel_an_inflight_topup_poke() -> None:
