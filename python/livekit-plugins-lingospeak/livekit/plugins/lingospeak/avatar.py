@@ -2615,16 +2615,16 @@ class LingospeakVideoGenerator(
                         self._engine.idle_frame, self._idle_serial()
                     )
             except EngineError as e:
-                if getattr(self._engine, "broken", False):
-                    if not self._note_engine_error(e, "idle"):
-                        self._fatal = True
-                        self.stats["engine_fatal"] += 1
-                    await self._finish_fatal()
-                    return
                 idle_failures += 1
-                if self._note_engine_error(e, "idle"):
-                    await self._finish_fatal()
-                    return
+                fatal = self._note_engine_error(e, "idle")
+                if getattr(self._engine, "broken", False) and not fatal:
+                    self._fatal = True
+                    self.stats["engine_fatal"] += 1
+                if self._fatal:
+                    # The loop top ends every open reply, then finishes.
+                    self._queue.clear()
+                    self._pending.clear()
+                    continue
                 await asyncio.sleep(min(0.05 * 2 ** min(idle_failures - 1, 5), 1.0))
                 continue
             idle_failures = 0

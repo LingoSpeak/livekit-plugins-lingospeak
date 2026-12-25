@@ -660,6 +660,77 @@ def test_helper_death_mid_speech_ends_every_open_reply_as_interrupted() -> None:
     assert fatal_calls == [1]
 
 
+class _HangingIdleEngine(FakeEngine):
+    """Once triggered, the next idle draw hangs and fails, and so does every
+    call made after it started."""
+
+    def __init__(self, broken: bool) -> None:
+        super().__init__()
+        self.breaks = broken
+        self.triggered = False
+        self.armed = False
+        self.hanging = threading.Event()
+
+    def _fail_if_armed(self) -> None:
+        if self.armed:
+            self.broken = self.breaks
+            raise EngineError("helper died")
+
+    def idle_frame(self, presented=None):  # type: ignore[override]
+        if self.triggered and not self.hanging.is_set():
+            self.armed = True
+            self.hanging.set()
+            time.sleep(0.3)
+        self._fail_if_armed()
+        return super().idle_frame(presented)
+
+    def pump_frames(self, presented=None):  # type: ignore[override]
+        self._fail_if_armed()
+        return super().pump_frames(presented)
+
+    def feed(self, samples, sample_rate):  # type: ignore[override]
+        self._fail_if_armed()
+        super().feed(samples, sample_rate)
+
+    def flush_tail(self):  # type: ignore[override]
+        self._fail_if_armed()
+        super().flush_tail()
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_reply_pushed_while_a_dying_idle_draw_hangs_still_ends(broken: bool) -> None:
+    async def scenario() -> None:
+        fake = _HangingIdleEngine(broken)
+        fatal_calls: list = []
+        gen = LingospeakVideoGenerator(
+            LingospeakAvatarConfig(avatar_package="unused", fps=25.0),
+            engine=fake,
+            on_engine_fatal=lambda: fatal_calls.append(1),
+        )
+        items: list = []
+
+        async def collect() -> None:
+            async for item in gen:
+                items.append(item)
+
+        task = asyncio.create_task(collect())
+        try:
+            await asyncio.sleep(0.2)
+            fake.triggered = True
+            assert await asyncio.to_thread(fake.hanging.wait, 5)
+            await gen.push_audio(next(iter(tone_frames(24000, 0.04))))
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await asyncio.wait_for(task, timeout=10)
+        finally:
+            task.cancel()
+            await gen.aclose()
+        assert _ends(items) == [True]
+        assert fatal_calls == [1]
+        assert gen.stats["engine_fatal"] == 1
+
+    asyncio.run(scenario())
+
+
 def test_abandoned_agen_close_does_not_cancel_an_inflight_topup_poke() -> None:
     """Closing one iterator must not cancel the shared top-up poke.
 
