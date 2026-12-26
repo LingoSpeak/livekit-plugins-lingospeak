@@ -1234,8 +1234,6 @@ class LingospeakVideoGenerator(
         # `_drain_closing_frames`): capture keeps its cadence instead of
         # waiting out the poke, and the presented picture is the same hold
         # the encoder showed during the wait.
-        self._cached_idle_frame: tuple[bytes, int, int] | None = None
-        self._cached_idle_time = 0.0
         # The last yielded frame of any kind, repeated during the closing
         # drain while its poke draws: the hold stays on the last presented
         # picture (speech or fade) instead of cutting to an older rest pose.
@@ -2206,10 +2204,6 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                         segment.idle_after_reply_end,
                     )
-                self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
-                if frame.idle or not frame.is_speech:
-                    self._cached_idle_frame = (frame.bgra, frame.width, frame.height)
-                    self._cached_idle_time = time.monotonic()
                 if frame.idle and not segment.implicit and not segment.started:
                     # Hold an idle-fallback frame queued ahead of a real
                     # segment's first presented frame: yielding the frame
@@ -2217,9 +2211,8 @@ class LingospeakVideoGenerator(
                     # first audio frame and moves the segment's presented
                     # base one frame period ahead of the canonical
                     # first-pair anchoring. The frame itself is dropped,
-                    # not yielded, so it takes no yielded serial and the
-                    # bookkeeping above stands (its idle picture is the
-                    # cover source). The pace slot has already run, so
+                    # not yielded, so it takes no yielded serial; its picture
+                    # is repeated only when none has been sent yet. The pace slot has already run, so
                     # fill it with a paired cover repeat instead of
                     # dropping silently: each held frame otherwise burns
                     # one pace slot with no yield and stalls presentation
@@ -2232,20 +2225,24 @@ class LingospeakVideoGenerator(
                     # pair lands at the same cumulative offset as without
                     # the fill. No playback event or heard count is
                     # charged to the repeat.
-                    cached = self._cover_source()
-                    if cached is None:
-                        continue
+                    if self._last_yielded_frame is None:
+                        self._last_yielded_frame = (
+                            frame.bgra,
+                            frame.width,
+                            frame.height,
+                        )
                     silence = self._silence_frame()
                     self.stats["audio_frames_yielded"] += 1
                     self.stats["audio_samples_yielded"] += silence.samples_per_channel
                     if self._tap is not None:
                         self._tap.audio(silence, segment_seq=None)
                     yield silence
-                    repeat_frame = self._repeat_frame(cached)
+                    repeat_frame = self._repeat_frame(self._repeat_source())
                     if self._tap is not None:
                         self._tap.video(repeat_frame, idle=True, segment_seq=None)
                     yield repeat_frame
                     continue
+                self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
                 self._note_yielded(frame)
                 self._log_frame_yield(self._yield_kind(frame), frame)
                 audio = self._to_audio_frame(frame)
@@ -2316,7 +2313,7 @@ class LingospeakVideoGenerator(
                             continue
                     elif task is not None:
                         stop, item = await self._repeat_frame_paced(
-                            self._cover_source(),
+                            self._repeat_source(),
                             f"repeat-speech-start seg={segment.seq}",
                             pair_silence=True,
                         )
@@ -2344,7 +2341,7 @@ class LingospeakVideoGenerator(
                         if await self._wait_poke_lands(pump_task):
                             break
                         stop, item = await self._repeat_frame_paced(
-                            self._cover_source(),
+                            self._repeat_source(),
                             "repeat-pump-wait",
                             pair_silence=True,
                         )
@@ -2440,7 +2437,7 @@ class LingospeakVideoGenerator(
                             if await self._wait_poke_lands(idle_task):
                                 break
                             stop, item = await self._repeat_frame_paced(
-                                self._cover_source(),
+                                self._repeat_source(),
                                 "repeat-idle-draw",
                                 pair_silence=True,
                             )
@@ -2529,15 +2526,13 @@ class LingospeakVideoGenerator(
                             and not tail_segment.end_pending
                         ):
                             stop, item = await self._repeat_frame_paced(
-                                self._repeat_source()
-                                if tail_segment.started
-                                else self._cover_source(),
+                                self._repeat_source(),
                                 "repeat-pump-wait",
                                 pair_silence=True,
                             )
                         else:
                             stop, item = await self._repeat_frame_paced(
-                                self._cover_source(), "repeat-pump-wait"
+                                self._repeat_source(), "repeat-pump-wait"
                             )
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
@@ -2596,7 +2591,7 @@ class LingospeakVideoGenerator(
                         continue
                 elif task is not None:
                     stop, item = await self._repeat_frame_paced(
-                        self._cover_source(), "repeat-idle"
+                        self._repeat_source(), "repeat-idle"
                     )
                     if item is not None:
                         if self._tap is not None and isinstance(item, rtc.VideoFrame):
@@ -2634,15 +2629,13 @@ class LingospeakVideoGenerator(
                             and not tail_segment.end_pending
                         ):
                             stop, item = await self._repeat_frame_paced(
-                                self._repeat_source()
-                                if tail_segment.started
-                                else self._cover_source(),
+                                self._repeat_source(),
                                 "repeat-idle-draw",
                                 pair_silence=True,
                             )
                         else:
                             stop, item = await self._repeat_frame_paced(
-                                self._cover_source(), "repeat-idle-draw"
+                                self._repeat_source(), "repeat-idle-draw"
                             )
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
@@ -2726,48 +2719,24 @@ class LingospeakVideoGenerator(
             return self._last_presented_frame
         return self._last_yielded_frame
 
-    def _cover_source(self):
-        """The picture a paced repeat holds while no segment presents.
-
-        Repeats covering a draw wait before the yield segment has
-        started presenting (true silence between segments, or before
-        the first segment) hold the cached idle picture when one
-        exists, not the last yielded frame: the last frame of the
-        previous segment is a speech pose held for the whole wait,
-        mouth open in silence. Once a segment has started
-        presenting, repeats keep holding the last yielded picture so
-        the speech pose does not flash to rest mid-segment; their
-        silence pairing is unchanged. The single engine executor is
-        busy with the draw being covered, so no live idle frame can
-        land during the cover; live idle frames resume the moment a
-        draw lands, as before.
-        """
-        segment = self._yield_segment()
-        if segment is not None and segment.started:
-            return self._repeat_source()
-        if self._cached_idle_frame is not None:
-            return self._cached_idle_frame
-        return self._repeat_source()
-
     def note_presented_frame(self, video_frame) -> None:
         """Records a video frame the runner pushed to the synchronizer.
 
-        The runner calls this on every synchronizer push, so the serial
-        and picture kept here lag the last yielded frame by exactly the
-        runner hold and synchronizer queue that a clear drops: what the
-        viewer last saw, which is what an anchored interrupt closes from
-        and what the closing drain repeats while its poke draws. Repeat
-        frames carry no serial stamp and leave both unchanged.
+        The runner calls this on every synchronizer push, so what is kept
+        here lags the last yielded frame by exactly the runner hold and
+        synchronizer queue that a clear drops: what the viewer last saw.
+        The picture, repeats included, is what a paced repeat holds after
+        an interrupt. The serial is what an anchored interrupt closes
+        from; repeat frames carry none and leave it unchanged.
         """
-        serial = getattr(video_frame, "_lingospeak_serial", None)
-        if serial is None:
-            return
-        self._last_presented_serial = serial
         self._last_presented_frame = (
             video_frame.data,
             video_frame.width,
             video_frame.height,
         )
+        serial = getattr(video_frame, "_lingospeak_serial", None)
+        if serial is not None:
+            self._last_presented_serial = serial
 
     def _yield_kind(self, frame) -> str:
         if getattr(frame, "_lingospeak_direct_idle", False):
@@ -3058,8 +3027,6 @@ class LingospeakVideoGenerator(
                         len(self._queue),
                     )
                 self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
-                self._cached_idle_frame = (frame.bgra, frame.width, frame.height)
-                self._cached_idle_time = time.monotonic()
                 self._note_yielded(frame)
                 self._log_frame_yield("closing", frame)
                 yield self._to_video_frame(frame)
@@ -3413,18 +3380,15 @@ class LingospeakVideoGenerator(
             segment.end_after_frame = True
 
     def _repeat_frame(
-        self, cached: tuple[bytes, int, int] | None = None
+        self, cached: tuple[bytes, int, int] | None
     ) -> rtc.VideoFrame:
         """A fresh video frame repeating a cached picture.
 
-        Callers guard on the cache being set (and, for the rest cache,
-        fresh) and use this only while no speech audio is owed
+        Callers guard on a picture existing and use this only while no speech audio is owed
         presentation (before a segment's first frame, during the closing
         drain, or while an idle draw waits behind a poke), so the repeat
         carries no audio, no serial and no playback accounting.
         """
-        if cached is None:
-            cached = self._cached_idle_frame
         assert cached is not None
         bgra, width, height = cached
         return rtc.VideoFrame(width, height, rtc.VideoBufferType.BGRA, bgra)
