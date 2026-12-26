@@ -1,7 +1,7 @@
 """A late picture must not interrupt the reply's sound.
 
 The fake engine draws each picture just before its slot, like a helper that keeps up,
-ends every reply on a silent fade tail, and pauses before chosen pictures. The sound has to run on unchanged, without inserted
+ends every reply on a silent closing tail, and pauses before chosen pictures. The sound has to run on unchanged, without inserted
 silence or repeated samples, and the pictures have to get back in step.
 """
 
@@ -119,7 +119,7 @@ def _speech(chunks: int, start: int = 0) -> bytes:
 
 
 def _published(pcm: bytes) -> bytes:
-    """What a reply publishes: its own audio, then the silent fade tail."""
+    """What a reply publishes: its own audio, then the silent closing tail."""
     pcm += bytes(TAIL * CHUNK * 2)
     resampler = Resampler(RATE, 48000)
     samples = resampler.process(int16_to_float(pcm))
@@ -179,7 +179,7 @@ class _Run:
     def silence_inside_voice(self, pcm: bytes) -> int:
         """Silent frames between the reply's first sample and its last voiced one.
 
-        Past the voice only the silent fade tail is left to publish.
+        Past the voice only the silent closing tail is left to publish.
         """
         voice = 2 * len(pcm)  # 48 kHz out of 24 kHz in
         published = silent = 0
@@ -402,7 +402,7 @@ def test_a_stuck_engine_stops_the_held_sound_after_two_seconds():
     assert [e.playback_position for e in run.finished] == [pytest.approx(4.4)]
 
 
-def test_a_fade_tail_leaves_the_next_replys_kept_sound_alone():
+def test_a_closing_tail_leaves_the_next_replys_kept_sound_alone():
     first, second = _speech(50), _speech(50, start=7000)
 
     async def scenario():

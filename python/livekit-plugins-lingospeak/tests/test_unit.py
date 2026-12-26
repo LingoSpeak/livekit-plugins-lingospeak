@@ -393,7 +393,7 @@ def test_anchored_interrupt_names_the_last_yielded_serial() -> None:
 
 
 def test_anchored_helper_drops_the_kept_tail_legacy_preserves_it() -> None:
-    """The fade tail a clear would drop is preserved for legacy helpers but
+    """The closing tail a clear would drop is preserved for legacy helpers but
     dropped for anchored ones, whose closing frames anchor at the last
     yielded picture instead. Legacy helpers also get the empty payload."""
 
@@ -434,7 +434,7 @@ def test_idle_requests_name_the_last_yielded_serial_only_on_0_2_19() -> None:
     """Idle draws anchor at the last yielded picture on 0.2.19+: the first
     idle request after one speech frame names serial 0, the next names the
     first idle frame's serial. Pokes carry the empty payload: a poke's
-    idle-fallback frame queues behind buffered speech, so it must fade
+    idle-fallback frame queues behind buffered speech, so it must follow
     from the newest handed-out picture, not the last yielded one
     (diag54). Helpers older than 0.2.19, 0.2.18 included, get the legacy
     empty payload on both commands even though 0.2.18 already anchors
@@ -2069,7 +2069,7 @@ def test_no_idle_frames_while_speech_frames_are_available() -> None:
 
 
 class TailEngine(FakeEngine):
-    """Flush appends five silent fade-tail chunks; the last ends the reply."""
+    """Flush appends five silent closing chunks; the last ends the reply."""
 
     def flush_tail(self) -> None:
         super().flush_tail()
@@ -2139,7 +2139,7 @@ def test_stale_pending_segment_expires_after_grace_without_producer() -> None:
     asyncio.run(scenario())
 
 
-def test_short_replies_back_to_back_present_fade_tail_before_rest() -> None:
+def test_short_replies_back_to_back_present_closing_tail_before_rest() -> None:
     async def scenario() -> None:
         fake = TailEngine()
         gen = make_generator(fake)
@@ -2184,7 +2184,7 @@ def test_short_replies_back_to_back_present_fade_tail_before_rest() -> None:
     asyncio.run(scenario())
 
 
-def test_fade_and_ends_reply_frames_survive_queue_pressure() -> None:
+def test_closing_and_ends_reply_frames_survive_queue_pressure() -> None:
     async def scenario() -> None:
         fake = TailEngine()
         gen = make_generator(fake, max_queued_frames=12)

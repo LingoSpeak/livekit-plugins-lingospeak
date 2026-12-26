@@ -381,8 +381,8 @@ material to the customer, with no Agents framework on the customer side:
 - Incoming segments are fed to the renderer in 40 ms chunks at the segment's own
   rate; the renderer aligns each 40 ms video frame with that frame's slice of the
   reply audio. Published speech audio is that aligned audio, resampled to 48 kHz.
-- Between segments the worker publishes idle animation (the avatar at rest) at
-  25 fps with no audio track content.
+- Between segments the worker publishes idle frames (the film as filmed,
+  at rest) at 25 fps with no audio track content.
 - An interruption drops every queued frame and partial chunk, interrupts the
   renderer, and emits an interrupted segment end. No stale mouth motion survives it.
 - `clear()` (on the generator, session, or worker) interrupts the same way

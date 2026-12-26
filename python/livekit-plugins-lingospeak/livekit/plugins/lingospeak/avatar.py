@@ -38,10 +38,10 @@ and `playback_finished` (with `playback_position` seconds and `interrupted`)
 when its segment end is yielded. `LingospeakAvatarSession` and
 `AvatarWorker` forward both events and delegate `clear()`. After an
 interrupted segment end, the iterator also drains the engine's
-post-interrupt closing frames (the cross-fade from the last speech
-picture to the rest picture, bounded to five frames or 200 ms) as
-video-only frames, so the presented picture fades to rest instead of
-cutting from the last speech frame to a pure rest frame in one pair.
+post-interrupt closing frames (the model's closing pictures over five
+frames or 200 ms) as video-only frames, so the mouth closes over those
+frames instead of cutting from the last speech frame to the rest
+picture in one pair.
 
 Standalone-worker audio wire contract (frozen against livekit-agents 1.9.2):
 
@@ -293,7 +293,7 @@ FEED_WAIT_S = 0.005
 # counted and summarized once when the next window opens.
 _YIELD_LOG_BUDGET = 60
 _YIELD_LOG_WINDOW_S = 10.0
-# Closing-frame drain bounds: the helper's cross-fade is five frames, and
+# Closing-frame drain bounds: the helper's closing run is five frames, and
 # the drain must never delay the interrupted segment's aftermath beyond
 # that contract, whatever a misbehaving helper sends.
 CLOSING_DRAIN_MAX_FRAMES = 5
@@ -1242,7 +1242,7 @@ class LingospeakVideoGenerator(
         # the encoder showed during the wait.
         # The last yielded frame of any kind, repeated during the closing
         # drain while its poke draws: the hold stays on the last presented
-        # picture (speech or fade) instead of cutting to an older rest pose.
+        # picture (speech or closing) instead of cutting to an older rest pose.
         self._last_yielded_frame: tuple[bytes, int, int] | None = None
         self._yield_log_window_start = time.monotonic()
         self._yield_log_count = 0
@@ -1759,7 +1759,7 @@ class LingospeakVideoGenerator(
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
         self._closing_drain_pending = True
-        # A reply flushed before this interrupt has its cross-fade tail
+        # A reply flushed before this interrupt has its closing tail
         # already pumped into the queues: rest-drawn non-speech frames
         # ending the reply. Dropping them cuts presented speech straight
         # to the rest picture, and the engine has no closing frames to
@@ -2078,7 +2078,7 @@ class LingospeakVideoGenerator(
                 # Drain after the segment end, not before it: the runner
                 # drops held video and clears its queues at an interrupted
                 # end, so closing frames yielded before the end would be
-                # truncated there (the presented fade cut to rest). After
+                # truncated there (the presented closing cut to rest). After
                 # the end they present in full before the next idle frame.
                 if interrupted and self._closing_drain_pending:
                     async for closing_frame in self._drain_closing_frames():
@@ -2104,7 +2104,7 @@ class LingospeakVideoGenerator(
                 frame = self._queue.popleft()
                 late = False
                 if not frame.idle:
-                    # Only the segment being presented: the fade-tail
+                    # Only the segment being presented: the closing-tail
                     # pictures past its audio take nothing, least of all
                     # the next reply's.
                     if self._unheard and self._unheard[0][0] is self._yield_segment():
@@ -2691,7 +2691,7 @@ class LingospeakVideoGenerator(
         A frame yielded before the latest interrupt sits in queues the
         clear drops, so the viewer never sees it: repeats before the
         first post-interrupt yield hold the last presented picture
-        instead, and the closing morph then continues from it. Frames
+        instead, and the closing frames then continue from it. Frames
         yielded in the current epoch repeat as before (they present in
         order after the repeat-freeze), as does everything when no
         runner has presented a frame yet.
@@ -2802,7 +2802,7 @@ class LingospeakVideoGenerator(
         presented (see `_interrupt_serial`), instead of the newest handed
         out, which presentation lags by the whole queue depth. Pokes
         send the empty payload instead: a poke's idle-fallback frame
-        queues behind any speech still buffered, so it must fade from
+        queues behind any speech still buffered, so it must follow
         the newest handed-out picture, not the last yielded one
         (diag54). Older helpers, 0.2.18 included, get the legacy empty
         payload on both commands.
@@ -2875,10 +2875,9 @@ class LingospeakVideoGenerator(
     async def _drain_closing_frames(self) -> AsyncIterator[rtc.VideoFrame]:
         """Yields the engine's post-interrupt closing frames as video-only frames.
 
-        The helper answers an interrupt with closing frames: its last
-        speech picture cross-faded to the rest picture over a few
-        frames, carrying silence. They sit in the engine queue until
-        pumped, and nothing pumps after an interrupt until the next
+        The helper answers an interrupt with closing frames: the model's
+        closing pictures over a few frames, carrying silence. They sit in
+        the engine queue until pumped, and nothing pumps after an interrupt until the next
         reply, so without this drain they are stranded and the first
         idle frame cuts straight from the last presented speech frame
         to the pure rest picture in one pair — a jump several times
@@ -2886,7 +2885,7 @@ class LingospeakVideoGenerator(
         here, paced like idle frames and with no audio (their silence
         is no segment audio), after the interrupted segment end (the
         runner clears its queues at that end, which would truncate a
-        fade yielded before it). The drain is bounded by
+        closing yielded before it). The drain is bounded by
         `CLOSING_DRAIN_MAX_FRAMES` frames and `CLOSING_DRAIN_MAX_SECONDS`
         seconds, whichever comes first, so a misbehaving helper cannot
         delay the aftermath; anything beyond the bound, and anything
@@ -2904,7 +2903,7 @@ class LingospeakVideoGenerator(
             self._closing_drain_pending = False
             epoch = self._epoch
             if self._closing_tail:
-                # Fade-tail frames pumped before the interrupt (see
+                # Closing-tail frames pumped before the interrupt (see
                 # _interrupt_local): present them first, in order, ahead
                 # of anything the engine still hands out.
                 frames = list(self._closing_tail)
@@ -2917,7 +2916,7 @@ class LingospeakVideoGenerator(
                 # as a task and present the last yielded picture paced while
                 # it draws, bounded by the same drain deadline; a poke the
                 # deadline beats queues its frames when it lands (tagged,
-                # marked idle like deferred frames) so the fade is kept.
+                # marked idle like deferred frames) so the closing tail is kept.
                 poke = asyncio.ensure_future(
                     self._run_engine(self._engine.pump_frames)
                 )
@@ -3395,11 +3394,11 @@ class LingospeakVideoGenerator(
             frame.width, frame.height, rtc.VideoBufferType.BGRA, frame.bgra
         )
         if not frame.idle and not frame.is_speech:
-            # A rest-drawn reply frame: a cross-fade tail frame past the
+            # A rest-drawn reply frame: a closing tail frame past the
             # last audible chunk, or a closing frame. Tagging it lets the
             # runner tell these apart from stale speech when a clear
             # lands after this generator already yielded them.
-            setattr(video, "_lingospeak_fade_tail", True)
+            setattr(video, "_lingospeak_closing_tail", True)
         serial = getattr(frame, "_lingospeak_serial", None)
         if serial is not None:
             setattr(video, "_lingospeak_serial", serial)
@@ -3566,7 +3565,7 @@ class _CodecAvatarRunner(AvatarRunner):
 
             if self._cleared_tail_frames_stash():
                 # A clear landed after the segment end was already
-                # processed: present the preserved fade tail before this
+                # processed: present the preserved closing tail before this
                 # frame, so rest does not cut in ahead of it.
                 await self._flush_cleared_tail_frames()
 
@@ -3707,14 +3706,14 @@ class _CodecAvatarRunner(AvatarRunner):
         return stash
 
     def _stash_cleared_tail_frames(self) -> None:
-        """Keeps yielded fade-tail frames that a clear is about to drop.
+        """Keeps yielded closing-tail frames that a clear is about to drop.
 
         A flushed reply's rest-drawn tail frames are not stale speech:
-        they are the cross-fade to the rest picture, already yielded by
+        they are the closing tail to the rest picture, already yielded by
         the generator into this runner's hold queue or the
         synchronizer's queue, so the generator-side preservation in
         `_interrupt_local` cannot see them. Stale speech frames are
-        still dropped; only frames the generator tagged as fade tail
+        still dropped; only frames the generator tagged as closing tail
         are kept, in presentation order (synchronizer queue first,
         then the hold queue), to be pushed back after the clear.
         """
@@ -3731,16 +3730,16 @@ class _CodecAvatarRunner(AvatarRunner):
         if pending is not None:
             for item in list(pending):
                 frame = item[0] if isinstance(item, tuple) else item
-                if getattr(frame, "_lingospeak_fade_tail", False) and id(frame) not in seen:
+                if getattr(frame, "_lingospeak_closing_tail", False) and id(frame) not in seen:
                     stash.append(frame)
                     seen.add(id(frame))
         for frame in list(self._held_video_frames):
-            if getattr(frame, "_lingospeak_fade_tail", False) and id(frame) not in seen:
+            if getattr(frame, "_lingospeak_closing_tail", False) and id(frame) not in seen:
                 stash.append(frame)
                 seen.add(id(frame))
 
     async def _flush_cleared_tail_frames(self) -> None:
-        """Pushes the preserved fade tail to the synchronizer, in order.
+        """Pushes the preserved closing tail to the synchronizer, in order.
 
         Waits for a pending synchronizer clear first: that clear drains
         the synchronizer queue, so pushing ahead of it would drop the

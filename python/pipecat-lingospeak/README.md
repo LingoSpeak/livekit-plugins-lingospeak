@@ -2,7 +2,7 @@
 
 Give a Pipecat voice agent a talking avatar face: send the agent's speech
 audio into the pipeline and stream lip-synced avatar video and voice to your
-users, with idle motion between turns. The service is avatar-only. It
+users, with the film playing between turns. The service is avatar-only. It
 includes no speech-to-text, language model, text-to-speech or voice activity
 detection, so your pipeline keeps handling the conversation and the avatar
 shows the live video that follows the voice.
