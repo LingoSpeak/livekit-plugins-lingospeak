@@ -360,6 +360,11 @@ material to the customer, with no Agents framework on the customer side:
    carries the room name, the room URL, and a sender token for the
    bound sender identity. The worker token and lease material never
    reach the customer.
+
+   Use `avatar_id` `maria`. An avatar that is still coming soon is
+   refused with HTTP 409 and error code `avatar_coming_soon`; no session
+   is created and nothing is charged. Do not retry: show the error's
+   `message` to your user or raise it as is.
 2. Join the room with that sender token. The sender grant set is
    `canPublishData` true, track publish false, and subscribe false, so
    the sender publishes and subscribes to no tracks and rides the data
