@@ -206,18 +206,12 @@ def test_first_speech_frames_do_not_stall_capture():
     assert audio_count > 0
 
 
-def test_held_idle_fallbacks_do_not_stall_segment_head_capture():
+def test_leading_idle_fallbacks_do_not_stall_segment_head_capture():
     # Segment-head stall (ai111 preroll, sender-RTP gap at container
-    # frame 79 in 5/5 calls): idle-fallback frames queued ahead of a
-    # real segment's first presented frame are held, not yielded, so
-    # the segment's presented base stays at the canonical first-pair
-    # anchoring. Each held frame used to burn its pace slot with no
-    # yield, stalling presentation for (held + 1) slots until the first
-    # speech pair (162-204 ms hosted gaps; 121-122 ms in these two fake
-    # scenarios, under the 200 ms transition bound above). The held
-    # slot fills with a paired cover repeat instead, so video yields
-    # stay on cadence through the head. The bound is tighter than the
-    # transition bound above because the unfixed gap sits under it.
+    # frame 79 in 5/5 calls): a pace slot spent on an idle-fallback frame
+    # ahead of a real segment's first speech frame must still yield video.
+    # The bound is tighter than the transition bound above because the
+    # unfixed gap (121-122 ms in these two fake scenarios) sits under it.
     for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_mid=True)):
         video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine))
         first_speech = next(
@@ -539,10 +533,9 @@ def test_true_silence_gap_repeats_the_last_sent_picture():
     assert seg2_speech >= 10, f"only {seg2_speech} second-reply speech videos presented"
 
 
-def test_held_idle_fallback_is_sent_when_nothing_was_sent_yet():
-    # An idle fallback ahead of a reply's first speech frame is held, and
-    # its slot is filled with a repeat. With no picture sent before, the
-    # repeat is the held picture itself.
+def test_leading_idle_fallback_is_sent_when_nothing_was_sent_yet():
+    # An idle fallback ahead of a reply's first speech frame is sent with
+    # paired silence.
     class IdleFirstEngine(SlowTransitionEngine):
         def __init__(self):
             super().__init__()

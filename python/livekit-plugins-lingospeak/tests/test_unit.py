@@ -1912,7 +1912,7 @@ def _record_playback(gen: LingospeakVideoGenerator, events: list) -> None:
     )
 
 
-def test_empty_pump_mid_segment_holds_idle_frames_before_speech() -> None:
+def test_empty_pump_mid_segment_sends_idle_frames_before_speech() -> None:
     async def scenario() -> None:
         fake = GatedPumpEngine()
         gen = make_generator(fake)
@@ -1933,21 +1933,16 @@ def test_empty_pump_mid_segment_holds_idle_frames_before_speech() -> None:
                 await gen.push_audio(frame)
             consumer = asyncio.create_task(consume())
             # The pump stays gated, so the loop keeps drawing idle frames
-            # for the producer segment. The frames themselves are held,
-            # not yielded: the segment has not presented its first frame
-            # yet, so yielding one would present a frame for the segment
-            # before its first audio frame. Each held frame's pace slot
-            # instead fills with a paired cover repeat (silence plus the
-            # idle picture), so presentation keeps its cadence instead
-            # of stalling for the held count until the first speech
-            # pair. No playback event is charged to the repeats.
+            # for the producer segment. Each is sent with paired silence, so
+            # both tracks advance together until the first speech pair. No
+            # playback event is charged to them.
             deadline = time.monotonic() + 5
             while gen.stats["idle_frames"] < 3 and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
             assert gen.stats["idle_frames"] >= 3
             await asyncio.sleep(0.1)
             snapshot = list(received)
-            assert snapshot, "held pace slots yielded nothing"
+            assert snapshot, "leading idle pictures were not sent"
             assert isinstance(snapshot[0], rtc.AudioFrame)
             audios = [i for i in snapshot if isinstance(i, rtc.AudioFrame)]
             videos = [i for i in snapshot if isinstance(i, rtc.VideoFrame)]
@@ -1966,9 +1961,9 @@ def test_empty_pump_mid_segment_holds_idle_frames_before_speech() -> None:
             assert len(speech_videos) == 5
             # Presentation starts at the first speech pair: the first
             # speech audio is immediately followed by its speech video,
-            # with no idle video landing between them. The cover repeats
+            # with no idle video landing between them. The idle pictures
             # before it pair silence-first, so both tracks advanced
-            # together through the held slots.
+            # together.
             first_speech_audio = next(
                 i
                 for i, item in enumerate(received)
@@ -2713,14 +2708,11 @@ def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
             assert bound < 5
             assert 3 <= fake.pump_calls <= 3 + bound
             fake.idle_release.set()
-            # The drawn idle frame is held, not yielded: the producer
-            # segment exists but has not started presenting, so no real
-            # frame presents while pumps stay empty. Its pace slot fills
-            # with a paired cover repeat (silence plus the idle picture)
-            # instead of dropping silently.
+            # The drawn idle frame is sent with paired silence, although
+            # the producer segment has not started presenting.
             await asyncio.sleep(0.1)
             snapshot = list(received)
-            assert snapshot, "held pace slot yielded nothing"
+            assert snapshot, "the drawn idle picture was not sent"
             assert isinstance(snapshot[0], rtc.AudioFrame)
             audios = [i for i in snapshot if isinstance(i, rtc.AudioFrame)]
             videos = [i for i in snapshot if isinstance(i, rtc.VideoFrame)]

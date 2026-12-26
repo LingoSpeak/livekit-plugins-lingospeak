@@ -11,10 +11,12 @@ generator and a recording synchronizer; the runner is built without
 from __future__ import annotations
 
 import asyncio
+import time
 from array import array
 from collections import deque
 from types import SimpleNamespace
 
+import pytest
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
@@ -940,5 +942,147 @@ def test_direct_idle_frame_still_sends_last_yielded_serial() -> None:
         finally:
             await aclose_quietly(agen)
             await gen.aclose()
+
+    asyncio.run(scenario())
+
+
+class _FilmEngine(FakeEngine):
+    """A film cursor like the helper's: every picture's first byte is its film
+    place, and an anchored interrupt rewinds the cursor to just after the named
+    handed-out picture before making its closing pictures."""
+
+    def __init__(self, poke_delay: float) -> None:
+        super().__init__()
+        self.helper_version = "0.3.0"
+        self.places: list[int] = []  # film place by handed-out serial
+        self.cursor = 0
+        self.closing = 0
+        self.poke_delay = poke_delay
+        self.idle_pokes = 0  # pokes of an open reply answered with the idle film
+
+    def _picture(self, **kwargs) -> EngineFrame:
+        frame = EngineFrame(
+            bgra=bytes([self.cursor]) * (512 * 512 * 4),
+            width=512,
+            height=512,
+            audio_rate=16000,
+            audio=array("f", [0.0] * 640),
+            **kwargs,
+        )
+        self.places.append(self.cursor)
+        self.cursor += 1
+        return frame
+
+    def interrupt(self, presented=None) -> None:
+        super().interrupt(presented)
+        if presented is not None:
+            self.cursor = self.places[presented] + 1
+        self.closing = 5
+
+    def pump_frames(self, presented=None) -> list[EngineFrame]:
+        time.sleep(self.poke_delay)
+        if self.closing:
+            count, self.closing = self.closing, 0
+            return [self._picture(ends_reply=i == count - 1) for i in range(count)]
+        if self.idle_pokes and self._replies:
+            self.idle_pokes -= 1
+            return [self._picture(idle=True)]
+        frames: list[EngineFrame] = []
+        while self._replies and len(frames) < 4:
+            chunks, closed = self._replies[0]
+            if not chunks:
+                if not closed:
+                    break
+                self._replies.popleft()
+                continue
+            chunks.popleft()
+            ends = closed and not chunks
+            frames.append(self._picture(is_speech=True, ends_reply=ends))
+        return frames
+
+    def idle_frame(self, presented=None) -> EngineFrame:
+        return self._picture(idle=True)
+
+
+class _ShownSynchronizer(_CapturingSynchronizer):
+    """Every pushed frame is shown at once, so none can be dropped unseen."""
+
+    async def push(self, frame, timestamp=None) -> None:
+        self.pushed.append(frame)
+
+
+@pytest.mark.parametrize("second_stop_after", [None, 2, 4])
+@pytest.mark.parametrize("poke_delay", [0.0, 0.06])
+def test_film_goes_forward_one_picture_at_a_time_after_a_stop(
+    poke_delay, second_stop_after
+) -> None:
+    """A stop landing in any pace wait never sends a picture ahead of the
+    closing: the film repeats or advances by one, never skips or goes back."""
+
+    async def scenario(stop_at: int) -> list[int]:
+        fake = _FilmEngine(poke_delay)
+        gen = make_generator(fake)
+        sync = _ShownSynchronizer()
+        runner = _presented_runner(gen, sync)
+        stops = {stop_at}
+        if second_stop_after is not None:
+            stops.add(stop_at + second_stop_after)
+        paces = 0
+        shown_at_stop = None
+        pace = gen._pace
+
+        async def stopping_pace() -> None:
+            nonlocal paces, shown_at_stop
+            paces += 1
+            if paces in stops:
+                if shown_at_stop is None:
+                    shown_at_stop = len(_video_tags(sync.pushed))
+                runner._on_clear_buffer()
+                await asyncio.sleep(0.005)
+            await pace()
+
+        gen._pace = stopping_pace
+        forward = asyncio.create_task(runner._forward_video())
+        try:
+            for frame in tone_frames(24000, 0.8):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await _wait_until(lambda: paces >= max(stops) + 12)
+        finally:
+            forward.cancel()
+            await gen.aclose()
+        assert shown_at_stop is not None
+        return _video_tags(sync.pushed)[max(shown_at_stop - 1, 0) :]
+
+    for stop_at in range(3, 23):
+        film = asyncio.run(scenario(stop_at))
+        steps = [b - a for a, b in zip(film, film[1:])]
+        assert set(steps) <= {0, 1}, f"stop in pace wait {stop_at}: {film}"
+
+
+def test_film_goes_on_until_a_late_first_speech_picture() -> None:
+    """While a reply waits for its first speech picture the helper answers
+    pokes with the idle film; each of those pictures is sent, so the film
+    neither stands still nor jumps when speech takes over."""
+
+    async def scenario() -> None:
+        fake = _FilmEngine(0.0)
+        fake.idle_pokes = 24
+        gen = make_generator(fake)
+        sync = _ShownSynchronizer()
+        runner = _presented_runner(gen, sync)
+        forward = asyncio.create_task(runner._forward_video())
+        try:
+            await _wait_until(lambda: len(_video_tags(sync.pushed)) >= 3)
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            await gen.push_audio(AudioSegmentEnd(interrupted=False))
+            await _wait_until(lambda: len(_video_tags(sync.pushed)) >= 45)
+        finally:
+            forward.cancel()
+            await gen.aclose()
+        film = _video_tags(sync.pushed)
+        assert fake.idle_pokes == 0
+        assert [b - a for a, b in zip(film, film[1:])] == [1] * (len(film) - 1), film
 
     asyncio.run(scenario())
