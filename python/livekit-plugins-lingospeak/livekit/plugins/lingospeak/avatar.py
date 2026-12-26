@@ -2023,13 +2023,6 @@ class LingospeakVideoGenerator(
                 warmed = list(frames)
                 if warmed_idle is not None:
                     warmed.append(warmed_idle)
-                    # A reply can be pushed before any idle frame has been
-                    # presented; this is the rest picture until then.
-                    self._cached_idle_frame = (
-                        warmed_idle.bgra,
-                        warmed_idle.width,
-                        warmed_idle.height,
-                    )
                 self._tag_received(warmed)
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
@@ -2142,10 +2135,7 @@ class LingospeakVideoGenerator(
                         shown.hold_run = 0
                 if frame.idle and self._held_sound_segment() is not None:
                     # An idle stand-in while the reply's sound is waiting
-                    # for its picture: hold the last picture instead. The
-                    # stand-in still serves as the rest picture for later.
-                    self._cached_idle_frame = (frame.bgra, frame.width, frame.height)
-                    self._cached_idle_time = time.monotonic()
+                    # for its picture: hold the last picture instead.
                     stop, item = await self._repeat_frame_paced(
                         self._repeat_source(),
                         "repeat-idle-fallback",
@@ -2243,6 +2233,8 @@ class LingospeakVideoGenerator(
                     yield repeat_frame
                     continue
                 self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
+                # A late picture still waiting is older than this one.
+                self._behind = None
                 self._note_yielded(frame)
                 self._log_frame_yield(self._yield_kind(frame), frame)
                 audio = self._to_audio_frame(frame)
@@ -3318,9 +3310,6 @@ class LingospeakVideoGenerator(
         """Presents a late picture: newer than the one on screen."""
         picture = (frame.bgra, frame.width, frame.height)
         self._last_yielded_frame = picture
-        if not frame.is_speech:
-            self._cached_idle_frame = picture
-            self._cached_idle_time = time.monotonic()
         self._note_yielded(frame)
         self.stats["late_pictures_dropped"] -= 1
         if (segment := self._yield_segment()) is not None:

@@ -279,3 +279,47 @@ def test_stop_during_a_pump_wait_sends_closing_pictures_before_idle(
         assert positions == sorted(positions)
 
     asyncio.run(scenario())
+
+
+def test_waiting_late_picture_is_not_sent_after_a_newer_one() -> None:
+    """A late picture kept for a repeat is dropped once a newer one is sent."""
+
+    class LateThenIdleEngine(FilmEngine):
+        """Three reply pictures, then a late one with an idle stand-in."""
+
+        def __init__(self) -> None:
+            super().__init__(draw_seconds=0.0, closing=0)
+            self.pokes = 0
+
+        def pump_frames(self, presented=None) -> list[EngineFrame]:
+            self.pokes += 1
+            if self.pokes == 1:
+                return [self._picture(is_speech=True) for _ in range(3)]
+            time.sleep(0.6 if self.pokes == 2 else 0.15)
+            if self.pokes == 2:
+                return [self._picture(is_speech=True), self._picture(idle=True)]
+            return []
+
+    async def scenario() -> None:
+        engine = LateThenIdleEngine()
+        gen = make_generator(engine, fps=25.0)
+        agen = gen.__aiter__()
+        sent: list = []
+
+        try:
+            # Too little audio for the held sound to outlast the slow draw.
+            for frame in tone_frames(24000, 0.32):
+                await gen.push_audio(frame)
+            while len(sent) < 30:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    gen.note_presented_frame(item)
+                    sent.append(item)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+        positions = _positions(sent)
+        assert positions == sorted(positions)
+
+    asyncio.run(scenario())
