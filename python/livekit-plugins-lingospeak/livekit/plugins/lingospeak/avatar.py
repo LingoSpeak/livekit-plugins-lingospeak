@@ -242,10 +242,11 @@ DATASTREAM_IDLE_TIMEOUT_SECONDS = 10.0
 FEED_CREDIT_FRAMES = 25
 POKE_TOPUP_FRAMES = 25
 # Idle pictures the yield queue is topped up to at rest. A reply's first
-# picture waits behind every one of them, one 40 ms slot each.
+# picture waits behind every one of them, one 40 ms slot each, so the
+# default holds only three: more were measured starting replies late.
 IDLE_FRAMES_AHEAD_ENV_VAR = "LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD"
-DEFAULT_IDLE_FRAMES_AHEAD = 8
-IDLE_FRAMES_AHEAD_RANGE = (4, 25)
+DEFAULT_IDLE_FRAMES_AHEAD = 3
+IDLE_FRAMES_AHEAD_RANGE = (3, 25)
 # Engine lookahead mirrored plugin-side: a reply frame is drawable only
 # once this many fed frames are ahead of it (3 on current helpers). The
 # mid-segment wait below only decides
@@ -723,7 +724,7 @@ class LingospeakAvatarConfig:
     codec: str = "h264"
     max_queued_frames: int = 125
     # Pictures drawn ahead of presentation; None reads
-    # LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD, then 8. Allowed: 4 to 25.
+    # LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD, then 3. Allowed: 3 to 25.
     idle_frames_ahead: int | None = None
     max_segment_seconds: float = 120.0
     hosted_billing: bool = False
@@ -2828,9 +2829,11 @@ class LingospeakVideoGenerator(
             self._queue.append(self._pending.popleft())
 
     def _topup_target(self) -> int:
-        """While reply pictures are queued, the full cover against slow
-        draws; at rest only what the next reply should have to wait behind."""
-        if any(not frame.idle for frame in self._queue):
+        """How many pictures to hold, going by the newest one held. While
+        the newest is a reply picture, the full cover against slow draws;
+        while it is idle, only what the next reply should wait behind."""
+        newest = self._pending[-1] if self._pending else self._queue[-1]
+        if not newest.idle:
             return POKE_TOPUP_FRAMES
         return self._idle_frames_ahead
 
