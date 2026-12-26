@@ -193,6 +193,7 @@ from ._engine import (
     _parse_version_tuple,
 )
 from ._frame_tap import FrameTap, frame_tap_dir_from_env
+from ._join import join_room
 from .version import __version__
 from .metering import (
     DEFAULT_CALLER_DISCONNECT_GRACE_S,
@@ -232,7 +233,8 @@ PRESENTATION_VIDEO_DELAY_FRAMES = 1
 # own 20 ms sample-granular mouth-lead compensation, which already
 # centres the presented lead near zero; a positive hold here would
 # stack a second full 20 ms shift on top. Raise it only together with
-# a matching helper retune.
+# a matching helper retune. The mouth lead is temporary: it goes once
+# the model closes the mouth in pauses itself, and this hold with it.
 PRESENTATION_AUDIO_HOLD_MS = 0
 ENGINE_ERROR_BUDGET = 3
 OUTPUT_AUDIO_RATE = 48000
@@ -611,6 +613,7 @@ def _start_generator_creation(
     *,
     engine: Engine | None,
     on_engine_fatal=None,
+    metering: MeteringSession | None = None,
 ) -> asyncio.Task | None:
     """Starts generator creation off the event loop unless an engine was supplied.
 
@@ -629,10 +632,12 @@ def _start_generator_creation(
     (see `_discard_generator_task`)."""
 
     def _create_and_warm() -> LingospeakVideoGenerator:
+        session: dict[str, Any] = {} if metering is None else {"metering": metering}
         generator = LingospeakVideoGenerator(
             config,
             engine=None,
             on_engine_fatal=on_engine_fatal,
+            **session,
         )
         # No audio can arrive before the runner starts (the receiver is
         # assembled after the connect), so this pump only loads and warms
@@ -4428,12 +4433,13 @@ def _make_runner(
     generator: LingospeakVideoGenerator | None = None,
     on_engine_fatal=None,
     schedule_rpc: bool = True,
+    metering: MeteringSession | None = None,
 ) -> tuple[AvatarRunner, DataStreamAudioReceiver, LingospeakVideoGenerator]:
     """Assembles the receiver, generator, RPC registrations, and runner.
 
     A pre-created `generator` (built off-loop while the room connected)
     is used as-is and `engine` is ignored; otherwise the generator is
-    created here from `engine`."""
+    created here from `engine`, with `metering` when given."""
     _validate_lead_ms(config.play_at_lead_ms)
     _validate_publish_audio(config)
     _require_bound_sender(config)
@@ -4446,8 +4452,9 @@ def _make_runner(
         room, sender_identity=config.sender_identity, frame_size_ms=40
     )
     if generator is None:
+        session: dict[str, Any] = {} if metering is None else {"metering": metering}
         generator = LingospeakVideoGenerator(
-            config, engine=engine, on_engine_fatal=on_engine_fatal
+            config, engine=engine, on_engine_fatal=on_engine_fatal, **session
         )
     _register_set_state_rpc(room, config, generator)
     if (
@@ -5286,6 +5293,7 @@ class AvatarWorker(
         self._runner: AvatarRunner | None = None
         self._generator: LingospeakVideoGenerator | None = None
         self._receiver: DataStreamAudioReceiver | None = None
+        self._metering: MeteringSession | None = None
         self._disconnected: asyncio.Event | None = None
         self._started = False
         self._caller_presence_handlers: list = []
@@ -5335,13 +5343,35 @@ class AvatarWorker(
                 self._disconnected.set()
 
         room.on("connection_state_changed", _on_connection_state_changed)
-        generator_task = _start_generator_creation(
-            self._config,
-            engine=engine,
-            on_engine_fatal=self._handle_generator_fatal,
-        )
+
+        def _replace_room() -> rtc.Room:
+            room.off("connection_state_changed", _on_connection_state_changed)
+            fresh = rtc.Room()
+            fresh.on("connection_state_changed", _on_connection_state_changed)
+            self._room = fresh
+            return fresh
+
+        generator_task = None
         try:
-            await _connect_worker_room(room, resolved_url, resolved_token, self._config)
+            # Renewal must not wait for the join: the claim lease is short.
+            metering = self._metering = self._config.create_metering_session()
+            metering_kwargs: dict[str, Any] = {}
+            if metering is not None:
+                await metering.start()
+                metering_kwargs["metering"] = metering
+            generator_task = _start_generator_creation(
+                self._config,
+                engine=engine,
+                on_engine_fatal=self._handle_generator_fatal,
+                **metering_kwargs,
+            )
+            room = await join_room(
+                room,
+                lambda target: _connect_worker_room(
+                    target, resolved_url, resolved_token, self._config
+                ),
+                _replace_room,
+            )
             await _publish_served_by_attributes(room, self._config)
             if generator_task is not None:
                 created_generator = await generator_task
@@ -5357,6 +5387,7 @@ class AvatarWorker(
                     self._config,
                     engine=engine,
                     on_engine_fatal=self._handle_generator_fatal,
+                    **metering_kwargs,
                 )
             _forward_playback_events(self._generator, self)
             self._caller_presence_handlers = _wire_caller_presence(
@@ -5440,6 +5471,7 @@ class AvatarWorker(
         runner, self._runner = self._runner, None
         generator, self._generator = self._generator, None
         self._receiver = None
+        metering, self._metering = self._metering, None
         room, self._room = self._room, None
         self._started = False
         failure: Exception | None = None
@@ -5452,6 +5484,13 @@ class AvatarWorker(
         if generator is not None:
             try:
                 await generator.aclose()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+        if metering is not None:
+            # Already closed by the generator when there was one.
+            try:
+                await metering.aclose()
             except Exception as exc:
                 if failure is None:
                     failure = exc
