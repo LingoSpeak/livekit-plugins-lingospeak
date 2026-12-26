@@ -9,10 +9,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The server-started avatar instructions name `maria` as the avatar to use
+  and describe the `avatar_coming_soon` refusal (HTTP 409) for avatars that
+  are not available yet.
 - The published avatar video now defaults to a maintain-resolution
   degradation preference, so bandwidth adaptation lands on framerate and
   quantisation instead of scaling the picture down.
   `LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE` still overrides it.
+
+### Fixed
+
+- `AvatarWorker.start` now renews the hosted lease while it is still joining
+  the room, so a slow join no longer lets the lease run out. A first room
+  join that fails or has not finished after 2.5 seconds is given up, and
+  the worker joins once more on a fresh room instead of waiting for the
+  native join retry.
 
 ### Removed
 
