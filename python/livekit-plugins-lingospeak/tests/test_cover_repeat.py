@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import struct
+import threading
 import time
 from array import array
 
@@ -184,6 +185,92 @@ def test_second_stop_drops_the_closing_pictures_it_supersedes() -> None:
             await pictures(2)
             gen.clear_buffer()
             await pictures(12)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+        positions = _positions(sent)
+        assert positions == sorted(positions)
+
+    asyncio.run(scenario())
+
+
+# The reply segment still has its producer, or is one without (frames the
+# engine already held): the two places that draw idle.
+@pytest.mark.parametrize("producer", [True, False])
+def test_stop_during_a_pump_wait_sends_closing_pictures_before_idle(
+    producer: bool,
+) -> None:
+    """A stop lands after the covered pump came back empty, unseen so far.
+
+    The interrupted segment end and its closing pictures must come before
+    any new idle draw.
+    """
+
+    class HeldPumpEngine(FilmEngine):
+        hold: threading.Event | None = None
+
+        def __init__(self) -> None:
+            super().__init__(draw_seconds=0.0, closing=5)
+            self.landed = threading.Event()
+            # The producer's top-up poke comes back empty at once.
+            self.empty_first = 1 if producer else 0
+
+        def pump_frames(self, presented=None) -> list[EngineFrame]:
+            hold = self.hold
+            if hold is None:
+                return super().pump_frames(presented)
+            if self.empty_first:
+                self.empty_first -= 1
+                return []
+            hold.wait(5)
+            self.hold = None
+            self.landed.set()
+            return []
+
+    async def scenario() -> None:
+        engine = HeldPumpEngine()
+        if not producer:
+            for _ in range(2):
+                engine.feed(array("f", [0.3] * 960), 24000)
+            engine.flush_tail()
+        gen = make_generator(engine)
+        agen = gen.__aiter__()
+        sent: list = []
+
+        async def next_item():
+            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            if isinstance(item, rtc.VideoFrame):
+                gen.note_presented_frame(item)
+                sent.append(item)
+            return item
+
+        try:
+            if producer:
+                while len(sent) < 2:
+                    await next_item()
+                release = engine.hold = threading.Event()
+                for frame in tone_frames(24000, 0.08):
+                    await gen.push_audio(frame)
+            else:
+                while not sent:
+                    await next_item()
+                release = engine.hold = threading.Event()
+            # A repeat (no serial) while the held pump runs.
+            while True:
+                item = await next_item()
+                if isinstance(item, rtc.VideoFrame) and not hasattr(
+                    item, "_lingospeak_serial"
+                ):
+                    if engine.empty_first == 0:
+                        break
+            release.set()
+            await _wait_until(engine.landed.is_set)
+            await asyncio.sleep(0.05)
+            gen.clear_buffer()
+            target = len(sent) + 12
+            while len(sent) < target:
+                await next_item()
         finally:
             await aclose_quietly(agen)
             await gen.aclose()

@@ -2418,6 +2418,16 @@ class LingospeakVideoGenerator(
                     if stop:
                         return
                     continue
+                segment = self._yield_segment()
+                if (
+                    segment is not None
+                    and segment.end_pending
+                    and segment.end_interrupted
+                ):
+                    # A stop landed during the pump wait: end the segment and
+                    # present its closing frames before drawing anything newer.
+                    # The loop head always pops such a segment.
+                    continue
                 epoch = self._epoch
                 try:
                     if self._last_yielded_frame is not None:
@@ -2600,6 +2610,16 @@ class LingospeakVideoGenerator(
                     if stop:
                         return
                     continue
+            segment = self._yield_segment()
+            if (
+                segment is not None
+                and segment.end_pending
+                and segment.end_interrupted
+            ):
+                # A stop landed during the pump wait: end the segment and
+                # present its closing frames before drawing anything newer.
+                # The loop head always pops such a segment.
+                continue
             epoch = self._epoch
             try:
                 if self._last_yielded_frame is not None:
