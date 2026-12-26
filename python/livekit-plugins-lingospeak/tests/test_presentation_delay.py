@@ -179,6 +179,38 @@ def test_clear_buffer_drops_held_video() -> None:
     asyncio.run(main())
 
 
+def test_stop_never_presents_the_held_picture(monkeypatch) -> None:
+    """A stop lands as the clear and then the interrupted segment end while
+    one speech picture is held: that picture is never pushed, not at the
+    stop and not by the next normal segment end."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+    shown, held = _video_frame(1), _video_frame(2)
+    rests = [_video_frame(255), _video_frame(255)]
+    audios = [_audio_frame() for _ in range(2)]
+    runner, sync, _receiver = _make_runner([])
+
+    class _Stopped(_FakeGenerator):
+        async def _iterate(self):
+            for frame in (shown, audios[0], held, audios[1]):
+                yield frame
+            runner._on_clear_buffer()
+            yield AudioSegmentEnd(interrupted=True)
+            for frame in rests:
+                yield frame
+            yield AudioSegmentEnd(interrupted=False)
+
+    async def main() -> None:
+        runner._video_gen = _Stopped([])
+        await runner._forward_video()
+        for task in list(runner._tasks):
+            await task
+
+    asyncio.run(main())
+
+    assert held not in sync.pushed
+    assert sync.pushed[-2:] == rests
+
+
 def test_interrupted_segment_end_clears_synchronizer_so_rest_frame_presents_next() -> None:
     speech_videos = [_video_frame(1), _video_frame(2), _video_frame(3)]
     audios = [_audio_frame() for _ in range(3)]
