@@ -39,7 +39,7 @@ from pipecat.workers.runner import WorkerRunner
 from livekit.plugins.lingospeak import LingospeakAvatarConfig
 from lingospeak_pipecat import LingospeakVideoService
 
-load_dotenv(override=True)
+load_dotenv()
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):

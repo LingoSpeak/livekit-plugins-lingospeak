@@ -35,6 +35,9 @@ CONSTRAINT_LINE_RE = re.compile(
 
 # Internal test-infra detail, stale version claims, and implementation
 # detail that must never reach the PyPI long description.
+# LSW_LIVEKIT stays here: it is the name of an already-public debug
+# variable, so banning it in the shipped README does not disclose
+# anything new.
 FORBIDDEN_README_TEXT = [
     "LSW_LIVEKIT",
     "livekit-server",
@@ -82,16 +85,25 @@ def test_shipped_readme_has_no_internal_or_stale_detail() -> None:
         assert not re.search(rf"\b{word}\b", lowered), f"shipped README uses {word!r}"
 
 
+# Generic build-recipe vocabulary that must not appear in shipped sources.
+# All terms apply to all shipped sources, including avatar.py.
+BANNED_SHIPPED_SOURCE_TERMS = ("rust", "cargo", "crates")
+
+
 def test_shipped_python_sources_name_no_internal_technology() -> None:
     # The wheel ships the livekit/ sources verbatim, so their public
     # descriptions must stay technology-neutral like the README: no
-    # internal model or implementation names in shipped code text.
+    # build-recipe or implementation terms in shipped code text. The
+    # banned terms are generic build vocabulary, never a specific
+    # internal name, so this guard itself publishes nothing.
     shipped = sorted((PACKAGE_ROOT / "livekit").rglob("*.py"))
     assert shipped, "no shipped python sources found"
     for path in shipped:
         text = path.read_text(encoding="utf-8")
-        assert "feathertalk" not in text.lower(), f"{path.name} names an internal model"
-        assert not re.search(r"\brust\b", text, re.IGNORECASE), f"{path.name} names an internal implementation"
+        for term in BANNED_SHIPPED_SOURCE_TERMS:
+            assert not re.search(rf"\b{term}\b", text, re.IGNORECASE), (
+                f"{path.name} names an internal implementation"
+            )
 
 
 def test_internal_instructions_survive_in_development_md() -> None:

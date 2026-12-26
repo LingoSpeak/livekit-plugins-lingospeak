@@ -42,8 +42,8 @@ import {
  * Finished-payload parsing extends the SDK's internal
  * `parsePlaybackFinishedPayload` (`dist/voice/avatar/playback_payload.js`
  * in 1.11.0, not exported from the package entry point) with validation
- * (security review F10): snake_case wire fields with camelCase
- * fallbacks, but invalid JSON, non-object payloads, and wrong-typed
+ * (security review F10): only the snake_case wire fields the worker
+ * sends are read; invalid JSON, non-object payloads, and wrong-typed
  * present fields are rejected instead of defaulted into a finished
  * event, positions are clamped to a bounded range, transcripts are
  * capped, and receipt timestamps always come from local clocks (wire
@@ -81,8 +81,8 @@ export interface PlaybackRpcTarget {
  * `monotonicMs` the matching `performance.now()` reading, so receivers
  * can align playback completion with frame/monotonic timelines. Both
  * always come from the local receipt clocks: wire timestamp fields
- * (`received_at_ms` / `monotonic_ms` and camelCase fallbacks) are
- * ignored, so the destination identity cannot forge alignment times.
+ * (`received_at_ms` / `monotonic_ms`) are ignored, so the destination
+ * identity cannot forge alignment times.
  */
 export interface PlaybackFinishedPayload extends PlaybackFinishedEvent {
   receivedAtMs: number;
@@ -164,7 +164,7 @@ export function parsePlaybackFinishedPayload(
     return null;
   }
   const raw = parsed as Record<string, unknown>;
-  const rawPosition = "playback_position" in raw ? raw.playback_position : raw.playbackPosition;
+  const rawPosition = raw.playback_position;
   if (
     rawPosition !== undefined &&
     (typeof rawPosition !== "number" || !Number.isFinite(rawPosition))
@@ -189,8 +189,7 @@ export function parsePlaybackFinishedPayload(
     return null;
   }
   const interrupted = raw.interrupted === true;
-  const rawTranscript =
-    raw.synchronized_transcript ?? raw.synchronizedTranscript;
+  const rawTranscript = raw.synchronized_transcript;
   if (
     rawTranscript !== undefined &&
     rawTranscript !== null &&

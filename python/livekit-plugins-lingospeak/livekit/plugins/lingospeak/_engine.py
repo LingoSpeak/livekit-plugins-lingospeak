@@ -1,12 +1,14 @@
 """The subprocess engine client: length-prefixed PCM in, frames out, over stdio.
 
-The wire protocol is implemented by the `lingospeak-avatar-helper` binary in the
-lingospeak-runtime repository (`crates/lingospeak-avatar/src/bin/lingospeak-avatar-helper.rs`
-is the normative description). This module is its only Python mirror: one kind byte, a
-little-endian `u32` payload length, then the payload. Feed, flush and interrupt are
-fire-and-forget commands; a poke command is answered with zero or more frame messages, an
-optional engine-error message, and one batch-end message, so a caller never waits on a
-half-written batch.
+The wire protocol is implemented by the `lingospeak-avatar-helper` binary, which
+is distributed separately from this plugin. Use a helper build compatible with
+this plugin version: the helper reports its version at startup, and newer
+features are only used when the reported version supports them. This module is
+its only Python mirror: one kind byte, a little-endian `u32` payload length, then
+the payload. Feed, flush and interrupt are fire-and-forget commands; a poke
+command is answered with zero or more frame messages, an optional engine-error
+message, and one batch-end message, so a caller never waits on a half-written
+batch.
 """
 
 from __future__ import annotations
@@ -192,7 +194,10 @@ def _parse_frame(payload: bytes) -> EngineFrame:
     offset = _FRAME_HEADER.size
     bgra = payload[offset : offset + width * height * 4]
     audio = array("f")
-    audio.frombytes(payload[offset + width * height * 4 :])
+    try:
+        audio.frombytes(payload[offset + width * height * 4 :])
+    except ValueError as exc:
+        raise EngineError("the helper sent a malformed frame: partial audio sample") from exc
     if sys.byteorder == "big":
         audio.byteswap()
     if len(audio) != count or len(bgra) != width * height * 4:

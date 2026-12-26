@@ -82,25 +82,6 @@ describe("parsePlaybackFinishedPayload", () => {
     });
   });
 
-  it("falls back to camelCase fields", () => {
-    expect(
-      parsePlaybackFinishedPayload(
-        JSON.stringify({
-          playbackPosition: 0.5,
-          interrupted: false,
-          synchronizedTranscript: "hi",
-        }),
-        ...fixedClocks,
-      ),
-    ).toEqual({
-      playbackPosition: 0.5,
-      interrupted: false,
-      synchronizedTranscript: "hi",
-      receivedAtMs: RECEIVED_MS,
-      monotonicMs: MONOTONIC_MS,
-    });
-  });
-
   it("defaults missing fields like the SDK parser", () => {
     const defaults = {
       playbackPosition: 0,
@@ -136,7 +117,6 @@ describe("parsePlaybackFinishedPayload", () => {
       { playback_position: 1, interrupted: "yes" },
       { playback_position: 1, interrupted: 0 },
       { playback_position: 1, interrupted: false, synchronized_transcript: 42 },
-      { playbackPosition: "1.2", interrupted: false },
     ]) {
       expect(
         parsePlaybackFinishedPayload(JSON.stringify(body), ...fixedClocks),

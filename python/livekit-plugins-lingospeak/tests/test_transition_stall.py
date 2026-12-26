@@ -373,7 +373,9 @@ def test_slow_tail_pump_does_not_shift_speech_pairing():
                 speech_videos += 1
                 worst = max(worst, abs((cum_v - cum_a) - cum_v_at_first_audio))
             cum_v += frame_ms
-    assert speech_videos >= 40, f"only {speech_videos} speech videos presented"
+    # Each poke here takes far longer than a frame, so most pictures are late
+    # and dropped; the ones presented must still pair with their audio.
+    assert speech_videos >= 5, f"only {speech_videos} speech videos presented"
     assert worst <= frame_ms, f"speech pairing drifted {worst:.0f} ms from paired audio"
 
 

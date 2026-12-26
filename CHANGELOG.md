@@ -7,8 +7,62 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The published avatar video now defaults to a maintain-resolution
+  degradation preference, so bandwidth adaptation lands on framerate and
+  quantisation instead of scaling the picture down.
+  `LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE` still overrides it.
+
+### Removed
+
+- Node: the playback-finished message is read in its snake_case form only
+  (`playback_position`, `synchronized_transcript`), the form the avatar
+  worker sends.
+
+## [0.3.14] - 2026-12-25
+
+### Changed
+
+- When a picture is late in the middle of a reply, the reply's sound now
+  keeps playing under the last picture instead of pausing for silence. The
+  newest picture that has arrived is shown, so the mouth keeps moving while
+  pictures are slow and gets back in step once they are on time again. After
+  2 seconds without any picture arriving the sound waits as before.
+
 ### Added
 
+- After a reply in which a picture was held under the sound, one INFO log
+  line reports how many pictures were held and the longest hold in
+  milliseconds, for that reply and for the call so far.
+
+### Fixed
+
+- If the avatar helper stops working in the middle of a call, every reply
+  still waiting is now finished: one already drawn plays out, and one cut
+  short ends as interrupted. Before, these replies could be left without any
+  end, so the agent kept waiting for playback to finish.
+
+## [0.3.13] - 2026-12-25
+
+### Changed
+
+- A reply starts sooner: the avatar worker now draws 8 pictures ahead
+  instead of 25, so a reply that arrives at rest no longer waits behind
+  about a second of idle pictures. Set `idle_frames_ahead` on
+  `LingospeakAvatarConfig` or `LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD`
+  (4 to 25) to change it.
+
+### Added
+
+- The standalone avatar worker now publishes served-by participant
+  attributes after joining the room: the package version, the helper
+  digest hashed from the resolved helper binary at startup, and the
+  serving image digest when the deployment supplies it through the
+  environment. An image digest that was not supplied is left unset.
+- Added public compatibility checks covering the supported Python
+  and Node versions, the Pipecat package, package metadata, and the
+  open-source LiveKit server.
 - Added the offline quality gate step to the local check, using the
   generation 2 corpus.
 
@@ -20,6 +74,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Hosted speech metering now stops counting while the caller is
+  disconnected, with a 5 second grace after a drop and the call
+  ending after 60 seconds without a caller.
+- Failed interval reports now back off instead of retrying immediately,
+  and repeated failures log at most once per minute per call.
+- Fixed the missing helper binary message and a stall when closing
+  the avatar iterator on Python 3.11.
+- Removed internal build details from shipped engine documentation
+  and hardened helper frame parsing.
 - Corrected the Node lockfile entry for `@jridgewell/trace-mapping`
   so `npm ci` resolves the pinned tree.
 - The Pipecat package now builds standalone from its sdist with its

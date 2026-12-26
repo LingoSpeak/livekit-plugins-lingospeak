@@ -1,5 +1,8 @@
 # AGENTS.md
 
+## Nothing stale is kept
+Delete backups, archives, old footage, artifacts, test output, superseded documents, finished branches and unused code as soon as nothing uses them. Do this in the change that makes them obsolete, not later. Keep no fallback paths and no copies just in case; git history is enough. Before deleting, check that no code, test, script, running job or current plan uses it. Not stale: files in use, uncommitted work of others, and the rolling nightly copy of a live database.
+
 ## Descriptions
 
 Descriptions say what the product does and never mention underlying
