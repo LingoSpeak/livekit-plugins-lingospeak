@@ -3030,6 +3030,11 @@ class LingospeakVideoGenerator(
                 self._note_yielded(frame)
                 self._log_frame_yield("closing", frame)
                 yield self._to_video_frame(frame)
+            if epoch != self._epoch:
+                # A newer stop supersedes this batch, as it does the queue:
+                # its own closing frames come from the engine next. The
+                # dropped frames keep their serials.
+                continue
             if deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
                 # mark them idle so the normal yield path presents them

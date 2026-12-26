@@ -16,6 +16,7 @@ from array import array
 
 import pytest
 from livekit import rtc
+from livekit.agents.voice.avatar import AudioSegmentEnd
 
 from livekit.plugins.lingospeak._engine import EngineFrame
 from test_presentation_delay import (
@@ -23,7 +24,7 @@ from test_presentation_delay import (
     _presented_runner,
     _wait_until,
 )
-from test_unit import FakeEngine, make_generator, tone_frames
+from test_unit import FakeEngine, aclose_quietly, make_generator, tone_frames
 
 
 class FilmEngine(FakeEngine):
@@ -92,11 +93,9 @@ def _positions(frames) -> list[int]:
 @pytest.mark.parametrize("stop_after", [0, 1, 12, 29])
 # Slow draws outlast a frame period, so paced cover repeats fill the wait.
 @pytest.mark.parametrize("draw_seconds", [0.0, 0.1])
-# (closing pictures per stop, pictures sent between the two stops of a double
-# interruption or None for a single stop).
-@pytest.mark.parametrize(
-    "closing,second_stop", [(0, None), (0, 0), (0, 2), (5, None)]
-)
+@pytest.mark.parametrize("closing", [0, 5])
+# Pictures sent between the two stops of a double interruption.
+@pytest.mark.parametrize("second_stop", [None, 0, 2])
 def test_sent_film_position_never_goes_back(
     stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
 ) -> None:
@@ -149,5 +148,47 @@ def test_sent_film_position_never_goes_back(
             if positions[index] < positions[index - 1]
         ]
         assert not back, f"film went back at (sent index, positions around): {back}"
+
+    asyncio.run(scenario())
+
+
+def test_second_stop_drops_the_closing_pictures_it_supersedes() -> None:
+    """A stop while closing pictures present drops the rest of that batch."""
+
+    async def scenario() -> None:
+        engine = FilmEngine(draw_seconds=0.0, closing=5)
+        gen = make_generator(engine)
+        agen = gen.__aiter__()
+        sent: list = []
+
+        async def next_item():
+            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            if isinstance(item, rtc.VideoFrame):
+                gen.note_presented_frame(item)
+                sent.append(item)
+            return item
+
+        async def pictures(count: int) -> None:
+            target = len(sent) + count
+            while len(sent) < target:
+                await next_item()
+
+        try:
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            await gen.flush_segment()
+            await pictures(3)
+            gen.clear_buffer()
+            while not isinstance(await next_item(), AudioSegmentEnd):
+                pass
+            await pictures(2)
+            gen.clear_buffer()
+            await pictures(12)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+        positions = _positions(sent)
+        assert positions == sorted(positions)
 
     asyncio.run(scenario())
