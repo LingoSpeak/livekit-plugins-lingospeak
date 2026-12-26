@@ -20,6 +20,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`playback_position`, `synchronized_transcript`), the form the avatar
   worker sends.
 
+## [0.3.15] - 2026-12-26
+
+### Changed
+
+- Between replies only three idle pictures are held ahead by default
+  (was eight), so the next reply's first picture starts sooner.
+  `idle_frames_ahead` and `LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD` still
+  override, now from 3 to 25.
+
+### Fixed
+
+- After a stop, a gap picture repeats the picture sent last instead of
+  an older kept rest picture; closing pictures of a segment a second
+  stop superseded are dropped, and a stopped segment ends before the
+  next idle picture is drawn.
+- Every picture the engine's film has moved on to is sent, so the film
+  no longer stands still while drawn pictures wait behind its step.
+
 ## [0.3.14] - 2026-12-25
 
 ### Changed
