@@ -89,8 +89,10 @@ the shared encoder resource from `encoder_resource=` or
 `LINGOSPEAK_HELPER_BIN`.
 
 The published avatar video encoding defaults to a 2.5 Mbps bitrate cap
-at the configured video fps (30 when unset) and no degradation
-preference. A deployment can override each setting independently with
+at the configured video fps (30 when unset) and a maintain-resolution
+degradation preference, so bandwidth adaptation lands on framerate and
+quantisation instead of scaling the picture down. A deployment can
+override each setting independently with
 `LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE` (bits per second),
 `LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE` (frames per second), and
 `LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE` (`balanced`,

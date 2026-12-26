@@ -7,6 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The published avatar video now defaults to a maintain-resolution
+  degradation preference, so bandwidth adaptation lands on framerate and
+  quantisation instead of scaling the picture down.
+  `LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE` still overrides it.
+
 ### Removed
 
 - Node: the playback-finished message is read in its snake_case form only
