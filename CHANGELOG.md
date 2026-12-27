@@ -9,16 +9,45 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The server-started avatar instructions name `maria` as the avatar to use
+  and describe the `avatar_coming_soon` refusal (HTTP 409) for avatars that
+  are not available yet.
 - The published avatar video now defaults to a maintain-resolution
   degradation preference, so bandwidth adaptation lands on framerate and
   quantisation instead of scaling the picture down.
   `LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE` still overrides it.
+
+### Fixed
+
+- `AvatarWorker.start` now renews the hosted lease while it is still joining
+  the room, so a slow join no longer lets the lease run out. A first room
+  join that fails or has not finished after 2.5 seconds is given up, and
+  the worker joins once more on a fresh room instead of waiting for the
+  native join retry.
 
 ### Removed
 
 - Node: the playback-finished message is read in its snake_case form only
   (`playback_position`, `synchronized_transcript`), the form the avatar
   worker sends.
+
+## [0.3.15] - 2026-12-26
+
+### Changed
+
+- Between replies only three idle pictures are held ahead by default
+  (was eight), so the next reply's first picture starts sooner.
+  `idle_frames_ahead` and `LINGOSPEAK_AVATAR_IDLE_FRAMES_AHEAD` still
+  override, now from 3 to 25.
+
+### Fixed
+
+- After a stop, a gap picture repeats the picture sent last instead of
+  an older kept rest picture; closing pictures of a segment a second
+  stop superseded are dropped, and a stopped segment ends before the
+  next idle picture is drawn.
+- Every picture the engine's film has moved on to is sent, so the film
+  no longer stands still while drawn pictures wait behind its step.
 
 ## [0.3.14] - 2026-12-25
 

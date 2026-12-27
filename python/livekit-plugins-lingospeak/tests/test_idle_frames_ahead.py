@@ -75,10 +75,10 @@ def test_the_setting_comes_from_config_then_environment(monkeypatch):
     def ahead(config):
         return LingospeakVideoGenerator(config, engine=SlowTransitionEngine())
 
-    monkeypatch.setenv(IDLE_FRAMES_AHEAD_ENV_VAR, "4")
-    assert ahead(_config())._idle_frames_ahead == 4
+    monkeypatch.setenv(IDLE_FRAMES_AHEAD_ENV_VAR, "3")
+    assert ahead(_config())._idle_frames_ahead == 3
     assert ahead(_config(idle_frames_ahead=25))._idle_frames_ahead == 25
-    for bad in ("3", "26", "many"):
+    for bad in ("2", "26", "many"):
         monkeypatch.setenv(IDLE_FRAMES_AHEAD_ENV_VAR, bad)
         with pytest.raises(ValueError, match=IDLE_FRAMES_AHEAD_ENV_VAR):
             ahead(_config())

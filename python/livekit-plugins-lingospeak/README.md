@@ -360,6 +360,11 @@ material to the customer, with no Agents framework on the customer side:
    carries the room name, the room URL, and a sender token for the
    bound sender identity. The worker token and lease material never
    reach the customer.
+
+   Use `avatar_id` `maria`. An avatar that is still coming soon is
+   refused with HTTP 409 and error code `avatar_coming_soon`; no session
+   is created and nothing is charged. Do not retry: show the error's
+   `message` to your user or raise it as is.
 2. Join the room with that sender token. The sender grant set is
    `canPublishData` true, track publish false, and subscribe false, so
    the sender publishes and subscribes to no tracks and rides the data
@@ -376,8 +381,8 @@ material to the customer, with no Agents framework on the customer side:
 - Incoming segments are fed to the renderer in 40 ms chunks at the segment's own
   rate; the renderer aligns each 40 ms video frame with that frame's slice of the
   reply audio. Published speech audio is that aligned audio, resampled to 48 kHz.
-- Between segments the worker publishes idle animation (the avatar at rest) at
-  25 fps with no audio track content.
+- Between segments the worker publishes idle frames (the film as filmed,
+  at rest) at 25 fps with no audio track content.
 - An interruption drops every queued frame and partial chunk, interrupts the
   renderer, and emits an interrupted segment end. No stale mouth motion survives it.
 - `clear()` (on the generator, session, or worker) interrupts the same way

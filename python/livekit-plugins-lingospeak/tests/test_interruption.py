@@ -202,15 +202,15 @@ def test_interrupt_yields_engine_closing_frames_after_segment_end() -> None:
     asyncio.run(scenario())
 
 
-def test_interrupt_after_flush_presents_pumped_fade_tail() -> None:
+def test_interrupt_after_flush_presents_pumped_closing_tail() -> None:
     """An interrupt landing after the reply flushed still presents the tail.
 
-    The reply's cross-fade tail frames (rest-drawn, non-speech) are
+    The reply's closing tail frames (rest-drawn, non-speech) are
     already pumped into the generator queues when the interrupt
     arrives, and the engine has no closing frames to drain because its
     reply already ended. The queued tail must present after the
     interrupted segment end instead of being dropped, so the presented
-    picture fades to rest instead of cutting from speech to rest in
+    mouth closes instead of cutting from speech to rest in
     one frame pair.
     """
 
@@ -258,11 +258,11 @@ def test_interrupt_after_flush_presents_pumped_fade_tail() -> None:
 
 
 def test_interrupt_does_not_preserve_tail_without_ends_reply_or_speech_tail() -> None:
-    """Only a non-speech run ending the reply is preserved as fade tail.
+    """Only a non-speech run ending the reply is preserved as closing tail.
 
     A trailing non-speech run whose last frame does not end the reply
     is dropped with the stale queue, and a trailing speech frame is
-    never kept as the fade tail even when it ends the reply. In both
+    never kept as the closing tail even when it ends the reply. In both
     cases the interrupted segment end is followed straight by the
     pure rest picture.
     """
@@ -309,10 +309,10 @@ def test_interrupt_does_not_preserve_tail_without_ends_reply_or_speech_tail() ->
             await gen.aclose()
 
     # Trailing non-speech frames (tags 10, 11, 12) whose last frame
-    # does not end the reply: not a fade tail, dropped with the queue.
+    # does not end the reply: not a closing tail, dropped with the queue.
     asyncio.run(scenario(flush=False, silence_frames=3))
     # Trailing speech frame (tag 9) ending the reply: a speech frame
-    # is never kept as the fade tail.
+    # is never kept as the closing tail.
     asyncio.run(scenario(flush=True, silence_frames=0))
 
 
@@ -419,7 +419,7 @@ def test_closing_drain_is_capped_at_five_frames() -> None:
                 item = await next_item(agen)
                 assert isinstance(item, rtc.VideoFrame)
                 videos.append(bytes(item.data)[0])
-            # The drain yields at most the helper's five-frame fade, however
+            # The drain yields at most the helper's five closing frames, however
             # many frames a misbehaving helper sends, and does not delay.
             assert videos == [201, 202, 203, 204, 205]
             assert time.monotonic() - started_at < 0.5

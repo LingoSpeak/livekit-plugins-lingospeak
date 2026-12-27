@@ -206,18 +206,12 @@ def test_first_speech_frames_do_not_stall_capture():
     assert audio_count > 0
 
 
-def test_held_idle_fallbacks_do_not_stall_segment_head_capture():
+def test_leading_idle_fallbacks_do_not_stall_segment_head_capture():
     # Segment-head stall (ai111 preroll, sender-RTP gap at container
-    # frame 79 in 5/5 calls): idle-fallback frames queued ahead of a
-    # real segment's first presented frame are held, not yielded, so
-    # the segment's presented base stays at the canonical first-pair
-    # anchoring. Each held frame used to burn its pace slot with no
-    # yield, stalling presentation for (held + 1) slots until the first
-    # speech pair (162-204 ms hosted gaps; 121-122 ms in these two fake
-    # scenarios, under the 200 ms transition bound above). The held
-    # slot fills with a paired cover repeat instead, so video yields
-    # stay on cadence through the head. The bound is tighter than the
-    # transition bound above because the unfixed gap sits under it.
+    # frame 79 in 5/5 calls): a pace slot spent on an idle-fallback frame
+    # ahead of a real segment's first speech frame must still yield video.
+    # The bound is tighter than the transition bound above because the
+    # unfixed gap (121-122 ms in these two fake scenarios) sits under it.
     for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_mid=True)):
         video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine))
         first_speech = next(
@@ -468,14 +462,10 @@ def test_first_speech_pairing_does_not_depend_on_pump_timing():
             )
 
 
-def test_true_silence_gap_does_not_repeat_speech_picture():
-    # True silence between segments: no segment is presenting and no
-    # audio is owed, so paced repeats covering a slow idle draw must
-    # hold the idle picture, not the previous segment's last speech
-    # frame. Holding the speech frame freezes an open mouth in
-    # digital silence for the whole draw. Tail-debt repeats
-    # while a segment presents are the pairing case above and keep
-    # holding the last yielded picture.
+def test_true_silence_gap_repeats_the_last_sent_picture():
+    # True silence between segments: paced repeats covering a slow idle
+    # draw hold the picture sent last, whatever it was. Holding an older
+    # kept picture would send the film back.
     async def scenario():
         engine = SlowTransitionEngine(slow_idle=True)
         config = LingospeakAvatarConfig(
@@ -532,12 +522,49 @@ def test_true_silence_gap_does_not_repeat_speech_picture():
             break
         gap.append(tag)
     # A 1.0 s tone feeds 25 chunks, so the first segment's last speech
-    # frame carries tag 34; it must never present after the segment end.
-    assert 34 not in gap, "speech picture repeated into the true-silence gap"
+    # frame carries tag 34: the repeats hold it until an idle draw lands,
+    # and it never returns after that.
+    assert gap[0] == 34
+    after_idle = gap[next(i for i, tag in enumerate(gap) if tag >= 200):]
+    assert 34 not in after_idle, "an older picture was sent after a newer one"
     idle_in_gap = sum(1 for tag in gap if tag >= 200)
     assert idle_in_gap >= 8, f"only {idle_in_gap} idle pictures presented in the gap"
     seg2_speech = sum(1 for tag in after_first_end if 10 <= tag < 200)
     assert seg2_speech >= 10, f"only {seg2_speech} second-reply speech videos presented"
+
+
+def test_leading_idle_fallback_is_sent_when_nothing_was_sent_yet():
+    # An idle fallback ahead of a reply's first speech frame is sent with
+    # paired silence.
+    class IdleFirstEngine(SlowTransitionEngine):
+        def __init__(self):
+            super().__init__()
+            self._first = True
+
+        def pump_frames(self, presented=None):
+            if self._first:
+                self._first = False
+                return [_frame(255, idle=True)]
+            return super().pump_frames(presented)
+
+    async def scenario():
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=IdleFirstEngine())
+        agen = gen.__aiter__()
+        try:
+            await gen.push_pcm(_tone(0.4), RATE)
+            audio = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            video = await asyncio.wait_for(agen.__anext__(), timeout=5)
+        finally:
+            await agen.aclose()
+            await gen.aclose()
+        return audio, video
+
+    audio, video = asyncio.run(scenario())
+    assert isinstance(audio, rtc.AudioFrame) and not any(audio.data)
+    assert isinstance(video, rtc.VideoFrame) and video.data[0] == 255
 
 
 async def _run_idle_scenario(engine):

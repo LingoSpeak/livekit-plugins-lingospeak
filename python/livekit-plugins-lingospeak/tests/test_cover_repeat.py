@@ -1,0 +1,325 @@
+"""A cover repeat is always the picture sent last, never an older one.
+
+Every picture this engine hands out carries its film position, which only
+moves forward. The real runner forwards the generator into a recording
+synchronizer, so `note_presented_frame` is driven as in a live session.
+A position that goes back means the plugin sent an old picture again
+among newer ones.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+import threading
+import time
+from array import array
+
+import pytest
+from livekit import rtc
+from livekit.agents.voice.avatar import AudioSegmentEnd
+
+from livekit.plugins.lingospeak._engine import EngineFrame
+from test_presentation_delay import (
+    _CapturingSynchronizer,
+    _presented_runner,
+    _wait_until,
+)
+from test_unit import FakeEngine, aclose_quietly, make_generator, tone_frames
+
+
+class FilmEngine(FakeEngine):
+    """Pictures encode an ever-advancing film position."""
+
+    def __init__(self, *, draw_seconds: float, closing: int) -> None:
+        super().__init__()
+        self.helper_version = "0.2.19"
+        self.draw_seconds = draw_seconds
+        self.closing = closing
+        self._closing_due = 0
+        self.position = 0
+        self.speech_positions: set[int] = set()
+
+    def _picture(self, **fields) -> EngineFrame:
+        self.position += 1
+        return EngineFrame(
+            bgra=struct.pack("<I", self.position) * 4,
+            width=2,
+            height=2,
+            audio_rate=fields.pop("audio_rate", 16000),
+            audio=fields.pop("audio", array("f", [0.0] * 640)),
+            **fields,
+        )
+
+    def _frame(self, piece: array, *, ends: bool) -> EngineFrame:
+        frame = self._picture(
+            audio_rate=self.rate,
+            audio=array("f", piece),
+            is_speech=True,
+            ends_reply=ends,
+        )
+        self.speech_positions.add(self.position)
+        return frame
+
+    def interrupt(self, presented=None) -> None:
+        super().interrupt(presented)
+        self._closing_due = self.closing
+
+    def pump_frames(self, presented=None) -> list[EngineFrame]:
+        time.sleep(self.draw_seconds)
+        # Closing pictures are drawn when pumped, like every other picture.
+        due, self._closing_due = self._closing_due, 0
+        if due:
+            return [
+                self._picture(is_speech=False, ends_reply=step == due - 1)
+                for step in range(due)
+            ]
+        return super().pump_frames(presented)
+
+    def idle_frame(self, presented=None) -> EngineFrame:
+        time.sleep(self.draw_seconds)
+        return self._picture(idle=True)
+
+
+def _positions(frames) -> list[int]:
+    return [
+        struct.unpack_from("<I", bytes(frame.data))[0]
+        for frame in frames
+        if isinstance(frame, rtc.VideoFrame)
+    ]
+
+
+# Speech pictures of a 30-picture reply sent before the stop: before the
+# first one, start, middle, end.
+@pytest.mark.parametrize("stop_after", [0, 1, 12, 29])
+# Slow draws outlast a frame period, so paced cover repeats fill the wait.
+@pytest.mark.parametrize("draw_seconds", [0.0, 0.1])
+@pytest.mark.parametrize("closing", [0, 5])
+# Pictures sent between the two stops of a double interruption.
+@pytest.mark.parametrize("second_stop", [None, 0, 2])
+def test_sent_film_position_never_goes_back(
+    stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
+) -> None:
+    async def scenario() -> None:
+        engine = FilmEngine(draw_seconds=draw_seconds, closing=closing)
+        gen = make_generator(engine, fps=100.0)
+        sync = _CapturingSynchronizer()
+        runner = _presented_runner(gen, sync)
+        forward = asyncio.create_task(runner._forward_video())
+        producers = []
+
+        def sent() -> list[int]:
+            return _positions(sync.pushed)
+
+        def speech_sent() -> int:
+            return sum(p in engine.speech_positions for p in sent())
+
+        async def more_pictures(count: int) -> None:
+            target = len(sent()) + count
+            await _wait_until(lambda: len(sent()) >= target)
+
+        async def reply() -> None:
+            for frame in tone_frames(24000, 1.2):
+                await gen.push_audio(frame)
+            await gen.flush_segment()
+
+        try:
+            await more_pictures(3)
+            # Two replies in a row, each stopped, with rest between them.
+            for _ in range(2):
+                before = speech_sent()
+                producers.append(asyncio.create_task(reply()))
+                await _wait_until(lambda: speech_sent() >= before + stop_after)
+                producers[-1].cancel()
+                runner._on_clear_buffer()
+                if second_stop is not None:
+                    await more_pictures(second_stop)
+                    runner._on_clear_buffer()
+                await more_pictures(12)
+        finally:
+            for task in [forward, *producers]:
+                task.cancel()
+            await asyncio.gather(forward, *producers, return_exceptions=True)
+            await gen.aclose()
+
+        positions = sent()
+        back = [
+            (index, positions[index - 3 : index + 3])
+            for index in range(1, len(positions))
+            if positions[index] < positions[index - 1]
+        ]
+        assert not back, f"film went back at (sent index, positions around): {back}"
+
+    asyncio.run(scenario())
+
+
+def test_second_stop_drops_the_closing_pictures_it_supersedes() -> None:
+    """A stop while closing pictures present drops the rest of that batch."""
+
+    async def scenario() -> None:
+        engine = FilmEngine(draw_seconds=0.0, closing=5)
+        gen = make_generator(engine)
+        agen = gen.__aiter__()
+        sent: list = []
+
+        async def next_item():
+            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            if isinstance(item, rtc.VideoFrame):
+                gen.note_presented_frame(item)
+                sent.append(item)
+            return item
+
+        async def pictures(count: int) -> None:
+            target = len(sent) + count
+            while len(sent) < target:
+                await next_item()
+
+        try:
+            for frame in tone_frames(24000, 0.4):
+                await gen.push_audio(frame)
+            await gen.flush_segment()
+            await pictures(3)
+            gen.clear_buffer()
+            while not isinstance(await next_item(), AudioSegmentEnd):
+                pass
+            await pictures(2)
+            gen.clear_buffer()
+            await pictures(12)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+        positions = _positions(sent)
+        assert positions == sorted(positions)
+
+    asyncio.run(scenario())
+
+
+# The reply segment still has its producer, or is one without (frames the
+# engine already held): the two places that draw idle.
+@pytest.mark.parametrize("producer", [True, False])
+def test_stop_during_a_pump_wait_sends_closing_pictures_before_idle(
+    producer: bool,
+) -> None:
+    """A stop lands after the covered pump came back empty, unseen so far.
+
+    The interrupted segment end and its closing pictures must come before
+    any new idle draw.
+    """
+
+    class HeldPumpEngine(FilmEngine):
+        hold: threading.Event | None = None
+
+        def __init__(self) -> None:
+            super().__init__(draw_seconds=0.0, closing=5)
+            self.landed = threading.Event()
+            # The producer's top-up poke comes back empty at once.
+            self.empty_first = 1 if producer else 0
+
+        def pump_frames(self, presented=None) -> list[EngineFrame]:
+            hold = self.hold
+            if hold is None:
+                return super().pump_frames(presented)
+            if self.empty_first:
+                self.empty_first -= 1
+                return []
+            hold.wait(5)
+            self.hold = None
+            self.landed.set()
+            return []
+
+    async def scenario() -> None:
+        engine = HeldPumpEngine()
+        if not producer:
+            for _ in range(2):
+                engine.feed(array("f", [0.3] * 960), 24000)
+            engine.flush_tail()
+        gen = make_generator(engine)
+        agen = gen.__aiter__()
+        sent: list = []
+
+        async def next_item():
+            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            if isinstance(item, rtc.VideoFrame):
+                gen.note_presented_frame(item)
+                sent.append(item)
+            return item
+
+        try:
+            if producer:
+                while len(sent) < 2:
+                    await next_item()
+                release = engine.hold = threading.Event()
+                for frame in tone_frames(24000, 0.08):
+                    await gen.push_audio(frame)
+            else:
+                while not sent:
+                    await next_item()
+                release = engine.hold = threading.Event()
+            # A repeat (no serial) while the held pump runs.
+            while True:
+                item = await next_item()
+                if isinstance(item, rtc.VideoFrame) and not hasattr(
+                    item, "_lingospeak_serial"
+                ):
+                    if engine.empty_first == 0:
+                        break
+            release.set()
+            await _wait_until(engine.landed.is_set)
+            await asyncio.sleep(0.05)
+            gen.clear_buffer()
+            target = len(sent) + 12
+            while len(sent) < target:
+                await next_item()
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+        positions = _positions(sent)
+        assert positions == sorted(positions)
+
+    asyncio.run(scenario())
+
+
+def test_waiting_late_picture_is_not_sent_after_a_newer_one() -> None:
+    """A late picture kept for a repeat is dropped once a newer one is sent."""
+
+    class LateThenIdleEngine(FilmEngine):
+        """Three reply pictures, then a late one with an idle stand-in."""
+
+        def __init__(self) -> None:
+            super().__init__(draw_seconds=0.0, closing=0)
+            self.pokes = 0
+
+        def pump_frames(self, presented=None) -> list[EngineFrame]:
+            self.pokes += 1
+            if self.pokes == 1:
+                return [self._picture(is_speech=True) for _ in range(3)]
+            time.sleep(0.6 if self.pokes == 2 else 0.15)
+            if self.pokes == 2:
+                return [self._picture(is_speech=True), self._picture(idle=True)]
+            return []
+
+    async def scenario() -> None:
+        engine = LateThenIdleEngine()
+        gen = make_generator(engine, fps=25.0)
+        agen = gen.__aiter__()
+        sent: list = []
+
+        try:
+            # Too little audio for the held sound to outlast the slow draw.
+            for frame in tone_frames(24000, 0.32):
+                await gen.push_audio(frame)
+            while len(sent) < 30:
+                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                if isinstance(item, rtc.VideoFrame):
+                    gen.note_presented_frame(item)
+                    sent.append(item)
+        finally:
+            await aclose_quietly(agen)
+            await gen.aclose()
+
+        positions = _positions(sent)
+        assert positions == sorted(positions)
+
+    asyncio.run(scenario())
