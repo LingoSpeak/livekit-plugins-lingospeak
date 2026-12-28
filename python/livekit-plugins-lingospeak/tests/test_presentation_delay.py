@@ -134,10 +134,14 @@ def test_video_is_held_one_frame_behind_audio_and_flushed_at_segment_end(
     asyncio.run(runner._forward_video())
 
     expected = [
-        audios[0], videos[0],
-        audios[1], videos[1],
-        audios[2], videos[2],
-        audios[3], videos[3],
+        audios[0],
+        videos[0],
+        audios[1],
+        videos[1],
+        audios[2],
+        videos[2],
+        audios[3],
+        videos[3],
     ]
     assert sync.pushed == expected
     assert runner._held_video_frames == deque()
@@ -150,10 +154,13 @@ def test_interrupted_segment_end_drops_held_video(monkeypatch) -> None:
     videos = [_video_frame() for _ in range(3)]
     audios = [_audio_frame() for _ in range(3)]
     frames = [
-        videos[0], audios[0],
-        videos[1], audios[1],
+        videos[0],
+        audios[0],
+        videos[1],
+        audios[1],
         AudioSegmentEnd(interrupted=True),
-        videos[2], audios[2],
+        videos[2],
+        audios[2],
         AudioSegmentEnd(interrupted=False),
     ]
     runner, sync, _receiver = _make_runner(frames)
@@ -218,8 +225,10 @@ def test_interrupted_segment_end_clears_synchronizer_so_rest_frame_presents_next
     # three of them push the first rest frame past the presentation hold.
     rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
     frames = [
-        speech_videos[0], audios[0],
-        speech_videos[1], audios[1],
+        speech_videos[0],
+        audios[0],
+        speech_videos[1],
+        audios[1],
         AudioSegmentEnd(interrupted=True),
         *rests,
         AudioSegmentEnd(interrupted=False),
@@ -231,8 +240,7 @@ def test_interrupted_segment_end_clears_synchronizer_so_rest_frame_presents_next
     clear_at = [i for i, (kind, _frame) in enumerate(sync.events) if kind == "clear"]
     assert len(clear_at) == 1
     first_rest_push = next(
-        i for i, (kind, frame) in enumerate(sync.events)
-        if kind == "push" and frame is rests[0]
+        i for i, (kind, frame) in enumerate(sync.events) if kind == "push" and frame is rests[0]
     )
     assert clear_at[0] < first_rest_push
     # Stale speech pushed before the interrupt never presents: only the
@@ -479,11 +487,7 @@ def _presented_runner(gen, sync: _CapturingSynchronizer):
 
 
 def _video_tags(frames) -> list[int]:
-    return [
-        bytes(frame.data)[0]
-        for frame in frames
-        if isinstance(frame, rtc.VideoFrame)
-    ]
+    return [bytes(frame.data)[0] for frame in frames if isinstance(frame, rtc.VideoFrame)]
 
 
 async def _wait_until(predicate, timeout: float = 5.0) -> None:
@@ -533,9 +537,7 @@ def test_presented_closing_completes_before_rest_after_interrupt() -> None:
             for frame in tone_frames(24000, 1.0):
                 await gen.push_audio(frame)
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-            await _wait_until(
-                lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3
-            )
+            await _wait_until(lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3)
             sync.capture_pending()
 
             # Force the generator behind on speech: block the forward
@@ -548,9 +550,7 @@ def test_presented_closing_completes_before_rest_after_interrupt() -> None:
             runner._on_clear_buffer()
             await _wait_for_engine_interrupt(fake)
             sync.release_push_gate()
-            await _wait_until(
-                lambda: len([t for t in _video_tags(sync.pending) if t == 255]) >= 2
-            )
+            await _wait_until(lambda: len([t for t in _video_tags(sync.pending) if t == 255]) >= 2)
             sync.capture_pending()
         finally:
             sync.release_push_gate()
@@ -590,9 +590,7 @@ def test_runner_clear_names_last_pushed_serial_not_last_yielded() -> None:
         try:
             for frame in tone_frames(24000, 1.0):
                 await gen.push_audio(frame)
-            await _wait_until(
-                lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3
-            )
+            await _wait_until(lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3)
             sync.capture_pending()
             sync.arm_push_gate()
             await _wait_until(lambda: sync.blocked_pushes >= 1)
@@ -663,9 +661,7 @@ def test_presented_rest_after_interrupted_tiny_reply_without_closing_frames() ->
         await _wait_for_engine_interrupt(fake)
         forward = asyncio.create_task(runner._forward_video())
         try:
-            await _wait_until(
-                lambda: len([t for t in _video_tags(sync.pushed) if t == 255]) >= 3
-            )
+            await _wait_until(lambda: len([t for t in _video_tags(sync.pushed) if t == 255]) >= 3)
             sync.capture_pending()
         finally:
             forward.cancel()
@@ -683,16 +679,12 @@ def test_presented_rest_after_interrupted_tiny_reply_without_closing_frames() ->
 
 def test_forward_debug_counts_only_when_debug_enabled() -> None:
     videos = [_video_frame() for _ in range(3)]
-    runner, _sync, _receiver = _make_runner(
-        [*videos, AudioSegmentEnd(interrupted=False)]
-    )
+    runner, _sync, _receiver = _make_runner([*videos, AudioSegmentEnd(interrupted=False)])
 
     asyncio.run(runner._forward_video())
     assert getattr(runner, "_debug_forward_counts", None) is None
 
-    runner2, _sync2, _receiver2 = _make_runner(
-        [*videos, AudioSegmentEnd(interrupted=False)]
-    )
+    runner2, _sync2, _receiver2 = _make_runner([*videos, AudioSegmentEnd(interrupted=False)])
     runner2._debug_frames = True
     asyncio.run(runner2._forward_video())
     assert runner2._debug_forward_counts == {
@@ -771,9 +763,7 @@ def test_audio_hold_flushes_before_held_video_at_a_normal_segment_end(
 def test_audio_hold_zero_pushes_audio_unchanged(monkeypatch) -> None:
     monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     audios = [_filled_audio_frame(fill) for fill in (1, 2)]
-    runner, sync, receiver = _make_runner(
-        [*audios, AudioSegmentEnd(interrupted=False)]
-    )
+    runner, sync, receiver = _make_runner([*audios, AudioSegmentEnd(interrupted=False)])
 
     asyncio.run(runner._forward_video())
 
@@ -790,9 +780,7 @@ def test_audio_hold_shifts_audio_by_the_hold_and_flushes_at_segment_end(
     with every input byte presented exactly once, in order."""
     monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 20)
     audios = [_filled_audio_frame(fill) for fill in (1, 2, 3)]
-    runner, sync, receiver = _make_runner(
-        [*audios, AudioSegmentEnd(interrupted=False)]
-    )
+    runner, sync, receiver = _make_runner([*audios, AudioSegmentEnd(interrupted=False)])
 
     asyncio.run(runner._forward_video())
 
@@ -888,11 +876,7 @@ class _StallPokeEngine(FakeEngine):
         if not self.stalled:
             return super().pump_frames(presented)
         self.pump_presented.append(presented)
-        anchor = (
-            self.handed_out[presented]
-            if presented is not None
-            else self.handed_out[-1]
-        )
+        anchor = self.handed_out[presented] if presented is not None else self.handed_out[-1]
         return [
             EngineFrame(
                 bgra=bytes([anchor]) * (512 * 512 * 4),

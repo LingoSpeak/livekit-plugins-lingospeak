@@ -104,7 +104,16 @@ describe("parsePlaybackFinishedPayload", () => {
   });
 
   it("returns null for invalid JSON and non-object payloads", () => {
-    for (const payload of ["not json", "", "null", "[]", "[1,2]", '"text"', "42", "true"]) {
+    for (const payload of [
+      "not json",
+      "",
+      "null",
+      "[]",
+      "[1,2]",
+      '"text"',
+      "42",
+      "true",
+    ]) {
       expect(parsePlaybackFinishedPayload(payload, ...fixedClocks)).toBeNull();
     }
   });
@@ -322,9 +331,7 @@ describe("playback RPC handlers", () => {
         payload: JSON.stringify({
           playback_position: -2,
           interrupted: false,
-          synchronized_transcript: "x".repeat(
-            MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH + 1,
-          ),
+          synchronized_transcript: "x".repeat(MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH + 1),
         }),
       }),
     ).resolves.toBe("ok");
@@ -339,9 +346,7 @@ describe("playback RPC handlers", () => {
     expect(target.finished[0]!.synchronizedTranscript).toHaveLength(
       MAX_SYNCHRONIZED_TRANSCRIPT_LENGTH,
     );
-    expect(target.finished[1]!.playbackPosition).toBe(
-      MAX_PLAYBACK_POSITION_SECONDS,
-    );
+    expect(target.finished[1]!.playbackPosition).toBe(MAX_PLAYBACK_POSITION_SECONDS);
   });
 
   it("finished handler ignores wire timestamps and keeps monotonic stamps non-decreasing", async () => {
@@ -428,18 +433,24 @@ describe("playback RPC handlers", () => {
     expect(target.finished.map((f) => f.playbackPosition)).toEqual([1.5, 2.0]);
 
     for (const [callerIdentity, payload] of [
-      ["lingospeak-avatar", JSON.stringify({ playback_position: 99.0, interrupted: false })],
-      ["lingospeak-avatar", JSON.stringify({ playback_position: -1.0, interrupted: false })],
+      [
+        "lingospeak-avatar",
+        JSON.stringify({ playback_position: 99.0, interrupted: false }),
+      ],
+      [
+        "lingospeak-avatar",
+        JSON.stringify({ playback_position: -1.0, interrupted: false }),
+      ],
       ["lingospeak-avatar", '{"playback_position":NaN,"interrupted":false}'],
       ["lingospeak-avatar", '{"playback_position":Infinity,"interrupted":false}'],
       ["lingospeak-avatar", JSON.stringify({ playback_position: 1.0, interrupted: 1 })],
-      ["lingospeak-avatar", JSON.stringify({ playback_position: 1.0, interrupted: "yes" })],
+      [
+        "lingospeak-avatar",
+        JSON.stringify({ playback_position: 1.0, interrupted: "yes" }),
+      ],
       ["lingospeak-avatar", "not json"],
       ["lingospeak-avatar", "[1.5,false]"],
-      [
-        "someone-else",
-        JSON.stringify({ playback_position: 1.0, interrupted: false }),
-      ],
+      ["someone-else", JSON.stringify({ playback_position: 1.0, interrupted: false })],
     ] as const) {
       await expect(handler({ callerIdentity, payload })).resolves.toBe("reject");
     }
@@ -555,7 +566,8 @@ describe("parsePlaybackScheduledPayload", () => {
 
   it("accepts a payload of exactly 4096 bytes and rejects one byte more", () => {
     const valid = scheduledPayload();
-    const atCap = valid + " ".repeat(MAX_SCHEDULE_PAYLOAD_BYTES - Buffer.byteLength(valid));
+    const atCap =
+      valid + " ".repeat(MAX_SCHEDULE_PAYLOAD_BYTES - Buffer.byteLength(valid));
     expect(Buffer.byteLength(atCap)).toBe(MAX_SCHEDULE_PAYLOAD_BYTES);
     expect(parsePlaybackScheduledPayload(atCap, ...fixedClocks)).not.toBeNull();
     expect(parsePlaybackScheduledPayload(`${atCap} `, ...fixedClocks)).toBeNull();
@@ -607,7 +619,10 @@ describe("parsePlaybackScheduledPayload", () => {
       '{"segment_seq":3,"frame_index":7,"play_at_ms":9007199254740992,"sample_rate":24000,"samples_per_frame":960}',
     ];
     for (const payload of cases) {
-      expect(parsePlaybackScheduledPayload(payload, ...fixedClocks), payload.slice(0, 60)).toBeNull();
+      expect(
+        parsePlaybackScheduledPayload(payload, ...fixedClocks),
+        payload.slice(0, 60),
+      ).toBeNull();
     }
     expect(parsePlaybackScheduledPayload(valid, ...fixedClocks)).not.toBeNull();
   });
@@ -616,7 +631,11 @@ describe("parsePlaybackScheduledPayload", () => {
 describe("playback scheduled handler", () => {
   it("forwards valid payloads, rejects other callers without advancing ordering, and returns ok", async () => {
     const target = new RecordingTarget();
-    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar", ...fixedClocks);
+    const handler = createPlaybackScheduledHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+    );
 
     await expect(
       handler({ callerIdentity: "someone-else", payload: scheduledPayload() }),
@@ -645,7 +664,11 @@ describe("playback scheduled handler", () => {
     const handle = (segmentSeq: number, frameIndex: number, playAtMs: number) =>
       handler({
         callerIdentity: "lingospeak-avatar",
-        payload: scheduledPayload({ segment_seq: segmentSeq, frame_index: frameIndex, play_at_ms: playAtMs }),
+        payload: scheduledPayload({
+          segment_seq: segmentSeq,
+          frame_index: frameIndex,
+          play_at_ms: playAtMs,
+        }),
       });
 
     await expect(handle(3, 7, 1000)).resolves.toBe("ok");
@@ -654,15 +677,21 @@ describe("playback scheduled handler", () => {
     await expect(handle(3, 8, 999)).resolves.toBe("reject");
     await expect(handle(2, 0, 2000)).resolves.toBe("reject");
     await expect(handle(4, 0, 2000)).resolves.toBe("ok");
-    expect(target.scheduled.map((e) => [e.segmentSeq, e.frameIndex, e.playAtMs])).toEqual([
-      [3, 7, 1000],
-      [4, 0, 2000],
-    ]);
+    expect(target.scheduled.map((e) => [e.segmentSeq, e.frameIndex, e.playAtMs])).toEqual(
+      [
+        [3, 7, 1000],
+        [4, 0, 2000],
+      ],
+    );
   });
 
   it("accepts a past-due schedule unchanged: a late chunk forwards for immediate playback downstream", async () => {
     const target = new RecordingTarget();
-    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar", ...fixedClocks);
+    const handler = createPlaybackScheduledHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+    );
 
     // The receipt clock (1111) is already past play_at_ms (1000): the
     // schedule is forwarded with its original play time, not rejected
@@ -698,15 +727,19 @@ describe("playback scheduled handler", () => {
 
   it("rejects an exact redelivery of an accepted schedule: the callback fires exactly once", async () => {
     const target = new RecordingTarget();
-    const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar", ...fixedClocks);
+    const handler = createPlaybackScheduledHandler(
+      target,
+      "lingospeak-avatar",
+      ...fixedClocks,
+    );
     const payload = scheduledPayload();
 
-    await expect(
-      handler({ callerIdentity: "lingospeak-avatar", payload }),
-    ).resolves.toBe("ok");
-    await expect(
-      handler({ callerIdentity: "lingospeak-avatar", payload }),
-    ).resolves.toBe("reject");
+    await expect(handler({ callerIdentity: "lingospeak-avatar", payload })).resolves.toBe(
+      "ok",
+    );
+    await expect(handler({ callerIdentity: "lingospeak-avatar", payload })).resolves.toBe(
+      "reject",
+    );
     expect(target.scheduled).toHaveLength(1);
   });
 
@@ -718,7 +751,6 @@ describe("playback scheduled handler", () => {
       handler({
         callerIdentity: "lingospeak-avatar",
         payload: scheduledPayload({ play_at_ms: 2 ** 53 }),
-
       }),
     ).resolves.toBe("reject");
     await expect(
@@ -733,7 +765,11 @@ describe("playback scheduled handler", () => {
     const handle = (segmentSeq: number, frameIndex: number, playAtMs: number) =>
       handler({
         callerIdentity: "lingospeak-avatar",
-        payload: scheduledPayload({ segment_seq: segmentSeq, frame_index: frameIndex, play_at_ms: playAtMs }),
+        payload: scheduledPayload({
+          segment_seq: segmentSeq,
+          frame_index: frameIndex,
+          play_at_ms: playAtMs,
+        }),
       });
 
     await expect(handle(3, 7, 1000)).resolves.toBe("ok");
@@ -748,10 +784,12 @@ describe("playback scheduled handler", () => {
     await expect(handle(2 ** 63, 8, 1040)).resolves.toBe("reject");
     await expect(handle(3, 8, 2 ** 53)).resolves.toBe("reject");
     await expect(handle(3, 8, 1040)).resolves.toBe("ok");
-    expect(target.scheduled.map((e) => [e.segmentSeq, e.frameIndex, e.playAtMs])).toEqual([
-      [3, 7, 1000],
-      [3, 8, 1040],
-    ]);
+    expect(target.scheduled.map((e) => [e.segmentSeq, e.frameIndex, e.playAtMs])).toEqual(
+      [
+        [3, 7, 1000],
+        [3, 8, 1040],
+      ],
+    );
   });
 
   it("a throwing callback is caught, returns ok, and still consumes the event (ordering advanced), matching Python", async () => {
@@ -814,9 +852,9 @@ describe("playback scheduled handler", () => {
     const target = new RecordingTarget();
     const handler = createPlaybackScheduledHandler(target, "lingospeak-avatar");
 
-    await expect(
-      handler(null as unknown as Parameters<typeof handler>[0]),
-    ).resolves.toBe("reject");
+    await expect(handler(null as unknown as Parameters<typeof handler>[0])).resolves.toBe(
+      "reject",
+    );
     expect(target.scheduled).toEqual([]);
     await expect(
       handler({ callerIdentity: "lingospeak-avatar", payload: scheduledPayload() }),
@@ -885,7 +923,12 @@ describe("registerPlaybackRpcHandlers lifecycle", () => {
   it("a late connect before clearing re-registers the same scheduled handler (ordering survives)", async () => {
     const target = new RecordingTarget();
     const room = new FakeRegisterRoom();
-    registerPlaybackRpcHandlers(room as unknown as Room, target, "lingospeak-avatar", true);
+    registerPlaybackRpcHandlers(
+      room as unknown as Room,
+      target,
+      "lingospeak-avatar",
+      true,
+    );
     await nextTick();
 
     room.isConnected = true;
@@ -906,7 +949,12 @@ describe("registerPlaybackRpcHandlers lifecycle", () => {
   it("an interrupted finish seals its segment against late schedules (Python test_interrupted_finish_seals_segment_against_late_schedule)", async () => {
     const target = new RecordingTarget();
     const room = new FakeRegisterRoom();
-    registerPlaybackRpcHandlers(room as unknown as Room, target, "lingospeak-avatar", true);
+    registerPlaybackRpcHandlers(
+      room as unknown as Room,
+      target,
+      "lingospeak-avatar",
+      true,
+    );
     await nextTick();
 
     const schedule = room.handlers.get(RPC_PLAYBACK_SCHEDULED)!;
@@ -935,18 +983,25 @@ describe("registerPlaybackRpcHandlers lifecycle", () => {
     // finished event is rejected without advancing state.
     await expect(sendSchedule(3, 9, 1080)).resolves.toBe("reject");
     await expect(sendSchedule(4, 0, 1120)).resolves.toBe("ok");
-    expect(target.scheduled.map((e) => [e.playAtMs, e.segmentSeq, e.frameIndex])).toEqual([
-      [1000, 3, 7],
-      [1040, 3, 8],
-      [1120, 4, 0],
-    ]);
+    expect(target.scheduled.map((e) => [e.playAtMs, e.segmentSeq, e.frameIndex])).toEqual(
+      [
+        [1000, 3, 7],
+        [1040, 3, 8],
+        [1120, 4, 0],
+      ],
+    );
     expect(target.finished.map((e) => e.interrupted)).toEqual([false, true]);
   });
 
   it("only an accepted interrupted finish seals: other-caller and malformed finishes leave the segment open", async () => {
     const target = new RecordingTarget();
     const room = new FakeRegisterRoom();
-    registerPlaybackRpcHandlers(room as unknown as Room, target, "lingospeak-avatar", true);
+    registerPlaybackRpcHandlers(
+      room as unknown as Room,
+      target,
+      "lingospeak-avatar",
+      true,
+    );
     await nextTick();
 
     const schedule = room.handlers.get(RPC_PLAYBACK_SCHEDULED)!;
@@ -956,7 +1011,10 @@ describe("registerPlaybackRpcHandlers lifecycle", () => {
         callerIdentity: "lingospeak-avatar",
         payload: scheduledPayload({ frame_index: frameIndex, play_at_ms: playAtMs }),
       });
-    const interruptedPayload = JSON.stringify({ playback_position: 0.28, interrupted: true });
+    const interruptedPayload = JSON.stringify({
+      playback_position: 0.28,
+      interrupted: true,
+    });
 
     // An interrupted finish before any schedule was accepted seals
     // nothing: there is no last segment to seal.

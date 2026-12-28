@@ -369,9 +369,7 @@ def test_odd_byte_splits_match_one_whole_push() -> None:
 
 def test_stereo_splits_at_every_offset_match_one_whole_push() -> None:
     async def scenario() -> None:
-        interleaved = array(
-            "f", [v for i in range(640) for v in (i / 6400.0, 0.5 + i / 6400.0)]
-        )
+        interleaved = array("f", [v for i in range(640) for v in (i / 6400.0, 0.5 + i / 6400.0)])
         whole_fake = FakeEngine()
         whole = make_generator(whole_fake)
         try:

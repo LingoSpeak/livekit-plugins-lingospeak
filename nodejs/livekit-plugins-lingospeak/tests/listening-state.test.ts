@@ -186,9 +186,7 @@ describe("listening state sender", () => {
     await nextTick();
     expect(room.rpcCalls).toEqual([setStateCall("thinking")]);
 
-    expect(() => session.setState("bogus" as never)).toThrow(
-      /unknown avatar state/,
-    );
+    expect(() => session.setState("bogus" as never)).toThrow(/unknown avatar state/);
     await nextTick();
     expect(room.rpcCalls).toEqual([setStateCall("thinking")]);
 
@@ -208,9 +206,9 @@ describe("listening state sender", () => {
 
     session.createAudioOutput(asRoom(room));
     session.attachToAgentSession(asAgentSession(agent), asRoom(room));
-    expect(() => session.attachToAgentSession(asAgentSession(agent), asRoom(room))).toThrow(
-      /already attached/,
-    );
+    expect(() =>
+      session.attachToAgentSession(asAgentSession(agent), asRoom(room)),
+    ).toThrow(/already attached/);
     await nextTick();
     expect(room.rpcCalls).toEqual([]);
 
@@ -249,13 +247,13 @@ describe("listening state sender", () => {
     const session = new LingospeakAvatarSession();
     await session.start(asAgentSession(agent), asRoom(room));
 
-    expect(() => session.attachToAgentSession(asAgentSession(agent), asRoom(room))).toThrow(
-      /already started/,
-    );
+    expect(() =>
+      session.attachToAgentSession(asAgentSession(agent), asRoom(room)),
+    ).toThrow(/already started/);
     await session.aclose();
   });
 
-  it("a rejected (\"reject\" response) set-state RPC stays unsent and retries", async () => {
+  it('a rejected ("reject" response) set-state RPC stays unsent and retries', async () => {
     const room = new FakeRoom(DESTINATION);
     const agent = new FakeAgentSession();
     const session = new LingospeakAvatarSession();
@@ -291,9 +289,9 @@ describe("listening state sender", () => {
 
     const room2 = new FakeRoom(DESTINATION);
     const agent2 = new FakeAgentSession();
-    await expect(
-      session.start(asAgentSession(agent2), asRoom(room2)),
-    ).rejects.toThrow(/already attached/);
+    await expect(session.start(asAgentSession(agent2), asRoom(room2))).rejects.toThrow(
+      /already attached/,
+    );
     expect(agent2.listenerCount(USER_STATE_CHANGED)).toBe(0);
     expect(agent2.listenerCount(AGENT_STATE_CHANGED)).toBe(0);
     expect(room2.rpcCalls).toEqual([]);
@@ -388,9 +386,7 @@ describe("listening state sender", () => {
     await session.start(asAgentSession(agent), asRoom(room));
 
     const flight = Promise.withResolvers<string>();
-    const realPerformRpc = room.localParticipant.performRpc.bind(
-      room.localParticipant,
-    );
+    const realPerformRpc = room.localParticipant.performRpc.bind(room.localParticipant);
     let gated = true;
     room.localParticipant.performRpc = (req) => {
       if (gated) {

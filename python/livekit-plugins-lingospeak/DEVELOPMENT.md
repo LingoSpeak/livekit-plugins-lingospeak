@@ -63,8 +63,8 @@ run id. Results still print as JSON on stdout.
 Required for the live script: an explicit `--env-mode local|dev` (or
 `LINGOSPEAK_ENV_MODE`; there is no default mode and no production mode)
 and `--url`/`LIVEKIT_URL` (loopback hosts only in local mode; the
-allowlisted dev SFU host in dev mode). Credentials arrive by name via
-Fort in the dev-scoped names `LSW_DEV_LIVEKIT_AGENT_API_KEY` and
+allowlisted dev SFU host in dev mode). Credentials are supplied by name
+in the dev-scoped names `LSW_DEV_LIVEKIT_AGENT_API_KEY` and
 `LSW_DEV_LIVEKIT_AGENT_API_SECRET` to mint the worker, agent and
 subscriber tokens in-process, plus `LSW_DEV_LIVEKIT_API_KEY` and
 `LSW_DEV_LIVEKIT_API_SECRET` for the room-delete API call; any

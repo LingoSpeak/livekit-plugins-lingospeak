@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import struct
-import time
 from array import array
 
 from livekit import rtc
@@ -59,8 +58,7 @@ class _ReplayEngine(FakeEngine):
         due, self._closing_due = self._closing_due, 0
         if due:
             return [
-                self._picture(is_speech=False, ends_reply=step == due - 1)
-                for step in range(due)
+                self._picture(is_speech=False, ends_reply=step == due - 1) for step in range(due)
             ]
         return super().pump_frames(presented)
 

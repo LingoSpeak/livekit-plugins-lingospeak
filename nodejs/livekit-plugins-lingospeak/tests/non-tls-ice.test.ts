@@ -6,16 +6,9 @@
  * sender never connects a room itself, so the default (not calling
  * the helpers) leaves the caller's room connect unchanged.
  */
-import {
-  ContinualGatheringPolicy,
-  IceServer,
-  IceTransportType,
-} from "@livekit/rtc-node";
+import { ContinualGatheringPolicy, IceServer, IceTransportType } from "@livekit/rtc-node";
 import { describe, expect, it } from "vitest";
-import {
-  filterNonTlsIceServers,
-  nonTlsRtcConfig,
-} from "../src/avatar-session.js";
+import { filterNonTlsIceServers, nonTlsRtcConfig } from "../src/avatar-session.js";
 import {
   filterNonTlsIceServers as indexFilterNonTlsIceServers,
   nonTlsRtcConfig as indexNonTlsRtcConfig,

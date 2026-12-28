@@ -100,14 +100,7 @@ describe("lifecycle parity", () => {
 
 describe("validation parity", () => {
   it("constructor rejects string/boolean/NaN/negative/null sampleRate options (Python test_create_audio_output_rejects_a_non_integer_rate)", () => {
-    for (const sampleRate of [
-      "24000",
-      true,
-      Number.NaN,
-      -1,
-      null,
-      Infinity,
-    ]) {
+    for (const sampleRate of ["24000", true, Number.NaN, -1, null, Infinity]) {
       expect(
         () => new LingospeakAvatarSession({ sampleRate: sampleRate as number }),
         `sampleRate=${String(sampleRate)}`,
@@ -120,9 +113,9 @@ describe("validation parity", () => {
     const valid = new Int16Array([100, -200, 300]);
 
     for (const rate of [true, null, -16000]) {
-      await expect(
-        session.pushPcm(valid, rate as unknown as number),
-      ).rejects.toThrow(/sampleRate/);
+      await expect(session.pushPcm(valid, rate as unknown as number)).rejects.toThrow(
+        /sampleRate/,
+      );
     }
     for (const samples of [null, undefined, [1, 2, 3], { samples: [1] }]) {
       await expect(
@@ -223,7 +216,11 @@ describe("normal-segment event parity", () => {
     session.audioOutput!.on(
       "playbackFinished",
       (ev: { playbackPosition: number; interrupted: boolean }) =>
-        events.push({ type: "finished", position: ev.playbackPosition, interrupted: ev.interrupted }),
+        events.push({
+          type: "finished",
+          position: ev.playbackPosition,
+          interrupted: ev.interrupted,
+        }),
     );
 
     // Segment 1: 0.4 s at 16 kHz, normal finish.
@@ -243,7 +240,12 @@ describe("normal-segment event parity", () => {
     await nextTick();
     await expect(room.receiver.notifyPlaybackStarted()).resolves.toBe("ok");
     await expect(room.receiver.notifyPlaybackFinished(0.2, false)).resolves.toBe("ok");
-    expect(events.map((e) => e.type)).toEqual(["started", "finished", "started", "finished"]);
+    expect(events.map((e) => e.type)).toEqual([
+      "started",
+      "finished",
+      "started",
+      "finished",
+    ]);
     expect(events[3]!.position).toBeCloseTo(0.2, 10);
     expect(events[3]!.interrupted).toBe(false);
     expect(session.lastHeardMs).toBe(200);

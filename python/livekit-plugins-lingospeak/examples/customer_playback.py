@@ -133,9 +133,7 @@ async def speak_pcm_scheduled(
         try:
             play(samples, event.sample_rate, event.play_at_ms)
         except Exception:
-            log.warning(
-                "lingospeak customer playback: play() failed", exc_info=True
-            )
+            log.warning("lingospeak customer playback: play() failed", exc_info=True)
 
     def on_finished(event) -> None:
         nonlocal position
@@ -313,10 +311,7 @@ class CustomerPlaybackAudioOutput(AudioOutput):
 
     def on_playback_scheduled(self, event) -> None:
         """Plays the next scheduled slice from the captured buffer."""
-        if (
-            self._cleared_segment_seq is not None
-            and event.segment_seq <= self._cleared_segment_seq
-        ):
+        if self._cleared_segment_seq is not None and event.segment_seq <= self._cleared_segment_seq:
             return
         if self._segment_seq is not None and event.segment_seq < self._segment_seq:
             return
@@ -378,9 +373,7 @@ class CustomerPlaybackAudioOutput(AudioOutput):
         try:
             self._play(samples, event.sample_rate, event.play_at_ms)
         except Exception:
-            log.warning(
-                "lingospeak customer playback: play() failed", exc_info=True
-            )
+            log.warning("lingospeak customer playback: play() failed", exc_info=True)
 
     def flush(self) -> None:
         super().flush()
@@ -405,8 +398,6 @@ class CustomerPlaybackAudioOutput(AudioOutput):
             if self._stop is not None:
                 self._stop()
         except Exception:
-            log.warning(
-                "lingospeak customer playback: stop() failed", exc_info=True
-            )
+            log.warning("lingospeak customer playback: stop() failed", exc_info=True)
         finally:
             self._inner.clear_buffer()

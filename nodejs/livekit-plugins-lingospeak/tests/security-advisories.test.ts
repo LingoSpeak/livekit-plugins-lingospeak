@@ -51,7 +51,9 @@ describe("advisory overrides", () => {
   });
 
   it("package-lock.json resolves the affected packages out of the vulnerable ranges", () => {
-    const lock = JSON.parse(readFileSync(join(NODE_DIR, "package-lock.json"), "utf8")) as {
+    const lock = JSON.parse(
+      readFileSync(join(NODE_DIR, "package-lock.json"), "utf8"),
+    ) as {
       packages: Record<string, { version: string }>;
     };
     const manifest = JSON.parse(readFileSync(join(NODE_DIR, "package.json"), "utf8")) as {
@@ -67,7 +69,9 @@ describe("advisory overrides", () => {
   });
 
   it("no copy of the affected packages anywhere in the lockfile is in a vulnerable range", () => {
-    const lock = JSON.parse(readFileSync(join(NODE_DIR, "package-lock.json"), "utf8")) as {
+    const lock = JSON.parse(
+      readFileSync(join(NODE_DIR, "package-lock.json"), "utf8"),
+    ) as {
       packages: Record<string, { version: string }>;
     };
     // Nested copies (for example under an upstream package's own
@@ -87,8 +91,8 @@ describe("advisory overrides", () => {
   });
 
   it("shipped source does not import the affected packages", () => {
-    const files = readdirSync(SRC_DIR, { recursive: true, encoding: "utf8" }).filter((name) =>
-      name.endsWith(".ts"),
+    const files = readdirSync(SRC_DIR, { recursive: true, encoding: "utf8" }).filter(
+      (name) => name.endsWith(".ts"),
     );
     expect(files.length).toBeGreaterThan(0);
     // Static, side-effect, subpath and dynamic forms alike: any specifier

@@ -147,9 +147,9 @@ describe("LingospeakAvatarSession", () => {
     const session = new LingospeakAvatarSession();
 
     await session.start(asAgentSession(agent), asRoom(room));
-    await expect(
-      session.start(asAgentSession(agent), asRoom(room)),
-    ).rejects.toThrow("may only be called once");
+    await expect(session.start(asAgentSession(agent), asRoom(room))).rejects.toThrow(
+      "may only be called once",
+    );
   });
 
   it("waitForJoin resolves when the destination participant has a video track publication", async () => {
@@ -168,9 +168,10 @@ describe("LingospeakAvatarSession", () => {
     const session = new LingospeakAvatarSession();
 
     await session.start(asAgentSession(agent), asRoom(room));
-    const error = await session
-      .waitForJoin({ timeout: 150 })
-      .then(() => null, (caught: unknown) => caught);
+    const error = await session.waitForJoin({ timeout: 150 }).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
     expect(error).toBeInstanceOf(Error);
     const message = (error as Error).message;
     expect(message).toContain("timed out waiting for avatar participant");
@@ -190,9 +191,10 @@ describe("LingospeakAvatarSession", () => {
     });
 
     await session.start(asAgentSession(agent), asRoom(room));
-    const error = await session
-      .waitForJoin({ timeout: 150 })
-      .then(() => null, (caught: unknown) => caught);
+    const error = await session.waitForJoin({ timeout: 150 }).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
     expect(error).toBeInstanceOf(Error);
     const message = (error as Error).message;
     expect(message).toContain("configured: hosted-render-publisher");
@@ -326,7 +328,11 @@ describe("LingospeakAvatarSession", () => {
     const session = new LingospeakAvatarSession();
     await session.start(asAgentSession(agent), asRoom(room));
     const output = session.audioOutput!;
-    const events: Array<{ type: string; playbackPosition?: number; interrupted?: boolean }> = [];
+    const events: Array<{
+      type: string;
+      playbackPosition?: number;
+      interrupted?: boolean;
+    }> = [];
     output.on("playbackStarted", () => events.push({ type: "started" }));
     output.on(
       "playbackFinished",
@@ -346,7 +352,11 @@ describe("LingospeakAvatarSession", () => {
     expect(room.receiver.openWriter).toBeNull();
 
     expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+      {
+        destinationIdentity: "lingospeak-avatar",
+        method: "lk.clear_buffer",
+        payload: "",
+      },
     ]);
     expect(room.receiver.clearedOpenSegments).toBe(1);
     expect(room.receiver.segments).toHaveLength(0);
@@ -375,7 +385,7 @@ describe("LingospeakAvatarSession", () => {
     await session.aclose();
   });
 
-  it("clear() after flushSegment interrupts the flushed segment without leaking into the next (G1)", async () => {
+  it("clear() after flushSegment interrupts the flushed segment without leaking into the next", async () => {
     const room = new FakeRoom();
     const agent = new FakeAgentSession();
     const session = new LingospeakAvatarSession();
@@ -389,7 +399,11 @@ describe("LingospeakAvatarSession", () => {
 
     await session.clear();
     expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+      {
+        destinationIdentity: "lingospeak-avatar",
+        method: "lk.clear_buffer",
+        payload: "",
+      },
     ]);
 
     await expect(room.receiver.notifyPlaybackFinished(0.12, true)).resolves.toBe("ok");
@@ -418,7 +432,11 @@ describe("LingospeakAvatarSession", () => {
     const session = new LingospeakAvatarSession();
     await session.start(asAgentSession(agent), asRoom(room));
 
-    const seen: Array<{ type: string; playbackPosition?: number; interrupted?: boolean }> = [];
+    const seen: Array<{
+      type: string;
+      playbackPosition?: number;
+      interrupted?: boolean;
+    }> = [];
     const emitter = session as unknown as EventEmitter;
     emitter.on("playbackStarted", () => seen.push({ type: "started" }));
     emitter.on(
@@ -456,7 +474,11 @@ describe("LingospeakAvatarSession", () => {
     await session.clear();
 
     expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+      {
+        destinationIdentity: "lingospeak-avatar",
+        method: "lk.clear_buffer",
+        payload: "",
+      },
     ]);
     expect(finished).toEqual([]);
     expect(session.lastHeardMs).toBe(0);
@@ -499,8 +521,7 @@ describe("LingospeakAvatarSession", () => {
     const writer = room.receiver.openWriter!;
     const originalClose = writer.close.bind(writer);
     let closeCalls = 0;
-    const { promise: gate, resolve: releaseClose } =
-      Promise.withResolvers<void>();
+    const { promise: gate, resolve: releaseClose } = Promise.withResolvers<void>();
     writer.close = async () => {
       closeCalls += 1;
       if (closeCalls > 1) {
@@ -587,8 +608,9 @@ describe("LingospeakAvatarSession", () => {
     const output = session.audioOutput!;
 
     const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    const originalStreamBytes =
-      room.localParticipant.streamBytes.bind(room.localParticipant);
+    const originalStreamBytes = room.localParticipant.streamBytes.bind(
+      room.localParticipant,
+    );
     room.localParticipant.streamBytes = async (opts) => {
       await gate;
       return originalStreamBytes(opts);
@@ -606,7 +628,11 @@ describe("LingospeakAvatarSession", () => {
     await clearing;
 
     expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+      {
+        destinationIdentity: "lingospeak-avatar",
+        method: "lk.clear_buffer",
+        payload: "",
+      },
     ]);
     expect(room.receiver.clearedOpenSegments).toBe(1);
     expect(room.receiver.segments).toHaveLength(0);
@@ -643,7 +669,11 @@ describe("LingospeakAvatarSession", () => {
     await clearing;
 
     expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+      {
+        destinationIdentity: "lingospeak-avatar",
+        method: "lk.clear_buffer",
+        payload: "",
+      },
     ]);
     expect(room.receiver.clearedOpenSegments).toBe(1);
     expect(room.receiver.segments).toHaveLength(0);
@@ -657,9 +687,7 @@ describe("LingospeakAvatarSession", () => {
     const finished: unknown[] = [];
     output.on("playbackFinished", (ev: unknown) => finished.push(ev));
 
-    await output.captureFrame(
-      new AudioFrame(new Int16Array(480).fill(5), 48000, 1, 480),
-    );
+    await output.captureFrame(new AudioFrame(new Int16Array(480).fill(5), 48000, 1, 480));
     output.flush();
     await nextTick();
 
@@ -708,9 +736,8 @@ describe("LingospeakAvatarSession", () => {
     const session = new LingospeakAvatarSession();
     await session.start(asAgentSession(agent), asRoom(room));
     const positions: number[] = [];
-    session.audioOutput!.on(
-      "playbackFinished",
-      (ev: { playbackPosition: number }) => positions.push(ev.playbackPosition),
+    session.audioOutput!.on("playbackFinished", (ev: { playbackPosition: number }) =>
+      positions.push(ev.playbackPosition),
     );
 
     await session.pushPcm(new Int16Array(640).fill(7), 16000);
@@ -780,8 +807,9 @@ describe("LingospeakAvatarSession", () => {
 
     const standalone = session.createAudioOutput(asRoom(room));
     const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    const originalStreamBytes =
-      room.localParticipant.streamBytes.bind(room.localParticipant);
+    const originalStreamBytes = room.localParticipant.streamBytes.bind(
+      room.localParticipant,
+    );
     room.localParticipant.streamBytes = async (opts) => {
       await gate;
       return originalStreamBytes(opts);
@@ -793,7 +821,11 @@ describe("LingospeakAvatarSession", () => {
     await session.clear();
 
     expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
+      {
+        destinationIdentity: "lingospeak-avatar",
+        method: "lk.clear_buffer",
+        payload: "",
+      },
     ]);
     expect(room.receiver.clearedOpenSegments).toBe(1);
 
@@ -804,279 +836,338 @@ describe("LingospeakAvatarSession", () => {
     await session.aclose();
   });
 
-  it("clear() times out when a session-output capture never settles", { timeout: 20_000 }, async () => {
-    const room = new FakeRoom();
-    const agent = new FakeAgentSession();
-    const session = new LingospeakAvatarSession();
-    await session.start(asAgentSession(agent), asRoom(room));
-    const output = session.audioOutput!;
+  it(
+    "clear() times out when a session-output capture never settles",
+    { timeout: 20_000 },
+    async () => {
+      const room = new FakeRoom();
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+      await session.start(asAgentSession(agent), asRoom(room));
+      const output = session.audioOutput!;
 
-    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
-    await nextTick();
-
-    const writer = room.receiver.openWriter!;
-    const originalWrite = writer.write.bind(writer);
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    writer.write = async (chunk) => {
-      await gate;
-      return originalWrite(chunk);
-    };
-
-    const capturing = output.captureFrame(
-      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
-    );
-    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
-
-    release();
-    await capturing;
-    await session.aclose();
-  });
-
-  it("pushPcm capture that never settles times out and interrupts the segment (PR19 parity)", { timeout: 20_000 }, async () => {
-    const room = new FakeRoom();
-    const agent = new FakeAgentSession();
-    const session = new LingospeakAvatarSession();
-    await session.start(asAgentSession(agent), asRoom(room));
-
-    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
-    await nextTick();
-
-    const writer = room.receiver.openWriter!;
-    const originalWrite = writer.write.bind(writer);
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    writer.write = async (chunk) => {
-      await gate;
-      return originalWrite(chunk);
-    };
-
-    const pushing = session.pushPcm(new Int16Array(12800).fill(9), 16000);
-    await expect(pushing).rejects.toThrow(/timed out/);
-
-    expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
-    ]);
-    expect(room.receiver.clearedOpenSegments).toBe(1);
-
-    release();
-    await nextTick();
-    await session.aclose();
-  });
-
-  it("clear() interrupts the segment even when an in-flight capture never settles (PR87/PR19 parity)", { timeout: 20_000 }, async () => {
-    const room = new FakeRoom();
-    const agent = new FakeAgentSession();
-    const session = new LingospeakAvatarSession();
-    await session.start(asAgentSession(agent), asRoom(room));
-    const output = session.audioOutput!;
-
-    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
-    await nextTick();
-
-    const writer = room.receiver.openWriter!;
-    const originalWrite = writer.write.bind(writer);
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    writer.write = async (chunk) => {
-      await gate;
-      return originalWrite(chunk);
-    };
-
-    const capturing = output.captureFrame(
-      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
-    );
-    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
-
-    expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
-    ]);
-    expect(room.receiver.clearedOpenSegments).toBe(1);
-
-    release();
-    await capturing;
-    await session.aclose();
-  });
-
-  it("a capture completing after a timed-out clear does not reopen segment tracking (PR84 epoch parity)", { timeout: 20_000 }, async () => {
-    const room = new FakeRoom();
-    const agent = new FakeAgentSession();
-    const session = new LingospeakAvatarSession();
-    await session.start(asAgentSession(agent), asRoom(room));
-    const output = session.audioOutput!;
-
-    await session.pushPcm(new Int16Array(6400).fill(7), 16000);
-    await nextTick();
-
-    const writer = room.receiver.openWriter!;
-    const originalWrite = writer.write.bind(writer);
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    writer.write = async (chunk) => {
-      await gate;
-      return originalWrite(chunk);
-    };
-
-    const capturing = output.captureFrame(
-      new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
-    );
-    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
-
-    release();
-    await capturing;
-    await expect(room.receiver.notifyPlaybackFinished(0.4, true)).resolves.toBe("ok");
-    await session.clear();
-    expect(room.rpcCalls).toHaveLength(1);
-    await session.aclose();
-  });
-
-  it("clear() during a wedged first-frame capture rejects and the next push is clean (review 6374262526)", { timeout: 20_000 }, async () => {
-    const room = new FakeRoom();
-    const agent = new FakeAgentSession();
-    const session = new LingospeakAvatarSession();
-    await session.start(asAgentSession(agent), asRoom(room));
-    const output = session.audioOutput!;
-
-    // Wedge the very first capture before its first write: the SDK
-    // capture awaits streamBytes, so no segment tracking has opened
-    // yet when clear() runs. No writer exists at clear time, so the
-    // interrupt lands when the abandoned capture settles stale and
-    // its late-created stream must be discarded worker-side, never
-    // delivered as a completed segment.
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    const originalStreamBytes =
-      room.localParticipant.streamBytes.bind(room.localParticipant);
-    room.localParticipant.streamBytes = async (opts) => {
-      await gate;
-      return originalStreamBytes(opts);
-    };
-
-    const capturing = output.captureFrame(
-      new AudioFrame(new Int16Array(640).fill(3), 16000, 1, 640),
-    );
-    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
-    expect(room.rpcCalls).toEqual([]);
-
-    release();
-    await capturing;
-    for (let i = 0; i < 5; i++) {
+      await session.pushPcm(new Int16Array(6400).fill(7), 16000);
       await nextTick();
-    }
-    expect(room.receiver.openWriter).toBeNull();
 
-    expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
-    ]);
-    expect(room.receiver.clearedOpenSegments).toBe(1);
-
-    const fresh = new Int16Array(6400).fill(9);
-    await session.pushPcm(fresh, 16000);
-    await session.flushSegment();
-    await nextTick();
-    expect(room.receiver.segments).toHaveLength(1);
-    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
-      new Uint8Array(fresh.buffer),
-    );
-    await session.aclose();
-  });
-
-  it("an abandoned pre-write pushPcm capture never orphans a wire stream (review 6374262526)", { timeout: 30_000 }, async () => {
-    const room = new FakeRoom();
-    const agent = new FakeAgentSession();
-    const session = new LingospeakAvatarSession();
-    await session.start(asAgentSession(agent), asRoom(room));
-
-    // Wedge the capture before its first write (at streamBytes, not
-    // at writer.write): after the timeout interrupts, the abandoned
-    // SDK capture resumes and would reopen the discarded segment on
-    // the wire unless the stale settle closes the orphan writer.
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    const originalStreamBytes =
-      room.localParticipant.streamBytes.bind(room.localParticipant);
-    room.localParticipant.streamBytes = async (opts) => {
-      await gate;
-      return originalStreamBytes(opts);
-    };
-
-    const pushing = session.pushPcm(new Int16Array(6400).fill(7), 16000);
-    await expect(pushing).rejects.toThrow(/timed out/);
-    expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
-    ]);
-
-    release();
-    for (let i = 0; i < 5; i++) {
-      await nextTick();
-    }
-    expect(room.receiver.openWriter).toBeNull();
-
-    expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
-    ]);
-    expect(room.receiver.clearedOpenSegments).toBe(1);
-
-    const fresh = new Int16Array(6400).fill(9);
-    await session.pushPcm(fresh, 16000);
-    await session.flushSegment();
-    await nextTick();
-    expect(room.receiver.segments).toHaveLength(1);
-    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
-      new Uint8Array(fresh.buffer),
-    );
-    await session.aclose();
-  });
-
-  it("clear() during a first frame wedged at the write interrupts the live wire stream (review 6374479527)", { timeout: 20_000 }, async () => {
-    const room = new FakeRoom();
-    const agent = new FakeAgentSession();
-    const session = new LingospeakAvatarSession();
-    await session.start(asAgentSession(agent), asRoom(room));
-    const output = session.audioOutput!;
-
-    // Wedge the very first capture at writer.write: the SDK writer —
-    // a worker-visible stream — already exists before clear() runs,
-    // even though no segment tracking has opened. clear() must send
-    // lk.clear_buffer for that stream, not just surface its timeout.
-    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    const originalStreamBytes =
-      room.localParticipant.streamBytes.bind(room.localParticipant);
-    room.localParticipant.streamBytes = async (opts) => {
-      const writer = await originalStreamBytes(opts);
+      const writer = room.receiver.openWriter!;
       const originalWrite = writer.write.bind(writer);
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
       writer.write = async (chunk) => {
         await gate;
         return originalWrite(chunk);
       };
-      return writer;
-    };
 
-    const capturing = output.captureFrame(
-      new AudioFrame(new Int16Array(640).fill(3), 16000, 1, 640),
-    );
-    for (let i = 0; i < 20 && room.receiver.openWriter === null; i++) {
+      const capturing = output.captureFrame(
+        new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+      );
+      await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+
+      release();
+      await capturing;
+      await session.aclose();
+    },
+  );
+
+  it(
+    "pushPcm capture that never settles times out and interrupts the segment (PR19 parity)",
+    { timeout: 20_000 },
+    async () => {
+      const room = new FakeRoom();
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+      await session.start(asAgentSession(agent), asRoom(room));
+
+      await session.pushPcm(new Int16Array(6400).fill(7), 16000);
       await nextTick();
-    }
-    expect(room.receiver.openWriter).not.toBeNull();
-    await expect(session.clear()).rejects.toThrow(/in-flight captures/);
-    expect(room.rpcCalls).toEqual([
-      { destinationIdentity: "lingospeak-avatar", method: "lk.clear_buffer", payload: "" },
-    ]);
-    expect(room.receiver.clearedOpenSegments).toBe(1);
 
-    release();
-    await capturing;
-    for (let i = 0; i < 5; i++) {
+      const writer = room.receiver.openWriter!;
+      const originalWrite = writer.write.bind(writer);
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      writer.write = async (chunk) => {
+        await gate;
+        return originalWrite(chunk);
+      };
+
+      const pushing = session.pushPcm(new Int16Array(12800).fill(9), 16000);
+      await expect(pushing).rejects.toThrow(/timed out/);
+
+      expect(room.rpcCalls).toEqual([
+        {
+          destinationIdentity: "lingospeak-avatar",
+          method: "lk.clear_buffer",
+          payload: "",
+        },
+      ]);
+      expect(room.receiver.clearedOpenSegments).toBe(1);
+
+      release();
       await nextTick();
-    }
-    expect(room.receiver.openWriter).toBeNull();
+      await session.aclose();
+    },
+  );
 
-    const fresh = new Int16Array(6400).fill(9);
-    await session.pushPcm(fresh, 16000);
-    await session.flushSegment();
-    await nextTick();
-    expect(room.receiver.segments).toHaveLength(1);
-    expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
-      new Uint8Array(fresh.buffer),
-    );
-    await session.aclose();
-  });
+  it(
+    "clear() interrupts the segment even when an in-flight capture never settles (PR87/PR19 parity)",
+    { timeout: 20_000 },
+    async () => {
+      const room = new FakeRoom();
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+      await session.start(asAgentSession(agent), asRoom(room));
+      const output = session.audioOutput!;
+
+      await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+      await nextTick();
+
+      const writer = room.receiver.openWriter!;
+      const originalWrite = writer.write.bind(writer);
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      writer.write = async (chunk) => {
+        await gate;
+        return originalWrite(chunk);
+      };
+
+      const capturing = output.captureFrame(
+        new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+      );
+      await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+
+      expect(room.rpcCalls).toEqual([
+        {
+          destinationIdentity: "lingospeak-avatar",
+          method: "lk.clear_buffer",
+          payload: "",
+        },
+      ]);
+      expect(room.receiver.clearedOpenSegments).toBe(1);
+
+      release();
+      await capturing;
+      await session.aclose();
+    },
+  );
+
+  it(
+    "a capture completing after a timed-out clear does not reopen segment tracking (PR84 epoch parity)",
+    { timeout: 20_000 },
+    async () => {
+      const room = new FakeRoom();
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+      await session.start(asAgentSession(agent), asRoom(room));
+      const output = session.audioOutput!;
+
+      await session.pushPcm(new Int16Array(6400).fill(7), 16000);
+      await nextTick();
+
+      const writer = room.receiver.openWriter!;
+      const originalWrite = writer.write.bind(writer);
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      writer.write = async (chunk) => {
+        await gate;
+        return originalWrite(chunk);
+      };
+
+      const capturing = output.captureFrame(
+        new AudioFrame(new Int16Array(640).fill(9), 16000, 1, 640),
+      );
+      await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+
+      release();
+      await capturing;
+      await expect(room.receiver.notifyPlaybackFinished(0.4, true)).resolves.toBe("ok");
+      await session.clear();
+      expect(room.rpcCalls).toHaveLength(1);
+      await session.aclose();
+    },
+  );
+
+  it(
+    "clear() during a wedged first-frame capture rejects and the next push is clean (review 6374262526)",
+    { timeout: 20_000 },
+    async () => {
+      const room = new FakeRoom();
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+      await session.start(asAgentSession(agent), asRoom(room));
+      const output = session.audioOutput!;
+
+      // Wedge the very first capture before its first write: the SDK
+      // capture awaits streamBytes, so no segment tracking has opened
+      // yet when clear() runs. No writer exists at clear time, so the
+      // interrupt lands when the abandoned capture settles stale and
+      // its late-created stream must be discarded worker-side, never
+      // delivered as a completed segment.
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      const originalStreamBytes = room.localParticipant.streamBytes.bind(
+        room.localParticipant,
+      );
+      room.localParticipant.streamBytes = async (opts) => {
+        await gate;
+        return originalStreamBytes(opts);
+      };
+
+      const capturing = output.captureFrame(
+        new AudioFrame(new Int16Array(640).fill(3), 16000, 1, 640),
+      );
+      await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+      expect(room.rpcCalls).toEqual([]);
+
+      release();
+      await capturing;
+      for (let i = 0; i < 5; i++) {
+        await nextTick();
+      }
+      expect(room.receiver.openWriter).toBeNull();
+
+      expect(room.rpcCalls).toEqual([
+        {
+          destinationIdentity: "lingospeak-avatar",
+          method: "lk.clear_buffer",
+          payload: "",
+        },
+      ]);
+      expect(room.receiver.clearedOpenSegments).toBe(1);
+
+      const fresh = new Int16Array(6400).fill(9);
+      await session.pushPcm(fresh, 16000);
+      await session.flushSegment();
+      await nextTick();
+      expect(room.receiver.segments).toHaveLength(1);
+      expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+        new Uint8Array(fresh.buffer),
+      );
+      await session.aclose();
+    },
+  );
+
+  it(
+    "an abandoned pre-write pushPcm capture never orphans a wire stream (review 6374262526)",
+    { timeout: 30_000 },
+    async () => {
+      const room = new FakeRoom();
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+      await session.start(asAgentSession(agent), asRoom(room));
+
+      // Wedge the capture before its first write (at streamBytes, not
+      // at writer.write): after the timeout interrupts, the abandoned
+      // SDK capture resumes and would reopen the discarded segment on
+      // the wire unless the stale settle closes the orphan writer.
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      const originalStreamBytes = room.localParticipant.streamBytes.bind(
+        room.localParticipant,
+      );
+      room.localParticipant.streamBytes = async (opts) => {
+        await gate;
+        return originalStreamBytes(opts);
+      };
+
+      const pushing = session.pushPcm(new Int16Array(6400).fill(7), 16000);
+      await expect(pushing).rejects.toThrow(/timed out/);
+      expect(room.rpcCalls).toEqual([
+        {
+          destinationIdentity: "lingospeak-avatar",
+          method: "lk.clear_buffer",
+          payload: "",
+        },
+      ]);
+
+      release();
+      for (let i = 0; i < 5; i++) {
+        await nextTick();
+      }
+      expect(room.receiver.openWriter).toBeNull();
+
+      expect(room.rpcCalls).toEqual([
+        {
+          destinationIdentity: "lingospeak-avatar",
+          method: "lk.clear_buffer",
+          payload: "",
+        },
+        {
+          destinationIdentity: "lingospeak-avatar",
+          method: "lk.clear_buffer",
+          payload: "",
+        },
+      ]);
+      expect(room.receiver.clearedOpenSegments).toBe(1);
+
+      const fresh = new Int16Array(6400).fill(9);
+      await session.pushPcm(fresh, 16000);
+      await session.flushSegment();
+      await nextTick();
+      expect(room.receiver.segments).toHaveLength(1);
+      expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+        new Uint8Array(fresh.buffer),
+      );
+      await session.aclose();
+    },
+  );
+
+  it(
+    "clear() during a first frame wedged at the write interrupts the live wire stream (review 6374479527)",
+    { timeout: 20_000 },
+    async () => {
+      const room = new FakeRoom();
+      const agent = new FakeAgentSession();
+      const session = new LingospeakAvatarSession();
+      await session.start(asAgentSession(agent), asRoom(room));
+      const output = session.audioOutput!;
+
+      // Wedge the very first capture at writer.write: the SDK writer —
+      // a worker-visible stream — already exists before clear() runs,
+      // even though no segment tracking has opened. clear() must send
+      // lk.clear_buffer for that stream, not just surface its timeout.
+      const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+      const originalStreamBytes = room.localParticipant.streamBytes.bind(
+        room.localParticipant,
+      );
+      room.localParticipant.streamBytes = async (opts) => {
+        const writer = await originalStreamBytes(opts);
+        const originalWrite = writer.write.bind(writer);
+        writer.write = async (chunk) => {
+          await gate;
+          return originalWrite(chunk);
+        };
+        return writer;
+      };
+
+      const capturing = output.captureFrame(
+        new AudioFrame(new Int16Array(640).fill(3), 16000, 1, 640),
+      );
+      for (let i = 0; i < 20 && room.receiver.openWriter === null; i++) {
+        await nextTick();
+      }
+      expect(room.receiver.openWriter).not.toBeNull();
+      await expect(session.clear()).rejects.toThrow(/in-flight captures/);
+      expect(room.rpcCalls).toEqual([
+        {
+          destinationIdentity: "lingospeak-avatar",
+          method: "lk.clear_buffer",
+          payload: "",
+        },
+      ]);
+      expect(room.receiver.clearedOpenSegments).toBe(1);
+
+      release();
+      await capturing;
+      for (let i = 0; i < 5; i++) {
+        await nextTick();
+      }
+      expect(room.receiver.openWriter).toBeNull();
+
+      const fresh = new Int16Array(6400).fill(9);
+      await session.pushPcm(fresh, 16000);
+      await session.flushSegment();
+      await nextTick();
+      expect(room.receiver.segments).toHaveLength(1);
+      expect(concatChunks(room.receiver.segments[0]!.chunks)).toEqual(
+        new Uint8Array(fresh.buffer),
+      );
+      await session.aclose();
+    },
+  );
 
   it("aclose() waits for queued sender work instead of resolving under it (PR63 parity)", async () => {
     const room = new FakeRoom();
@@ -1085,8 +1176,9 @@ describe("LingospeakAvatarSession", () => {
     await session.start(asAgentSession(agent), asRoom(room));
 
     const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-    const originalStreamBytes =
-      room.localParticipant.streamBytes.bind(room.localParticipant);
+    const originalStreamBytes = room.localParticipant.streamBytes.bind(
+      room.localParticipant,
+    );
     room.localParticipant.streamBytes = async (opts) => {
       await gate;
       return originalStreamBytes(opts);
@@ -1135,9 +1227,7 @@ describe("LingospeakAvatarSession", () => {
 
     const clearing = session.clear();
     await nextTick();
-    await output.captureFrame(
-      new AudioFrame(new Int16Array(441).fill(3), 44100, 1, 441),
-    );
+    await output.captureFrame(new AudioFrame(new Int16Array(441).fill(3), 44100, 1, 441));
 
     release();
     await clearing;
@@ -1172,9 +1262,8 @@ describe("LingospeakAvatarSession", () => {
     const session = new LingospeakAvatarSession();
     await session.start(asAgentSession(agent), asRoom(room));
     const positions: number[] = [];
-    session.audioOutput!.on(
-      "playbackFinished",
-      (ev: { playbackPosition: number }) => positions.push(ev.playbackPosition),
+    session.audioOutput!.on("playbackFinished", (ev: { playbackPosition: number }) =>
+      positions.push(ev.playbackPosition),
     );
 
     await session.pushPcm(new Int16Array(96000).fill(7), 48000);
@@ -1193,12 +1282,32 @@ describe("LingospeakAvatarSession", () => {
     expect(positions[1]).toBeCloseTo(2.0, 10);
 
     for (const [method, payload, caller] of [
-      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: 99.0, interrupted: false }), undefined],
-      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: -1.0, interrupted: false }), undefined],
+      [
+        RPC_PLAYBACK_FINISHED,
+        JSON.stringify({ playback_position: 99.0, interrupted: false }),
+        undefined,
+      ],
+      [
+        RPC_PLAYBACK_FINISHED,
+        JSON.stringify({ playback_position: -1.0, interrupted: false }),
+        undefined,
+      ],
       [RPC_PLAYBACK_FINISHED, '{"playback_position":NaN,"interrupted":false}', undefined],
-      [RPC_PLAYBACK_FINISHED, '{"playback_position":Infinity,"interrupted":false}', undefined],
-      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: 1.0, interrupted: 1 }), undefined],
-      [RPC_PLAYBACK_FINISHED, JSON.stringify({ playback_position: 1.0, interrupted: "yes" }), undefined],
+      [
+        RPC_PLAYBACK_FINISHED,
+        '{"playback_position":Infinity,"interrupted":false}',
+        undefined,
+      ],
+      [
+        RPC_PLAYBACK_FINISHED,
+        JSON.stringify({ playback_position: 1.0, interrupted: 1 }),
+        undefined,
+      ],
+      [
+        RPC_PLAYBACK_FINISHED,
+        JSON.stringify({ playback_position: 1.0, interrupted: "yes" }),
+        undefined,
+      ],
       [RPC_PLAYBACK_FINISHED, "not json", undefined],
       [RPC_PLAYBACK_FINISHED, "[1.5,false]", undefined],
       [
@@ -1207,9 +1316,9 @@ describe("LingospeakAvatarSession", () => {
         "someone-else",
       ],
     ] as const) {
-      await expect(
-        room.receiver.invokeSenderRpc(method, payload, caller),
-      ).resolves.toBe("reject");
+      await expect(room.receiver.invokeSenderRpc(method, payload, caller)).resolves.toBe(
+        "reject",
+      );
     }
     expect(positions).toHaveLength(2);
     expect(positions[0]).toBe(1.5);
@@ -1241,7 +1350,9 @@ describe("LingospeakAvatarSession", () => {
     ).resolves.toBe("reject");
     expect(received).toEqual([]);
 
-    await expect(room.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload)).resolves.toBe("ok");
+    await expect(
+      room.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload),
+    ).resolves.toBe("ok");
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({
       playAtMs: 1790000000120,
@@ -1342,7 +1453,9 @@ describe("LingospeakAvatarSession", () => {
       sample_rate: 24000,
       samples_per_frame: 960,
     });
-    await expect(room.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload)).resolves.toBe("ok");
+    await expect(
+      room.receiver.invokeSenderRpc(RPC_PLAYBACK_SCHEDULED, payload),
+    ).resolves.toBe("ok");
     await session.aclose();
   });
 
@@ -1371,7 +1484,9 @@ describe("LingospeakAvatarSession", () => {
       samples_per_frame: 960,
     });
 
-    await expect(handler!({ callerIdentity: "lingospeak-avatar", payload })).resolves.toBe("ok");
+    await expect(
+      handler!({ callerIdentity: "lingospeak-avatar", payload }),
+    ).resolves.toBe("ok");
     expect(received).toHaveLength(1);
 
     session.detachFromAgentSession();
@@ -1408,7 +1523,9 @@ describe("LingospeakAvatarSession", () => {
       samples_per_frame: 960,
     });
 
-    await expect(handler!({ callerIdentity: "lingospeak-avatar", payload })).resolves.toBe("ok");
+    await expect(
+      handler!({ callerIdentity: "lingospeak-avatar", payload }),
+    ).resolves.toBe("ok");
     expect(received).toHaveLength(1);
 
     await session.aclose();
@@ -1427,7 +1544,8 @@ describe("LingospeakAvatarSession", () => {
     const firstRoom = new FakeRoom();
     session.createAudioOutput(asRoom(firstRoom));
     await nextTick();
-    const firstHandler = firstRoom.localParticipant.rpcHandlers.get(RPC_PLAYBACK_SCHEDULED);
+    const firstHandler =
+      firstRoom.localParticipant.rpcHandlers.get(RPC_PLAYBACK_SCHEDULED);
     expect(firstHandler).toBeDefined();
     const payload = JSON.stringify({
       segment_seq: 3,
@@ -1446,7 +1564,9 @@ describe("LingospeakAvatarSession", () => {
     session.createAudioOutput(asRoom(secondRoom));
     await nextTick();
 
-    expect(firstRoom.localParticipant.rpcHandlers.has(RPC_PLAYBACK_SCHEDULED)).toBe(false);
+    expect(firstRoom.localParticipant.rpcHandlers.has(RPC_PLAYBACK_SCHEDULED)).toBe(
+      false,
+    );
     await expect(
       firstHandler!({ callerIdentity: "lingospeak-avatar", payload }),
     ).resolves.toBe("reject");

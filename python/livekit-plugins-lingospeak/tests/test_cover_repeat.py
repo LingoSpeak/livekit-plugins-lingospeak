@@ -71,8 +71,7 @@ class FilmEngine(FakeEngine):
         due, self._closing_due = self._closing_due, 0
         if due:
             return [
-                self._picture(is_speech=False, ends_reply=step == due - 1)
-                for step in range(due)
+                self._picture(is_speech=False, ends_reply=step == due - 1) for step in range(due)
             ]
         return super().pump_frames(presented)
 
@@ -259,9 +258,7 @@ def test_stop_during_a_pump_wait_sends_closing_pictures_before_idle(
             # A repeat (no serial) while the held pump runs.
             while True:
                 item = await next_item()
-                if isinstance(item, rtc.VideoFrame) and not hasattr(
-                    item, "_lingospeak_serial"
-                ):
+                if isinstance(item, rtc.VideoFrame) and not hasattr(item, "_lingospeak_serial"):
                     if engine.empty_first == 0:
                         break
             release.set()

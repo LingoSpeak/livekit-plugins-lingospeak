@@ -17,7 +17,6 @@ import math
 from array import array
 from types import SimpleNamespace
 
-import pytest
 from livekit import rtc
 from livekit.agents.voice.avatar import AudioSegmentEnd
 
@@ -222,7 +221,7 @@ def test_idle_engine_death_ends_generator_and_flushes_final_once() -> None:
             engine.die()
 
         killer = asyncio.create_task(die_soon())
-        items = await collect_bounded(agen)
+        await collect_bounded(agen)
         await killer
         assert gen.stats["engine_fatal"] == 1
         assert gen.stats["engine_errors"] >= ENGINE_ERROR_BUDGET

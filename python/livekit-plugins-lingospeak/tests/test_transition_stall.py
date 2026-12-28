@@ -8,6 +8,7 @@ buffer (two draws) exists, and a poke with nothing drawable returns one
 idle-fallback frame. Its first draws of a reply (and its first closing poke
 after an interrupt) are slow, the way a cold or quota-throttled host draws.
 """
+
 import asyncio
 import math
 import time
@@ -46,9 +47,7 @@ def _frame(tag, *, speech=False, idle=False, ends=False):
 class SlowTransitionEngine:
     """Helper-shaped fake: slow first draws of a reply, slow first closing poke."""
 
-    def __init__(
-        self, *, slow_mid: bool = False, slow_idle: bool = False, slow_pump: bool = False
-    ):
+    def __init__(self, *, slow_mid: bool = False, slow_idle: bool = False, slow_pump: bool = False):
         # slow_mid draws stay slow after the first frames of the reply
         # have presented (segment started), the mid-segment poke shape.
         # slow_idle makes every idle draw take SLOW_DRAW * 2, the slow
@@ -105,9 +104,7 @@ class SlowTransitionEngine:
         while not frames:
             if not self._drawable():
                 break
-            slow = self._reply_index == 0 and (
-                self._drawn < PLAYOUT or self._slow_mid
-            )
+            slow = self._reply_index == 0 and (self._drawn < PLAYOUT or self._slow_mid)
             time.sleep(SLOW_DRAW if slow else 0.005)
             index = self._drawn
             self._drawn += 1
@@ -136,17 +133,13 @@ class SlowTransitionEngine:
 
 def _tone(seconds):
     n = int(RATE * seconds)
-    return array(
-        "f", (0.3 * math.sin(2 * math.pi * 300 * i / RATE) for i in range(n))
-    )
+    return array("f", (0.3 * math.sin(2 * math.pi * 300 * i / RATE) for i in range(n)))
 
 
 async def _run_scenario(engine=None):
     if engine is None:
         engine = SlowTransitionEngine()
-    config = LingospeakAvatarConfig(
-        avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
-    )
+    config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT)
     gen = LingospeakVideoGenerator(config, engine=engine)
     video_times = []
     video_tags = []
@@ -214,9 +207,7 @@ def test_leading_idle_fallbacks_do_not_stall_segment_head_capture():
     # unfixed gap (121-122 ms in these two fake scenarios) sits under it.
     for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_mid=True)):
         video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine))
-        first_speech = next(
-            t for t, tag in zip(video_times, video_tags) if 10 <= tag < 200
-        )
+        first_speech = next(t for t, tag in zip(video_times, video_tags) if 10 <= tag < 200)
         gap = _max_gap(video_times, marks["push1"], first_speech)
         assert gap < 0.09, f"segment-head yield gap {gap:.3f}s"
 
@@ -236,7 +227,8 @@ def test_midsegment_slow_poke_does_not_stall_capture():
     assert gap < 0.2, f"mid-segment slow-poke gap {gap:.3f}s"
     assert audio_count > 0
     presented_speech = {
-        tag for t, tag in zip(video_times, video_tags)
+        tag
+        for t, tag in zip(video_times, video_tags)
         if marks["push1"] + 1.5 <= t <= marks["push1"] + 3.5 and tag >= 12
     }
     assert presented_speech, "no real speech frames presented in window"
@@ -512,7 +504,7 @@ def test_true_silence_gap_repeats_the_last_sent_picture():
     events = asyncio.run(scenario())
     end_indexes = [i for i, (kind, _) in enumerate(events) if kind == "END"]
     assert len(end_indexes) >= 2, f"only {len(end_indexes)} segment ends presented"
-    after_first_end = [tag for kind, tag in events[end_indexes[0] + 1:] if kind == "V"]
+    after_first_end = [tag for kind, tag in events[end_indexes[0] + 1 :] if kind == "V"]
     # The second reply's first presented speech frame carries tag 11
     # (its first drawn frame is held for the playout buffer); the true
     # silence gap is everything presented before it.
@@ -525,7 +517,7 @@ def test_true_silence_gap_repeats_the_last_sent_picture():
     # frame carries tag 34: the repeats hold it until an idle draw lands,
     # and it never returns after that.
     assert gap[0] == 34
-    after_idle = gap[next(i for i, tag in enumerate(gap) if tag >= 200):]
+    after_idle = gap[next(i for i, tag in enumerate(gap) if tag >= 200) :]
     assert 34 not in after_idle, "an older picture was sent after a newer one"
     idle_in_gap = sum(1 for tag in gap if tag >= 200)
     assert idle_in_gap >= 8, f"only {idle_in_gap} idle pictures presented in the gap"
@@ -568,9 +560,7 @@ def test_leading_idle_fallback_is_sent_when_nothing_was_sent_yet():
 
 
 async def _run_idle_scenario(engine):
-    config = LingospeakAvatarConfig(
-        avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
-    )
+    config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT)
     gen = LingospeakVideoGenerator(config, engine=engine)
     video_times = []
 
@@ -661,9 +651,7 @@ def test_slow_idle_draw_does_not_stall_capture():
     # the background with paced repeats of the last yielded picture
     # until it lands, so the generator never stops yielding while the
     # session lives.
-    start, video_times = asyncio.run(
-        _run_idle_scenario(SlowTransitionEngine(slow_idle=True))
-    )
+    start, video_times = asyncio.run(_run_idle_scenario(SlowTransitionEngine(slow_idle=True)))
     assert len(video_times) > 20
     gap = _max_gap(video_times, start + 1.2, start + 2.8)
     assert gap < 0.2, f"slow-idle yield gap {gap:.3f}s"
@@ -676,9 +664,7 @@ def test_slow_pump_does_not_stall_capture():
     # loop must background those pokes and repeat paced instead of
     # awaiting them inline, or yields gap by the whole draw and, on
     # prod, never resume within the lease.
-    start, video_times = asyncio.run(
-        _run_idle_scenario(SlowTransitionEngine(slow_pump=True))
-    )
+    start, video_times = asyncio.run(_run_idle_scenario(SlowTransitionEngine(slow_pump=True)))
     assert len(video_times) > 20
     gap = _max_gap(video_times, start + 1.2, start + 2.8)
     assert gap < 0.2, f"slow-pump yield gap {gap:.3f}s"
@@ -689,7 +675,8 @@ def test_interrupt_closing_frames_do_not_stall_capture():
     gap = _max_gap(video_times, marks["interrupt"] - 0.1, marks["interrupt"] + 1.5)
     assert gap < 0.2, f"interrupt transition gap {gap:.3f}s"
     presented_closing = {
-        tag for t, tag in zip(video_times, video_tags)
+        tag
+        for t, tag in zip(video_times, video_tags)
         if marks["interrupt"] <= t <= marks["interrupt"] + 2.0 and 200 <= tag <= 204
     }
     assert len(presented_closing) >= 3, presented_closing

@@ -224,9 +224,7 @@ def test_speech_stream_audio_comes_back_as_speech_stream() -> None:
         down, _up = await run_test(
             service,
             frames_to_send=[
-                SpeechOutputAudioRawFrame(
-                    audio=tone_bytes(0.2), sample_rate=RATE, num_channels=1
-                ),
+                SpeechOutputAudioRawFrame(audio=tone_bytes(0.2), sample_rate=RATE, num_channels=1),
                 TTSStoppedFrame(),
                 SleepFrame(sleep=0.6),
             ],

@@ -345,8 +345,7 @@ def _avatar_state_code(state: str) -> int:
         return _AVATAR_STATE_CODES[state]
     except (KeyError, TypeError):
         raise ValueError(
-            f"unknown avatar state {state!r}: expected one of "
-            "'idle', 'listening', 'thinking'"
+            f"unknown avatar state {state!r}: expected one of 'idle', 'listening', 'thinking'"
         ) from None
 
 
@@ -375,13 +374,10 @@ def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
             max_bitrate = int(raw_bitrate)
         except ValueError:
             raise ValueError(
-                "LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE "
-                f"{raw_bitrate!r} is not an integer bitrate"
+                f"LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE {raw_bitrate!r} is not an integer bitrate"
             ) from None
         if not math.isfinite(max_bitrate) or max_bitrate <= 0:
-            raise ValueError(
-                "LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE must be positive and finite"
-            )
+            raise ValueError("LINGOSPEAK_AVATAR_VIDEO_MAX_BITRATE must be positive and finite")
     max_framerate = float(fps or 30)
     raw_framerate = os.environ.get("LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE")
     if raw_framerate is not None and raw_framerate.strip():
@@ -389,13 +385,10 @@ def _video_encoding_from_env(fps: float) -> rtc.VideoEncoding:
             max_framerate = float(raw_framerate)
         except ValueError:
             raise ValueError(
-                "LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE "
-                f"{raw_framerate!r} is not a number"
+                f"LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE {raw_framerate!r} is not a number"
             ) from None
         if not math.isfinite(max_framerate) or max_framerate <= 0:
-            raise ValueError(
-                "LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE must be positive and finite"
-            )
+            raise ValueError("LINGOSPEAK_AVATAR_VIDEO_MAX_FRAMERATE must be positive and finite")
     return rtc.VideoEncoding(max_bitrate=max_bitrate, max_framerate=max_framerate)
 
 
@@ -430,9 +423,7 @@ def _video_degradation_preference_from_env() -> rtc.DegradationPreference:
     framerate and quantisation instead. A set value overrides the
     default outright and is validated against the known names.
     """
-    raw = (
-        os.environ.get("LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE") or ""
-    ).strip().lower()
+    raw = (os.environ.get("LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE") or "").strip().lower()
     if not raw:
         return rtc.DegradationPreference.MAINTAIN_RESOLUTION
     try:
@@ -481,11 +472,7 @@ def filter_non_tls_ice_servers(
     """
     filtered: list[rtc.IceServer] = []
     for server in ice_servers:
-        urls = [
-            url
-            for url in server.urls
-            if not url.strip().lower().startswith("turns:")
-        ]
+        urls = [url for url in server.urls if not url.strip().lower().startswith("turns:")]
         if urls:
             filtered.append(
                 rtc.IceServer(
@@ -659,9 +646,7 @@ def _start_generator_creation(
             # leaves the warm-up's own attempt in place, exactly as a
             # warm-up idle failure is only logged today.
             try:
-                generator._pre_warm_idle = generator._engine.idle_frame(
-                    generator._idle_serial()
-                )
+                generator._pre_warm_idle = generator._engine.idle_frame(generator._idle_serial())
             except EngineError:
                 generator._pre_warm_idle_failed = True
         return generator
@@ -783,9 +768,7 @@ class LingospeakAvatarConfig:
         except ValueError:
             raise
         except Exception as exc:
-            raise ValueError(
-                "LINGOSPEAK_HOSTED_LEASE_JSON is not a valid hosted lease"
-            ) from exc
+            raise ValueError("LINGOSPEAK_HOSTED_LEASE_JSON is not a valid hosted lease") from exc
 
     def hosted_billing_enabled(self) -> bool:
         """Whether hosted metering applies.
@@ -808,8 +791,7 @@ class LingospeakAvatarConfig:
         lease = self.resolved_hosted_lease()
         if lease is None:
             raise RuntimeError(
-                "hosted billing is enabled but no hosted lease was provided: "
-                "media will not start"
+                "hosted billing is enabled but no hosted lease was provided: media will not start"
             )
         expires = getattr(lease, "expires_at_unix_ms", None)
         if expires is not None and expires <= time.time() * 1000:
@@ -854,9 +836,7 @@ class LingospeakAvatarConfig:
             reason = getattr(candidate, "stop_reason", candidate)
             reason = getattr(reason, "value", reason)
             lease_id = getattr(lease, "lease_id", None) if lease is not None else None
-            log.warning(
-                "hosted metering stopped: reason=%s lease_id=%s", reason, lease_id
-            )
+            log.warning("hosted metering stopped: reason=%s lease_id=%s", reason, lease_id)
 
         guard = LeaseGuard(lease, enabled=True)
         return MeteringSession(
@@ -884,7 +864,8 @@ class LingospeakAvatarConfig:
             raise ValueError(
                 "no lingospeak-avatar-helper binary configured: set "
                 "LingospeakAvatarConfig.helper_binary, the LINGOSPEAK_HELPER_BIN "
-                "environment variable, or put the binary on PATH"
+                "environment variable, or put the binary on PATH (download: "
+                "https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases)"
             )
         return Path(candidate)
 
@@ -924,10 +905,7 @@ def _sanitize_floats(values: array) -> array:
     """Maps non-finite float samples to silence and clamps to [-1, 1]."""
     return array(
         "f",
-        (
-            0.0 if not math.isfinite(value) else max(-1.0, min(1.0, value))
-            for value in values
-        ),
+        (0.0 if not math.isfinite(value) else max(-1.0, min(1.0, value)) for value in values),
     )
 
 
@@ -951,8 +929,7 @@ def _pcm_to_interleaved_float(samples: PcmSamples) -> array:
         if typecode in ("B", "b"):
             return int16_to_float(samples.tobytes())
         raise TypeError(
-            "push_pcm memoryview must have item format 'h', 'f' or 'd', "
-            f"got {samples.format!r}"
+            f"push_pcm memoryview must have item format 'h', 'f' or 'd', got {samples.format!r}"
         )
     if isinstance(samples, (bytes, bytearray)):
         return int16_to_float(bytes(samples))
@@ -978,14 +955,11 @@ def _pcm_to_interleaved_float(samples: PcmSamples) -> array:
     )
 
 
-def _validate_sample_rate(
-    sample_rate: int, name: str = "sample_rate", *, min_rate: int = 1
-) -> int:
+def _validate_sample_rate(sample_rate: int, name: str = "sample_rate", *, min_rate: int = 1) -> int:
     """Requires a real integer sample rate in a sane range."""
     if type(sample_rate) is not int or not (min_rate <= sample_rate <= 384000):
         raise ValueError(
-            f"{name} must be an integer between {min_rate} and 384000, "
-            f"got {sample_rate!r}"
+            f"{name} must be an integer between {min_rate} and 384000, got {sample_rate!r}"
         )
     return sample_rate
 
@@ -994,8 +968,7 @@ def _validate_lead_ms(play_at_lead_ms: int) -> int:
     """Requires a real integer lead in milliseconds between 0 and 5000."""
     if type(play_at_lead_ms) is not int or not (0 <= play_at_lead_ms <= 5000):
         raise ValueError(
-            f"play_at_lead_ms must be an integer between 0 and 5000, "
-            f"got {play_at_lead_ms!r}"
+            f"play_at_lead_ms must be an integer between 0 and 5000, got {play_at_lead_ms!r}"
         )
     return play_at_lead_ms
 
@@ -1106,9 +1079,7 @@ class _SegmentState:
 
 class LingospeakVideoGenerator(
     VideoGenerator,
-    rtc.EventEmitter[
-        Literal["playback_started", "playback_finished", "playback_scheduled"]
-    ],
+    rtc.EventEmitter[Literal["playback_started", "playback_finished", "playback_scheduled"]],
 ):
     """Avatar frames for one avatar, driven by the Agents audio contract.
 
@@ -1278,9 +1249,7 @@ class LingospeakVideoGenerator(
         """The oldest unended segment, the one frames are attributed to."""
         return self._segments[0] if self._segments else None
 
-    def _new_segment(
-        self, *, count_stat: bool = True, implicit: bool = False
-    ) -> _SegmentState:
+    def _new_segment(self, *, count_stat: bool = True, implicit: bool = False) -> _SegmentState:
         segment = _SegmentState(seq=self._next_segment_seq, implicit=implicit)
         self._next_segment_seq += 1
         self._segments.append(segment)
@@ -1390,11 +1359,7 @@ class LingospeakVideoGenerator(
         """False when closed or dropped by a dead hosted lease."""
         if self._closed:
             return False
-        if (
-            self.metering is not None
-            and self.metering.enabled
-            and not self.metering.guard.check()
-        ):
+        if self.metering is not None and self.metering.enabled and not self.metering.guard.check():
             self.stats["lease_dropped_audio"] += 1
             return False
         return True
@@ -1464,8 +1429,7 @@ class LingospeakVideoGenerator(
         if num_channels < 1:
             raise ValueError("num_channels must be at least 1")
         if isinstance(samples, (bytes, bytearray)) or (
-            isinstance(samples, memoryview)
-            and _memoryview_typecode(samples)[0] in ("B", "b", "h")
+            isinstance(samples, memoryview) and _memoryview_typecode(samples)[0] in ("B", "b", "h")
         ):
             data = self._pcm_byte_carry + bytes(samples)
             if len(data) % 2:
@@ -1534,11 +1498,7 @@ class LingospeakVideoGenerator(
             empty.flushed = True
             empty.end_pending = True
         for pending in self._segments:
-            if (
-                pending.flushed
-                and pending.ends_reply_yielded
-                and not pending.end_pending
-            ):
+            if pending.flushed and pending.ends_reply_yielded and not pending.end_pending:
                 pending.end_pending = True
                 pending.end_interrupted = False
                 pending.end_after_frame = True
@@ -1704,26 +1664,15 @@ class LingospeakVideoGenerator(
             self._start_gate_event = asyncio.Event()
         event = self._start_gate_event
         deadline = time.monotonic() + SEGMENT_START_GATE_MAX_S
-        while (
-            not self._closed
-            and self._generating
-            and self._segment_start_gate_blocks(segment)
-        ):
+        while not self._closed and self._generating and self._segment_start_gate_blocks(segment):
             event.clear()
-            if (
-                self._closed
-                or not self._generating
-                or not self._segment_start_gate_blocks(segment)
-            ):
+            if self._closed or not self._generating or not self._segment_start_gate_blocks(segment):
                 break
             try:
                 await asyncio.wait_for(event.wait(), timeout=0.05)
             except TimeoutError:
                 pass
-            if (
-                time.monotonic() >= deadline
-                and self._segment_start_gate_blocks(segment)
-            ):
+            if time.monotonic() >= deadline and self._segment_start_gate_blocks(segment):
                 segment.start_gate_expired = True
                 break
 
@@ -1813,9 +1762,7 @@ class LingospeakVideoGenerator(
         if self._closed:
             return
         self._interrupt_local()
-        future = self._executor.submit(
-            self._engine.interrupt, self._interrupt_serial()
-        )
+        future = self._executor.submit(self._engine.interrupt, self._interrupt_serial())
         future.add_done_callback(_log_future_error)
 
     def clear(self) -> int:
@@ -1875,9 +1822,7 @@ class LingospeakVideoGenerator(
             ),
         )
 
-    def _emit_playback_finished(
-        self, segment: _SegmentState | None, interrupted: bool
-    ) -> None:
+    def _emit_playback_finished(self, segment: _SegmentState | None, interrupted: bool) -> None:
         """Emits `playback_finished` once per started segment."""
         if segment is None or not segment.started:
             return
@@ -1889,9 +1834,7 @@ class LingospeakVideoGenerator(
         self.stats["last_heard_ms"] = position_ms
         self.emit(
             "playback_finished",
-            PlaybackFinishedEvent(
-                playback_position=position_ms / 1000.0, interrupted=interrupted
-            ),
+            PlaybackFinishedEvent(playback_position=position_ms / 1000.0, interrupted=interrupted),
         )
 
     async def _lease_stop_pending_end(self) -> _SegmentState | None:
@@ -1899,13 +1842,10 @@ class LingospeakVideoGenerator(
         self.stats["lease_stops"] += 1
         segment = self._yield_segment()
         was_segment_open = segment is not None and (
-            self._producer_segment is not None
-            or any(s.flushed for s in self._segments)
+            self._producer_segment is not None or any(s.flushed for s in self._segments)
         )
         self._interrupt_local()
-        future = self._executor.submit(
-            self._engine.interrupt, self._interrupt_serial()
-        )
+        future = self._executor.submit(self._engine.interrupt, self._interrupt_serial())
         future.add_done_callback(_log_future_error)
         if self.metering is not None:
             self.metering.flush(final=True)
@@ -1987,9 +1927,7 @@ class LingospeakVideoGenerator(
             self._pre_warm_idle = None
             return frames, idle
         try:
-            idle = await self._run_engine(
-                self._engine.idle_frame, self._idle_serial()
-            )
+            idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
         except EngineError as exc:
             # Warmth only: a failed warmup idle draw must not count
             # toward the fatal budget or kill a session whose pump
@@ -1998,7 +1936,9 @@ class LingospeakVideoGenerator(
             log.debug("lingospeak warmup idle draw failed: %s", exc)
         return frames, idle
 
-    async def _generate_loop(self) -> AsyncIterator[rtc.VideoFrame | rtc.AudioFrame | AudioSegmentEnd]:
+    async def _generate_loop(
+        self,
+    ) -> AsyncIterator[rtc.VideoFrame | rtc.AudioFrame | AudioSegmentEnd]:
         if self.metering is not None and self.metering.enabled:
             await self.metering.start()
             if not self.metering.guard.check():
@@ -2010,10 +1950,9 @@ class LingospeakVideoGenerator(
             try:
                 # Warm before the first frame is due: the first pump
                 # batch and idle draw are the slow ones on a cold host
-                # (prod never-resume jobs, 2026-12-18: first draws took
-                # seconds and the lease ended before presentation
-                # recovered). The synchronizer clock starts at the
-                # first captured frame, so paying both draws here keeps
+                # (first draws took seconds and the lease ended before
+                # presentation recovered). The synchronizer clock starts
+                # at the first captured frame, so paying both draws here keeps
                 # them off the presentation clock.
                 frames, warmed_idle = await self._warmup()
             except EngineError as e:
@@ -2083,9 +2022,7 @@ class LingospeakVideoGenerator(
                 if interrupted and self._closing_drain_pending:
                     async for closing_frame in self._drain_closing_frames():
                         if self._tap is not None:
-                            self._tap.video(
-                                closing_frame, idle=False, segment_seq=segment.seq
-                            )
+                            self._tap.video(closing_frame, idle=False, segment_seq=segment.seq)
                         yield closing_frame
                 if self._closing_lease_stopped:
                     return
@@ -2198,9 +2135,7 @@ class LingospeakVideoGenerator(
                     log.debug(
                         "lingospeak frame yield t=%.3f kind=%s queue=%d idle_after=%d",
                         time.monotonic(),
-                        "idle"
-                        if frame.idle
-                        else ("ends_reply" if frame.ends_reply else "speech"),
+                        "idle" if frame.idle else ("ends_reply" if frame.ends_reply else "speech"),
                         len(self._queue),
                         segment.idle_after_reply_end,
                     )
@@ -2215,9 +2150,7 @@ class LingospeakVideoGenerator(
                 # on to it, and a repeat in its place stands still and then
                 # jumps. It takes paired silence below, so video does not
                 # run ahead of the segment's first audio.
-                leading_idle = (
-                    frame.idle and not segment.implicit and not segment.started
-                )
+                leading_idle = frame.idle and not segment.implicit and not segment.started
                 if audio is not None:
                     self.stats["audio_frames_yielded"] += 1
                     self.stats["audio_samples_yielded"] += audio.samples_per_channel
@@ -2238,9 +2171,7 @@ class LingospeakVideoGenerator(
                     yield silence
                 video_frame = self._to_video_frame(frame)
                 if self._tap is not None:
-                    self._tap.video(
-                        video_frame, idle=bool(frame.idle), segment_seq=segment.seq
-                    )
+                    self._tap.video(video_frame, idle=bool(frame.idle), segment_seq=segment.seq)
                 yield video_frame
                 if frame.ends_reply:
                     self._note_ends_reply(segment)
@@ -2272,8 +2203,8 @@ class LingospeakVideoGenerator(
                     # the first frame: awaiting the poke inline there
                     # queued a second pump behind the already-running
                     # top-up poke on the single engine executor, which
-                    # stalled capture for the poke's whole draw (300-850 ms
-                    # behind-schedule lines on prod, 2026-12-18 sweep).
+                    # stalled capture for the poke's whole draw (measured
+                    # 300-850 ms behind schedule on a loaded host).
                     # A poke that lands empty still falls through to the
                     # segment-end checks and idle path below.
                     self._start_topup_poke()
@@ -2299,13 +2230,11 @@ class LingospeakVideoGenerator(
                 if self._last_yielded_frame is not None:
                     # Background the poke like the cover above: an inline
                     # await here stalls capture for the whole draw when
-                    # the host is slow (prod 300-850 ms lines, and worse
+                    # the host is slow (300-850 ms lines, and worse
                     # under concurrent leases). Repeats keep the cadence
                     # until the poke lands; an empty landing still falls
                     # through to the segment-end checks below.
-                    pump_task = asyncio.ensure_future(
-                        self._pump_pending(reset_idle=True)
-                    )
+                    pump_task = asyncio.ensure_future(self._pump_pending(reset_idle=True))
                     while not pump_task.done() and not self._queue:
                         if await self._wait_poke_lands(pump_task):
                             break
@@ -2386,11 +2315,7 @@ class LingospeakVideoGenerator(
                         return
                     continue
                 segment = self._yield_segment()
-                if (
-                    segment is not None
-                    and segment.end_pending
-                    and segment.end_interrupted
-                ):
+                if segment is not None and segment.end_pending and segment.end_interrupted:
                     # A stop landed during the pump wait: end the segment and
                     # present its closing frames before drawing anything newer.
                     # The loop head always pops such a segment.
@@ -2401,14 +2326,11 @@ class LingospeakVideoGenerator(
                         # Background the idle draw like the poke above: an
                         # inline await stalls capture for the whole draw
                         # on a slow or contended host, with nothing
-                        # yielded in between (prod never-resume jobs,
-                        # 2026-12-18 sweep: the first idle draws after
+                        # yielded in between (the first idle draws after
                         # worker start took seconds and the lease ended
                         # before the 10 s helper IO timeout could fire).
                         idle_task = asyncio.ensure_future(
-                            self._run_engine(
-                                self._engine.idle_frame, self._idle_serial()
-                            )
+                            self._run_engine(self._engine.idle_frame, self._idle_serial())
                         )
                         while not idle_task.done():
                             if await self._wait_poke_lands(idle_task):
@@ -2419,18 +2341,20 @@ class LingospeakVideoGenerator(
                             )
                             if item is not None:
                                 for _paired in item if isinstance(item, tuple) else (item,):
-                                    if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                    if self._tap is not None and isinstance(
+                                        _paired, rtc.VideoFrame
+                                    ):
                                         self._tap.video(_paired, idle=True, segment_seq=None)
-                                    if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                    if self._tap is not None and isinstance(
+                                        _paired, rtc.AudioFrame
+                                    ):
                                         self._tap.audio(_paired, segment_seq=None)
                                     yield _paired
                             if stop:
                                 return
                         idle = await idle_task
                     else:
-                        idle = await self._run_engine(
-                            self._engine.idle_frame, self._idle_serial()
-                        )
+                        idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
                 except EngineError as e:
                     idle_failures += 1
                     fatal = self._note_engine_error(e, "idle")
@@ -2461,9 +2385,7 @@ class LingospeakVideoGenerator(
                 self.stats["idle_frames"] += 1
                 self._midsegment_waits = 0
                 segment = self._yield_segment()
-                if segment is not None and (
-                    segment.flushed or segment.ends_reply_yielded
-                ):
+                if segment is not None and (segment.flushed or segment.ends_reply_yielded):
                     segment.idle_after_reply_end += 1
                 # Funnel through the queue, never yield directly: a racing
                 # top-up poke may have queued speech during the draw, and
@@ -2506,9 +2428,7 @@ class LingospeakVideoGenerator(
                                 pair_silence=True,
                             )
                         else:
-                            stop, item = await self._repeat_frame_paced(
-                                "repeat-pump-wait"
-                            )
+                            stop, item = await self._repeat_frame_paced("repeat-pump-wait")
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
@@ -2565,9 +2485,7 @@ class LingospeakVideoGenerator(
                     if self._queue or self._pending:
                         continue
                 elif task is not None:
-                    stop, item = await self._repeat_frame_paced(
-                        "repeat-idle"
-                    )
+                    stop, item = await self._repeat_frame_paced("repeat-idle")
                     if item is not None:
                         if self._tap is not None and isinstance(item, rtc.VideoFrame):
                             self._tap.video(item, idle=True, segment_seq=None)
@@ -2576,11 +2494,7 @@ class LingospeakVideoGenerator(
                         return
                     continue
             segment = self._yield_segment()
-            if (
-                segment is not None
-                and segment.end_pending
-                and segment.end_interrupted
-            ):
+            if segment is not None and segment.end_pending and segment.end_interrupted:
                 # A stop landed during the pump wait: end the segment and
                 # present its closing frames before drawing anything newer.
                 # The loop head always pops such a segment.
@@ -2592,12 +2506,9 @@ class LingospeakVideoGenerator(
                     # while it runs, for the same reason as the producer
                     # branch above: an inline await stalls capture for
                     # the draw's whole duration on a slow host, which at
-                    # job start is every frame the caller ever sees
-                    # (prod never-resume jobs, 2026-12-18 sweep).
+                    # job start is every frame the caller ever sees.
                     idle_task = asyncio.ensure_future(
-                        self._run_engine(
-                            self._engine.idle_frame, self._idle_serial()
-                        )
+                        self._run_engine(self._engine.idle_frame, self._idle_serial())
                     )
                     while not idle_task.done():
                         if await self._wait_poke_lands(idle_task):
@@ -2618,9 +2529,7 @@ class LingospeakVideoGenerator(
                                 pair_silence=True,
                             )
                         else:
-                            stop, item = await self._repeat_frame_paced(
-                                "repeat-idle-draw"
-                            )
+                            stop, item = await self._repeat_frame_paced("repeat-idle-draw")
                         if item is not None:
                             for _paired in item if isinstance(item, tuple) else (item,):
                                 if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
@@ -2632,9 +2541,7 @@ class LingospeakVideoGenerator(
                             return
                     idle = await idle_task
                 else:
-                    idle = await self._run_engine(
-                        self._engine.idle_frame, self._idle_serial()
-                    )
+                    idle = await self._run_engine(self._engine.idle_frame, self._idle_serial())
             except EngineError as e:
                 idle_failures += 1
                 fatal = self._note_engine_error(e, "idle")
@@ -2696,10 +2603,7 @@ class LingospeakVideoGenerator(
         order after the repeat-freeze), as does everything when no
         runner has presented a frame yet.
         """
-        if (
-            self._last_presented_frame is not None
-            and self._last_yielded_epoch != self._epoch
-        ):
+        if self._last_presented_frame is not None and self._last_yielded_epoch != self._epoch:
             return self._last_presented_frame
         return self._last_yielded_frame
 
@@ -2742,8 +2646,7 @@ class LingospeakVideoGenerator(
         if now - self._yield_log_window_start >= _YIELD_LOG_WINDOW_S:
             if self._yield_log_suppressed:
                 log.info(
-                    "lingospeak frame yield: suppressed %d lines in the "
-                    "previous %.0fs rate window",
+                    "lingospeak frame yield: suppressed %d lines in the previous %.0fs rate window",
                     self._yield_log_suppressed,
                     _YIELD_LOG_WINDOW_S,
                 )
@@ -2769,13 +2672,9 @@ class LingospeakVideoGenerator(
             producer_state,
         )
 
-    def _helper_anchored(
-        self, min_version: tuple[int, int, int] = (0, 2, 18)
-    ) -> bool:
+    def _helper_anchored(self, min_version: tuple[int, int, int] = (0, 2, 18)) -> bool:
         """Whether the connected helper supports anchoring at `min_version`."""
-        version = _parse_version_tuple(
-            getattr(self._engine, "helper_version", None) or ""
-        )
+        version = _parse_version_tuple(getattr(self._engine, "helper_version", None) or "")
         return version is not None and version >= min_version
 
     def _interrupt_serial(self) -> int | None:
@@ -2917,9 +2816,7 @@ class LingospeakVideoGenerator(
                 # it draws, bounded by the same drain deadline; a poke the
                 # deadline beats queues its frames when it lands (tagged,
                 # marked idle like deferred frames) so the closing tail is kept.
-                poke = asyncio.ensure_future(
-                    self._run_engine(self._engine.pump_frames)
-                )
+                poke = asyncio.ensure_future(self._run_engine(self._engine.pump_frames))
                 self._closing_poke_task = poke
 
                 def _queue_late_poke(done, _epoch=epoch) -> None:
@@ -2942,19 +2839,10 @@ class LingospeakVideoGenerator(
                     self._queue_pumped(late)
 
                 poke_landed = poke.done() or (
-                    self._last_yielded_frame is not None
-                    and await self._wait_poke_lands(poke)
+                    self._last_yielded_frame is not None and await self._wait_poke_lands(poke)
                 )
-                while (
-                    not poke_landed
-                    and not poke.done()
-                    and self._last_yielded_frame is not None
-                ):
-                    if (
-                        self._closed
-                        or epoch != self._epoch
-                        or time.monotonic() >= deadline
-                    ):
+                while not poke_landed and not poke.done() and self._last_yielded_frame is not None:
+                    if self._closed or epoch != self._epoch or time.monotonic() >= deadline:
                         break
                     await self._pace()
                     self.stats["idle_frames"] += 1
@@ -2991,7 +2879,7 @@ class LingospeakVideoGenerator(
                     break
                 closing.append(frame)
                 if frame.ends_reply:
-                    remainder = frames[index + 1:]
+                    remainder = frames[index + 1 :]
                     break
             deferred: list = []
             for index, frame in enumerate(closing):
@@ -3164,7 +3052,9 @@ class LingospeakVideoGenerator(
     @overload
     async def _repeat_frame_paced(
         self, kind: str, *, pair_silence: Literal[True]
-    ) -> tuple[bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None]: ...
+    ) -> tuple[
+        bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None
+    ]: ...
 
     @overload
     async def _repeat_frame_paced(
@@ -3173,7 +3063,9 @@ class LingospeakVideoGenerator(
 
     async def _repeat_frame_paced(
         self, kind: str, *, pair_silence: bool = False
-    ) -> tuple[bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None]:
+    ) -> tuple[
+        bool, rtc.VideoFrame | tuple[rtc.AudioFrame, rtc.VideoFrame] | AudioSegmentEnd | None
+    ]:
         """Paces one repeat of `_repeat_source()` while an engine draw runs.
 
         Mid-segment, a late picture not yet shown goes out in place of
@@ -3208,9 +3100,7 @@ class LingospeakVideoGenerator(
             behind, serial = drawn
         self.stats["idle_frames"] += 1
         if self.metering is not None:
-            ok = self.metering.record_frame(
-                speech=segment is not None, idle=segment is None
-            )
+            ok = self.metering.record_frame(speech=segment is not None, idle=segment is None)
             if not ok:
                 lease_segment = await self._lease_stop_pending_end()
                 if lease_segment is None:
@@ -3340,9 +3230,7 @@ class LingospeakVideoGenerator(
             self._release_feed_credit()
         audio = self._resample(samples, rate)
         if not self._config.publish_audio:
-            self._emit_playback_scheduled(
-                segment, SimpleNamespace(audio_rate=rate, audio=samples)
-            )
+            self._emit_playback_scheduled(segment, SimpleNamespace(audio_rate=rate, audio=samples))
         segment.heard_frames += 1
         if repeated:
             self.stats["held_sound_frames"] += 1
@@ -3375,9 +3263,7 @@ class LingospeakVideoGenerator(
             segment.end_interrupted = False
             segment.end_after_frame = True
 
-    def _repeat_frame(
-        self, cached: tuple[bytes, int, int] | None
-    ) -> rtc.VideoFrame:
+    def _repeat_frame(self, cached: tuple[bytes, int, int] | None) -> rtc.VideoFrame:
         """A fresh video frame repeating a cached picture.
 
         Callers guard on a picture existing and use this only while no speech audio is owed
@@ -3390,9 +3276,7 @@ class LingospeakVideoGenerator(
         return rtc.VideoFrame(width, height, rtc.VideoBufferType.BGRA, bgra)
 
     def _to_video_frame(self, frame) -> rtc.VideoFrame:
-        video = rtc.VideoFrame(
-            frame.width, frame.height, rtc.VideoBufferType.BGRA, frame.bgra
-        )
+        video = rtc.VideoFrame(frame.width, frame.height, rtc.VideoBufferType.BGRA, frame.bgra)
         if not frame.idle and not frame.is_speech:
             # A rest-drawn reply frame: a closing tail frame past the
             # last audible chunk, or a closing frame. Tagging it lets the
@@ -3409,9 +3293,7 @@ class LingospeakVideoGenerator(
             return None
         return self._resample(frame.audio, frame.audio_rate, finish=frame.ends_reply)
 
-    def _resample(
-        self, source: array, rate: int, *, finish: bool = False
-    ) -> rtc.AudioFrame:
+    def _resample(self, source: array, rate: int, *, finish: bool = False) -> rtc.AudioFrame:
         if self._out_resampler is None or rate != self._out_rate:
             self._out_resampler = Resampler(rate, self._config.audio_rate)
             self._out_rate = rate
@@ -3476,9 +3358,7 @@ class _CodecAvatarRunner(AvatarRunner):
     # publishing mode; __init__ overrides it from the config value.
     _publish_audio = True
 
-    def __init__(
-        self, *args, codec: str = "h264", publish_audio: bool = True, **kwargs
-    ) -> None:
+    def __init__(self, *args, codec: str = "h264", publish_audio: bool = True, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._codec_name = codec.lower()
         self._publish_audio = publish_audio
@@ -3551,9 +3431,7 @@ class _CodecAvatarRunner(AvatarRunner):
                 if self._audio_playing:
                     notify_task = self._audio_recv.notify_playback_finished(
                         playback_position=self._playback_position,
-                        interrupted=frame.interrupted
-                        if not self._publish_audio
-                        else False,
+                        interrupted=frame.interrupted if not self._publish_audio else False,
                     )
                     self._audio_playing = False
                     self._playback_position = 0.0
@@ -3613,8 +3491,7 @@ class _CodecAvatarRunner(AvatarRunner):
         channels = frame.num_channels or 1
         buffer = self._held_audio_buffer()
         if buffer and (
-            self._held_audio_rate != frame.sample_rate
-            or self._held_audio_channels != channels
+            self._held_audio_rate != frame.sample_rate or self._held_audio_channels != channels
         ):
             await self._flush_held_audio()
             buffer = self._held_audio_buffer()
@@ -3841,7 +3718,9 @@ class _CodecAvatarRunner(AvatarRunner):
                 return
             await self._room_connected_fut
             if self._publish_audio:
-                audio_track = rtc.LocalAudioTrack.create_audio_track("avatar_audio", self._audio_source)
+                audio_track = rtc.LocalAudioTrack.create_audio_track(
+                    "avatar_audio", self._audio_source
+                )
                 audio_options = rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
                 self._audio_publication = await self._room.local_participant.publish_track(
                     audio_track, audio_options
@@ -3862,8 +3741,7 @@ class _CodecAvatarRunner(AvatarRunner):
                 ),
             )
             log.info(
-                "avatar video encoding max_bitrate=%s max_framerate=%s "
-                "degradation_preference=%s",
+                "avatar video encoding max_bitrate=%s max_framerate=%s degradation_preference=%s",
                 encoding.max_bitrate,
                 encoding.max_framerate,
                 degradation_preference.name,
@@ -3942,9 +3820,7 @@ def _wire_caller_presence(
     """
     if metering is None or not metering.enabled:
         return []
-    local_identity = getattr(
-        getattr(room, "local_participant", None), "identity", None
-    )
+    local_identity = getattr(getattr(room, "local_participant", None), "identity", None)
     caller_identities: set[str] = set()
 
     def _note(participant, *, joining: bool) -> None:
@@ -3976,11 +3852,7 @@ def _wire_caller_presence(
             _note(participant, joining=False)
 
     remote_participants = getattr(room, "remote_participants", None)
-    remotes = (
-        list(remote_participants.values())
-        if isinstance(remote_participants, Mapping)
-        else []
-    )
+    remotes = list(remote_participants.values()) if isinstance(remote_participants, Mapping) else []
     for participant in remotes:
         if _is_caller_participant(
             participant,
@@ -4109,8 +3981,7 @@ class _PlaybackScheduleSender:
                 )
                 return
             log.debug(
-                "lingospeak playback_scheduled queue full: dropped "
-                "segment_seq=%s frame_index=%s",
+                "lingospeak playback_scheduled queue full: dropped segment_seq=%s frame_index=%s",
                 dropped.segment_seq,
                 dropped.frame_index,
             )
@@ -4126,9 +3997,7 @@ class _PlaybackScheduleSender:
                 return item
         return None
 
-    def enqueue_playback_finished(
-        self, playback_position: float, interrupted: bool
-    ) -> bool:
+    def enqueue_playback_finished(self, playback_position: float, interrupted: bool) -> bool:
         """Queues a finished notification behind every earlier item."""
         if self._closed:
             return False
@@ -4178,8 +4047,7 @@ class _PlaybackScheduleSender:
             raise
         except Exception as exc:
             log.debug(
-                "lingospeak playback_scheduled segment_seq=%s frame_index=%s "
-                "to %s dropped: %s",
+                "lingospeak playback_scheduled segment_seq=%s frame_index=%s to %s dropped: %s",
                 event.segment_seq,
                 event.frame_index,
                 self._config.sender_identity,
@@ -4188,16 +4056,13 @@ class _PlaybackScheduleSender:
             return
         if result != "ok":
             log.debug(
-                "lingospeak playback_scheduled segment_seq=%s frame_index=%s "
-                "to %s rejected",
+                "lingospeak playback_scheduled segment_seq=%s frame_index=%s to %s rejected",
                 event.segment_seq,
                 event.frame_index,
                 self._config.sender_identity,
             )
 
-    async def _send_finished(
-        self, playback_position: float, interrupted: bool
-    ) -> None:
+    async def _send_finished(self, playback_position: float, interrupted: bool) -> None:
         payload = json.dumps(
             {
                 "playback_position": playback_position,
@@ -4225,8 +4090,7 @@ class _PlaybackScheduleSender:
                     )
                     return
                 log.debug(
-                    "lingospeak playback_finished to %s retrying after "
-                    "attempt %s failed: %s",
+                    "lingospeak playback_finished to %s retrying after attempt %s failed: %s",
                     self._config.sender_identity,
                     attempt + 1,
                     exc,
@@ -4312,13 +4176,9 @@ class _BoundedDataStreamAudioReceiver(DataStreamAudioReceiver):
 
     _playback_schedule_sender = None
 
-    def notify_playback_finished(
-        self, playback_position: float, interrupted: bool
-    ) -> None:
+    def notify_playback_finished(self, playback_position: float, interrupted: bool) -> None:
         sender = self._playback_schedule_sender
-        if sender is not None and sender.enqueue_playback_finished(
-            playback_position, interrupted
-        ):
+        if sender is not None and sender.enqueue_playback_finished(playback_position, interrupted):
             return
         super().notify_playback_finished(
             playback_position=playback_position, interrupted=interrupted
@@ -4352,9 +4212,7 @@ class _BoundedDataStreamAudioReceiver(DataStreamAudioReceiver):
                 bstream = utils.audio.AudioByteStream(
                     sample_rate=sample_rate,
                     num_channels=num_channels,
-                    samples_per_channel=int(
-                        math.ceil(sample_rate * self._frame_size_ms / 1000)
-                    ),
+                    samples_per_channel=int(math.ceil(sample_rate * self._frame_size_ms / 1000)),
                 )
 
                 try:
@@ -4459,8 +4317,7 @@ def _make_runner(
     if (
         schedule_rpc
         and not config.publish_audio
-        and config.sender_identity
-        != getattr(room.local_participant, "identity", None)
+        and config.sender_identity != getattr(room.local_participant, "identity", None)
     ):
         _register_playback_schedule_rpc(room, config, generator, receiver)
     runner = _CodecAvatarRunner(
@@ -4510,9 +4367,7 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
     _playback_scheduled_handlers: dict[
         tuple[rtc.Room, str], Callable[[rtc.RpcInvocationData], str]
     ] = {}
-    _playback_scheduled_dispatchers: dict[
-        rtc.Room, Callable[[rtc.RpcInvocationData], str]
-    ] = {}
+    _playback_scheduled_dispatchers: dict[rtc.Room, Callable[[rtc.RpcInvocationData], str]] = {}
     _schedule_room_disconnect_handler: Callable[[rtc.ConnectionState], None] | None
 
     def __init__(self, *args, **kwargs) -> None:
@@ -4719,16 +4574,14 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
                 self.on_play_at(event)
             except asyncio.CancelledError as exc:
                 log.warning(
-                    "playback scheduled callback cancelled for segment_seq=%s "
-                    "frame_index=%s: %s",
+                    "playback scheduled callback cancelled for segment_seq=%s frame_index=%s: %s",
                     segment_seq,
                     frame_index,
                     exc,
                 )
             except Exception as exc:
                 log.warning(
-                    "playback scheduled callback failed for segment_seq=%s "
-                    "frame_index=%s: %s",
+                    "playback scheduled callback failed for segment_seq=%s frame_index=%s: %s",
                     segment_seq,
                     frame_index,
                     exc,
@@ -4748,18 +4601,13 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
             key = (room, caller_identity)
             if handler is None or cls._playback_scheduled_handlers.get(key) == handler:
                 cls._playback_scheduled_handlers.pop(key, None)
-        if any(
-            registered is room
-            for registered, _identity in cls._playback_scheduled_handlers
-        ):
+        if any(registered is room for registered, _identity in cls._playback_scheduled_handlers):
             return
         if cls._playback_scheduled_dispatchers.pop(room, None) is None:
             return
         if not unregister:
             return
-        unregister_rpc = getattr(
-            room.local_participant, "unregister_rpc_method", None
-        )
+        unregister_rpc = getattr(room.local_participant, "unregister_rpc_method", None)
         if callable(unregister_rpc):
             try:
                 unregister_rpc(RPC_PLAYBACK_SCHEDULED)
@@ -4780,16 +4628,12 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
         if rpc_handlers is None:
             rpc_handlers = getattr(room.local_participant, "rpc_handlers", {})
         dispatcher = cls._playback_scheduled_dispatchers.get(room)
-        if dispatcher is not None and rpc_handlers.get(
-            RPC_PLAYBACK_SCHEDULED
-        ) is dispatcher:
+        if dispatcher is not None and rpc_handlers.get(RPC_PLAYBACK_SCHEDULED) is dispatcher:
             return
         if dispatcher is None:
 
             def _new_dispatcher(data, _room=room):
-                if routed := cls._playback_scheduled_handlers.get(
-                    (_room, data.caller_identity)
-                ):
+                if routed := cls._playback_scheduled_handlers.get((_room, data.caller_identity)):
                     return routed(data)
                 log.warning(
                     "playback scheduled event received from unexpected participant: %s",
@@ -4799,9 +4643,7 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
 
             dispatcher = _new_dispatcher
             cls._playback_scheduled_dispatchers[room] = dispatcher
-        room.local_participant.register_rpc_method(
-            RPC_PLAYBACK_SCHEDULED, dispatcher
-        )
+        room.local_participant.register_rpc_method(RPC_PLAYBACK_SCHEDULED, dispatcher)
 
 
 class LingospeakAvatarSession(_BaseAvatarSession):
@@ -4817,9 +4659,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
     release the runner, the generator, the engine helper and the worker connection.
     """
 
-    def __init__(
-        self, config: LingospeakAvatarConfig | None = None, **config_kwargs: Any
-    ) -> None:
+    def __init__(self, config: LingospeakAvatarConfig | None = None, **config_kwargs: Any) -> None:
         """Takes a ready `LingospeakAvatarConfig`, or builds one from
         keyword arguments when `config` is omitted. Keyword arguments are
         ignored when `config` is given."""
@@ -4929,9 +4769,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
                     handlers.pop(key, None)
             if room is not None and not any(room is seen for seen in rooms):
                 rooms.append(room)
-            disconnect_handler = getattr(
-                output, "_schedule_room_disconnect_handler", None
-            )
+            disconnect_handler = getattr(output, "_schedule_room_disconnect_handler", None)
             output._schedule_room_disconnect_handler = None
             off = getattr(room, "off", None)
             if callable(off) and disconnect_handler is not None:
@@ -5030,9 +4868,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         a listening state is never sent while the avatar is speaking.
         """
         self._user_state = getattr(agent_session, "user_state", "listening") or "listening"
-        self._agent_state = (
-            getattr(agent_session, "agent_state", "initializing") or "initializing"
-        )
+        self._agent_state = getattr(agent_session, "agent_state", "initializing") or "initializing"
 
         def _on_user_state_changed(ev) -> None:
             self._user_state = ev.new_state
@@ -5095,7 +4931,9 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._sender_outputs.add(output)
         return output
 
-    async def push_pcm(self, samples: PcmSamples, sample_rate: int, *, num_channels: int = 1) -> None:
+    async def push_pcm(
+        self, samples: PcmSamples, sample_rate: int, *, num_channels: int = 1
+    ) -> None:
         """Feeds raw PCM to the started avatar. See `LingospeakVideoGenerator.push_pcm`.
 
         Raises `RuntimeError` before `start()`."""
@@ -5155,9 +4993,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
             )
         self._config.validate_hosted_start()
         _validate_lead_ms(self._config.play_at_lead_ms)
-        self._config = _bind_agents_sender(
-            self._config, room.local_participant.identity
-        )
+        self._config = _bind_agents_sender(self._config, room.local_participant.identity)
         worker_room = rtc.Room()
         self._worker_room = worker_room
         generator_task = _start_generator_creation(
@@ -5264,9 +5100,7 @@ class LingospeakAvatarSession(_BaseAvatarSession):
 
 
 class AvatarWorker(
-    rtc.EventEmitter[
-        Literal["playback_started", "playback_finished", "playback_scheduled"]
-    ]
+    rtc.EventEmitter[Literal["playback_started", "playback_finished", "playback_scheduled"]]
 ):
     """A standalone avatar worker participant for one room, no AgentSession required.
 
@@ -5280,9 +5114,7 @@ class AvatarWorker(
     more than once.
     """
 
-    def __init__(
-        self, config: LingospeakAvatarConfig | None = None, **config_kwargs: Any
-    ) -> None:
+    def __init__(self, config: LingospeakAvatarConfig | None = None, **config_kwargs: Any) -> None:
         """Takes a ready `LingospeakAvatarConfig`, or builds one from
         keyword arguments when `config` is omitted. Keyword arguments are
         ignored when `config` is given."""
@@ -5417,7 +5249,9 @@ class AvatarWorker(
 
         asyncio.get_running_loop().create_task(_disconnect())
 
-    async def push_pcm(self, samples: PcmSamples, sample_rate: int, *, num_channels: int = 1) -> None:
+    async def push_pcm(
+        self, samples: PcmSamples, sample_rate: int, *, num_channels: int = 1
+    ) -> None:
         """Feeds raw PCM to the started worker. See `LingospeakVideoGenerator.push_pcm`.
 
         Raises `RuntimeError` before `start()`."""
@@ -5430,9 +5264,7 @@ class AvatarWorker(
 
         Raises `RuntimeError` before `start()`."""
         if self._generator is None:
-            raise RuntimeError(
-                "AvatarWorker is not started: call start() before flush_segment"
-            )
+            raise RuntimeError("AvatarWorker is not started: call start() before flush_segment")
         await self._generator.flush_segment()
 
     def clear(self) -> int:

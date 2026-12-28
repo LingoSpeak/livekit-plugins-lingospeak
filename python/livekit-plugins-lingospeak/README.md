@@ -12,7 +12,7 @@ Install from PyPI, with `livekit-api` for minting room tokens on your server:
 pip install livekit-plugins-lingospeak livekit-api
 ```
 
-Requires Python 3.11 or later, and a LiveKit Agents version in the
+Requires Python 3.11 to 3.14, and a LiveKit Agents version in the
 supported range (`livekit-agents` 1.9.2 or later, below version 2; the
 `livekit` package 1.2.1 or later, below version 2). pip installs
 compatible versions with the plugin, or keeps the versions your own
@@ -23,12 +23,18 @@ config; this package never downloads or embeds it.
 ### Companion renderer program
 
 This package does not include the program that renders the avatar.
-Install it separately for your platform (see
-<https://docs.lingospeak.ai/platforms/livekit> for the current download),
-verify it as directed there, and point the plugin at it with
+Install it separately for your platform: download the current release
+from this repository's
+[releases page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases)
+(macOS universal and Linux x86_64 tarballs, with SHA256SUMS), verify it
+against the sums, and point the plugin at it with
 `LingospeakAvatarConfig(helper_binary=...)`, the
 `LINGOSPEAK_HELPER_BIN` environment variable, or by putting the program on
 `PATH`.
+
+The renderer program is tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and
+newer) and on Macs with Apple silicon. On Intel Macs it is built but not
+tested. Linux ARM and Windows are not supported.
 
 ## Quickstart
 
@@ -37,7 +43,7 @@ participant and publishes lip-synced video and voice. Your STT, LLM, TTS and
 turn detection stay yours. The same quickstart is at
 <https://docs.lingospeak.ai/platforms/livekit>.
 
-Before you start: Python 3.11 or later, a LiveKit server or project, the
+Before you start: Python 3.11 to 3.14, a LiveKit server or project, the
 companion renderer program and an avatar package from the Install section
 above, and your own voice providers.
 
@@ -187,6 +193,7 @@ reporting stops when the session closes.
 import asyncio
 from livekit.plugins.lingospeak import AvatarWorker, LingospeakAvatarConfig
 
+
 async def main() -> None:
     worker = AvatarWorker(
         LingospeakAvatarConfig(
@@ -199,6 +206,7 @@ async def main() -> None:
         await worker.wait_closed()
     finally:
         await worker.aclose()
+
 
 asyncio.run(main())
 ```

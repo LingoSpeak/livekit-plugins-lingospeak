@@ -18,11 +18,7 @@ import {
   AUDIO_STREAM_NUM_CHANNELS_ATTRIBUTE,
   AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE,
 } from "../src/constants.js";
-import {
-  chunkToFrames,
-  pcmToInt16Interleaved,
-  validateSampleRate,
-} from "../src/pcm.js";
+import { chunkToFrames, pcmToInt16Interleaved, validateSampleRate } from "../src/pcm.js";
 import {
   FakeRoom,
   concatChunks,
@@ -62,7 +58,9 @@ function wireBytes(segment: ReceivedSegment): Uint8Array {
 
 function wireInt16(segment: ReceivedSegment): Int16Array {
   const bytes = wireBytes(segment);
-  return new Int16Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  return new Int16Array(
+    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  );
 }
 
 function expectedFloatToInt16(values: ArrayLike<number>): Int16Array {
@@ -77,7 +75,13 @@ function expectedFloatToInt16(values: ArrayLike<number>): Int16Array {
     const floor = Math.floor(scaled);
     const fraction = scaled - floor;
     const rounded =
-      fraction < 0.5 ? floor : fraction > 0.5 ? floor + 1 : floor % 2 === 0 ? floor : floor + 1;
+      fraction < 0.5
+        ? floor
+        : fraction > 0.5
+          ? floor + 1
+          : floor % 2 === 0
+            ? floor
+            : floor + 1;
     out[i] = Math.max(-32768, Math.min(32767, rounded));
   }
   return out;
@@ -95,10 +99,7 @@ async function makeStarted(options: LingospeakAvatarSessionOptions = {}) {
   const room = new FakeRoom("lingospeak-avatar");
   const agent = new FakeAgentSession();
   const session = new LingospeakAvatarSession(options);
-  await session.start(
-    agent as unknown as AgentSession,
-    room as unknown as Room,
-  );
+  await session.start(agent as unknown as AgentSession, room as unknown as Room);
   return { room, session };
 }
 
@@ -116,7 +117,9 @@ describe("wire attribute constants", () => {
 describe("pushPcm conversion units (src/pcm.ts)", () => {
   it("converts non-finite, out-of-range and in-range floats per the rounding rule", () => {
     expect(
-      pcmToInt16Interleaved(new Float32Array([Number.NaN, Infinity, -Infinity, 2.0, 0.5])),
+      pcmToInt16Interleaved(
+        new Float32Array([Number.NaN, Infinity, -Infinity, 2.0, 0.5]),
+      ),
     ).toEqual(new Int16Array([0, 0, 0, 32767, 16384]));
   });
 
@@ -246,7 +249,7 @@ describe("pushPcm wire segments", () => {
   it("stereo splits at every sample offset 0..7 match the whole push", async () => {
     const whole = new Float32Array(16);
     for (let i = 0; i < whole.length; i += 1) {
-      whole[i] = ((i * 29) % 200 - 100) / 200;
+      whole[i] = (((i * 29) % 200) - 100) / 200;
     }
     const expected = int16Bytes(pcmToInt16Interleaved(whole, 2));
 
@@ -303,15 +306,15 @@ describe("pushPcm validation and segment guards", () => {
     for (const rate of [0, 16000.5, Number.NaN, 999999999]) {
       await expect(session.pushPcm(valid, rate)).rejects.toThrow(/sampleRate/);
     }
-    await expect(
-      session.pushPcm(valid, "16000" as unknown as number),
-    ).rejects.toThrow(/sampleRate/);
-    await expect(
-      session.pushPcm("pcm" as unknown as Uint8Array, 16000),
-    ).rejects.toThrow(TypeError);
-    await expect(
-      session.pushPcm("pcm" as unknown as Uint8Array, 16000),
-    ).rejects.toThrow(/pushPcm samples/);
+    await expect(session.pushPcm(valid, "16000" as unknown as number)).rejects.toThrow(
+      /sampleRate/,
+    );
+    await expect(session.pushPcm("pcm" as unknown as Uint8Array, 16000)).rejects.toThrow(
+      TypeError,
+    );
+    await expect(session.pushPcm("pcm" as unknown as Uint8Array, 16000)).rejects.toThrow(
+      /pushPcm samples/,
+    );
     await expect(session.pushPcm(valid, 16000, { numChannels: 0 })).rejects.toThrow(
       /numChannels/,
     );
@@ -329,18 +332,18 @@ describe("pushPcm validation and segment guards", () => {
     const { room, session } = await makeStarted();
     await session.pushPcm(int16Tone(1600), 16000);
     const before = wireBytes({
-      ...(room.receiver.openWriter!.segment),
+      ...room.receiver.openWriter!.segment,
       chunks: room.receiver.openWriter!.chunks,
     });
 
     const rejection = session.pushPcm(int16Tone(4410), 44100);
     await expect(rejection).rejects.toThrow(/must stay constant within a segment/);
-    await expect(
-      session.pushPcm(int16Tone(4410), 44100),
-    ).rejects.toThrow(/flushSegment\(\)/);
-    expect(
-      concatChunks(room.receiver.openWriter!.chunks),
-    ).toEqual(concatChunks([before]));
+    await expect(session.pushPcm(int16Tone(4410), 44100)).rejects.toThrow(
+      /flushSegment\(\)/,
+    );
+    expect(concatChunks(room.receiver.openWriter!.chunks)).toEqual(
+      concatChunks([before]),
+    );
 
     await session.flushSegment();
     await session.pushPcm(int16Tone(4410), 44100);
@@ -401,7 +404,9 @@ describe("pushPcm validation and segment guards", () => {
     await expect(session.pushPcm(int16Tone(160), 16000)).rejects.toThrow(
       /call start\(\) before pushPcm/,
     );
-    expect(() => new LingospeakAvatarSession({ sampleRate: 24000.5 })).toThrow(/sampleRate/);
+    expect(() => new LingospeakAvatarSession({ sampleRate: 24000.5 })).toThrow(
+      /sampleRate/,
+    );
     expect(() => new LingospeakAvatarSession({ sampleRate: 0 })).toThrow(/sampleRate/);
   });
 });
@@ -764,9 +769,7 @@ describe("sample container types (G4)", () => {
     for (const samples of [new DataView(new ArrayBuffer(4)), new ArrayBuffer(4)]) {
       await expect(
         session.pushPcm(samples as unknown as Int16Array, 16000),
-      ).rejects.toThrow(
-        /Int16Array, Float32Array, Float64Array or Uint8Array/,
-      );
+      ).rejects.toThrow(/Int16Array, Float32Array, Float64Array or Uint8Array/);
     }
     await nextTick();
     expect(room.receiver.segments).toHaveLength(0);
@@ -801,10 +804,7 @@ describe("preset sender identity (G5)", () => {
       senderIdentity: "agent-under-test",
     });
     expect(() => session.createAudioOutput(room as unknown as Room)).not.toThrow();
-    await session.start(
-      agent as unknown as AgentSession,
-      room as unknown as Room,
-    );
+    await session.start(agent as unknown as AgentSession, room as unknown as Room);
     local.identity = "someone-else";
     await expect(session.pushPcm(int16Tone(160), 16000)).rejects.toThrow(
       /does not match the room local participant identity/,
@@ -858,8 +858,7 @@ describe("segment cap (G5)", () => {
   it("counts pushPcm and captureFrame toward one mixed-segment cap", async () => {
     const { room, session } = await makeStarted({ maxSegmentSeconds: 0.05 });
     await session.pushPcm(int16Tone(40), 1000);
-    await session
-      .audioOutput!.captureFrame(new AudioFrame(int16Tone(20), 1000, 1, 20));
+    await session.audioOutput!.captureFrame(new AudioFrame(int16Tone(20), 1000, 1, 20));
     await session.pushPcm(int16Tone(10), 1000);
     await session.flushSegment();
     await nextTick();
@@ -883,9 +882,9 @@ describe("segment cap (G5)", () => {
     expect(() => new LingospeakAvatarSession({ maxSegmentSeconds: -1 })).toThrow(
       RangeError,
     );
-    expect(
-      () => new LingospeakAvatarSession({ maxSegmentSeconds: Number.NaN }),
-    ).toThrow(RangeError);
+    expect(() => new LingospeakAvatarSession({ maxSegmentSeconds: Number.NaN })).toThrow(
+      RangeError,
+    );
   });
 });
 

@@ -31,10 +31,7 @@ def test_unset_defaults_match_standing_behaviour():
     encoding = _video_encoding_from_env(25.0)
     assert encoding.max_bitrate == 2_500_000
     assert encoding.max_framerate == 25.0
-    assert (
-        _video_degradation_preference_from_env()
-        is rtc.DegradationPreference.MAINTAIN_RESOLUTION
-    )
+    assert _video_degradation_preference_from_env() is rtc.DegradationPreference.MAINTAIN_RESOLUTION
 
 
 def test_unset_framerate_falls_back_to_30():
@@ -103,7 +100,5 @@ def test_preference_names(monkeypatch, raw, expected):
 
 def test_preference_unknown_raises(monkeypatch):
     monkeypatch.setenv(PREFERENCE_VAR, "quality-first")
-    with pytest.raises(
-        ValueError, match="LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE"
-    ):
+    with pytest.raises(ValueError, match="LINGOSPEAK_AVATAR_VIDEO_DEGRADATION_PREFERENCE"):
         _video_degradation_preference_from_env()

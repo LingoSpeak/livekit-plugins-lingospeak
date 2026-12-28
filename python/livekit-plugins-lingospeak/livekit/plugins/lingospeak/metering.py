@@ -91,6 +91,7 @@ def retry_backoff_delay_s(consecutive_failures: int, jitter_factor: float) -> fl
 
 class StopReason(str, Enum):
     """Why hosted metering stopped (or was asked to stop)."""
+
     EXPIRED = "expired"
     REVOKED = "revoked"
     STALE_FENCE = "stale_fence"
@@ -377,7 +378,9 @@ async def _maybe_await(value: object) -> object:
 class LeaseRejected(Exception):
     """Raised when the service refuses a lease renewal with a stop status."""
 
-    def __init__(self, reason: StopReason | str = StopReason.STOPPED, message: str | None = None) -> None:
+    def __init__(
+        self, reason: StopReason | str = StopReason.STOPPED, message: str | None = None
+    ) -> None:
         """`reason` (a `StopReason` or a string form) is coerced to a
         `StopReason` and kept on `.reason`; `message` defaults to the
         reason's value."""
@@ -477,7 +480,9 @@ class LeaseGuard:
         expires_at_unix_ms = getattr(lease, "expires_at_unix_ms", None)
         if expires_at_unix_ms is not None:
             try:
-                candidates.append(float(receipt_mono) + (float(expires_at_unix_ms) / 1000.0 - float(self.wall())))
+                candidates.append(
+                    float(receipt_mono) + (float(expires_at_unix_ms) / 1000.0 - float(self.wall()))
+                )
             except (TypeError, ValueError):
                 pass
         if candidates:
@@ -589,10 +594,10 @@ class LeaseGuard:
         elif current_expires is None and new_expires is None:
             if new_fence <= current_fence:
                 return False
-        if not getattr(new_lease, "correlation_id", "") and getattr(self.lease, "correlation_id", ""):
-            new_lease = dataclasses.replace(
-                new_lease, correlation_id=self.lease.correlation_id
-            )
+        if not getattr(new_lease, "correlation_id", "") and getattr(
+            self.lease, "correlation_id", ""
+        ):
+            new_lease = dataclasses.replace(new_lease, correlation_id=self.lease.correlation_id)
         receipt_mono = self.clock()
         self.lease = new_lease
         self._deadline = self._compute_deadline(new_lease, receipt_mono)
@@ -936,7 +941,9 @@ class HttpServiceReporter:
         return "v1=" + hmac.new(self._report_key, body, hashlib.sha256).hexdigest()
 
     @staticmethod
-    def _urllib_transport(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, bytes]:
+    def _urllib_transport(
+        method: str, url: str, headers: dict, body: bytes, timeout: float
+    ) -> tuple[int, bytes]:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             opener = urllib.request.build_opener(_StripAuthorizationOnRedirectHandler())
@@ -971,7 +978,13 @@ class HttpServiceReporter:
         if parsed is None:
             return None
         data = _payload_fields(parsed)
-        budget_keys = ("expires_at_unix_ms", "expires_at_ms", "expires_at", "stop_after_ms", "fence")
+        budget_keys = (
+            "expires_at_unix_ms",
+            "expires_at_ms",
+            "expires_at",
+            "stop_after_ms",
+            "fence",
+        )
         if not any(key in data for key in budget_keys):
             return None
         if "epoch" in data and data["epoch"] != interval.epoch:
@@ -1001,7 +1014,9 @@ class HttpServiceReporter:
         if status is None or status == 429 or status >= 500:
             return None, status
         if 200 <= status < 300:
-            return ReportOutcome(status="ack", lease=self._lease_from_interval_ack(interval, response_body)), status
+            return ReportOutcome(
+                status="ack", lease=self._lease_from_interval_ack(interval, response_body)
+            ), status
         if status == 409:
             reason = _stop_reason_from_body(response_body)
         elif status == 402:
@@ -1027,7 +1042,9 @@ class HttpServiceReporter:
         last_status: int | None = None
         for attempt in range(attempts):
             try:
-                body = json.dumps(interval.envelope(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+                body = json.dumps(
+                    interval.envelope(), sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
                 headers = {
                     "Authorization": f"Bearer {self._token}",
                     "Content-Type": "application/json",
@@ -1135,9 +1152,7 @@ class HttpServiceReporter:
             separators=(",", ":"),
         ).encode("utf-8")
         payload_hash = hashlib.sha256(body).hexdigest()
-        idempotency_key = (
-            f"hosted-renew:{lease.lease_id}:{lease.epoch}:{lease.fence}:{expected}"
-        )
+        idempotency_key = f"hosted-renew:{lease.lease_id}:{lease.epoch}:{lease.fence}:{expected}"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1449,9 +1464,7 @@ class IntervalAccumulator:
         served_ms = int(round(self._served_s * 1000))
         speaking_ms = min(int(round(self._speaking_s * 1000)), served_ms)
         try:
-            elapsed_ms = max(
-                0, int(round((float(self.clock()) - self._started_mono) * 1000))
-            )
+            elapsed_ms = max(0, int(round((float(self.clock()) - self._started_mono) * 1000)))
             allowance_ms = elapsed_ms + 2000 - self._reported_speaking_ms
             speaking_ms = min(speaking_ms, max(0, allowance_ms))
         except Exception:
@@ -1783,10 +1796,16 @@ class MeteringSession:
                                 interval.seq,
                             )
                             drain_outcome = None
-                        if drain_outcome is not None and getattr(drain_outcome, "status", None) == "stop":
+                        if (
+                            drain_outcome is not None
+                            and getattr(drain_outcome, "status", None) == "stop"
+                        ):
                             self._handle_stop(_to_stop_reason(getattr(drain_outcome, "reason", "")))
                             break
-                        if drain_outcome is not None and getattr(drain_outcome, "status", None) == "ack":
+                        if (
+                            drain_outcome is not None
+                            and getattr(drain_outcome, "status", None) == "ack"
+                        ):
                             self._reset_report_failures()
             finally:
                 queue.task_done()
@@ -1804,8 +1823,7 @@ class MeteringSession:
         except (TypeError, ValueError):
             parameters = {}
         has_var_keyword = any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters.values()
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         )
 
         def wants(name: str) -> bool:
@@ -1844,7 +1862,9 @@ class MeteringSession:
                             except Exception:
                                 log.warning(
                                     "hosted lease renew failed lease_id=%s",
-                                    self.guard.lease.lease_id if self.guard.lease is not None else "",
+                                    self.guard.lease.lease_id
+                                    if self.guard.lease is not None
+                                    else "",
                                 )
                                 new_lease = None
                             if new_lease is not None:
@@ -1896,7 +1916,9 @@ class MeteringSession:
                 if drain_outcome is not None:
                     status_label = str(getattr(drain_outcome, "status", "") or "outcome")
                     reason_label = getattr(drain_outcome, "reason", "")
-                    outcome_label = f"{status_label}:{reason_label}" if reason_label else status_label
+                    outcome_label = (
+                        f"{status_label}:{reason_label}" if reason_label else status_label
+                    )
                 if drain_outcome is not None and getattr(drain_outcome, "status", None) == "stop":
                     self.guard.stop(_to_stop_reason(getattr(drain_outcome, "reason", "")))
             await asyncio.sleep(0.05)
@@ -1910,11 +1932,7 @@ class MeteringSession:
                 abandoned,
                 outcome_label,
             )
-        tasks = [
-            task
-            for task in (self._reporter_task, self._watchdog_task)
-            if task is not None
-        ]
+        tasks = [task for task in (self._reporter_task, self._watchdog_task) if task is not None]
         for task in tasks:
             if not task.done():
                 task.cancel()

@@ -147,9 +147,7 @@ describe("Node transition stalls (Python #128 parity)", () => {
     expect(names.join(" ")).not.toMatch(/generator|video/i);
     const session = new LingospeakAvatarSession();
     expect(Symbol.asyncIterator in session).toBe(false);
-    expect(
-      (session as unknown as Record<string, unknown>)["generate"],
-    ).toBeUndefined();
+    expect((session as unknown as Record<string, unknown>)["generate"]).toBeUndefined();
   });
 
   it(

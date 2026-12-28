@@ -44,7 +44,11 @@ ALL_CRED_NAMES = tuple(DEV_CREDS) + PROD_CRED_NAMES
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in ALL_CRED_NAMES + ("LINGOSPEAK_ENV_MODE", "LINGOSPEAK_AVATAR_PACKAGE", "LIVEKIT_URL"):
+    for name in ALL_CRED_NAMES + (
+        "LINGOSPEAK_ENV_MODE",
+        "LINGOSPEAK_AVATAR_PACKAGE",
+        "LIVEKIT_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -140,7 +144,10 @@ def test_is_isolated_url_dev_requires_wss():
 
 def test_derived_https_url_rebuilds_from_validated_host():
     assert live._derived_https_url("ws://127.0.0.1:7880") == "http://127.0.0.1:7880"
-    assert live._derived_https_url("wss://rtc-dev.lingospeak.ai:7881") == "https://rtc-dev.lingospeak.ai:7881"
+    assert (
+        live._derived_https_url("wss://rtc-dev.lingospeak.ai:7881")
+        == "https://rtc-dev.lingospeak.ai:7881"
+    )
     assert live._derived_https_url("ws://[::1]:7880") == "http://[::1]:7880"
 
 

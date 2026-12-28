@@ -312,7 +312,9 @@ def exempt_hit_for_dotted(dotted: str, importing_file: Path) -> str | None:
     return None
 
 
-def exempt_hit_for_relative(path: Path, level: int, module: str | None, aliases: list[str]) -> str | None:
+def exempt_hit_for_relative(
+    path: Path, level: int, module: str | None, aliases: list[str]
+) -> str | None:
     start = path.parent
     escapes = False
     for _ in range(level - 1):
@@ -520,7 +522,12 @@ def test_node_package_declares_no_provider_dependencies() -> None:
     for rel in package_jsons:
         manifest = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
         names: list[str] = []
-        for field in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+        for field in (
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ):
             names.extend(manifest.get(field, {}).keys())
         name_count += len(names)
         violations.extend(
@@ -539,7 +546,13 @@ def test_manifest_discovery_is_complete() -> None:
 
 
 def test_provider_lists_are_pinned() -> None:
-    assert {"anthropic", "groq", "mistralai", "cohere", "speechmatics"} <= FORBIDDEN_PYTHON_TOP_LEVELS
+    assert {
+        "anthropic",
+        "groq",
+        "mistralai",
+        "cohere",
+        "speechmatics",
+    } <= FORBIDDEN_PYTHON_TOP_LEVELS
     assert {"anthropic", "groq", "mistralai", "cohere", "speechmatics"} <= FORBIDDEN_PYPI_NAMES
     assert {"onnxruntime-silicon", "onnxruntime-gpu"} <= FORBIDDEN_PYPI_NAMES
     assert {"groq-sdk", "cohere-ai"} <= FORBIDDEN_NODE_PACKAGES
@@ -571,7 +584,9 @@ def test_exempt_paths_are_explicit() -> None:
         assert (REPO_ROOT / rel).is_dir(), f"exempt path no longer exists: {rel}"
     for path in python_product_files() + node_product_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
-        assert not any(rel == exempt or rel.startswith(exempt + "/") for exempt in EXEMPT_PATHS), rel
+        assert not any(rel == exempt or rel.startswith(exempt + "/") for exempt in EXEMPT_PATHS), (
+            rel
+        )
 
 
 def test_python_module_classifier_flags_providers() -> None:

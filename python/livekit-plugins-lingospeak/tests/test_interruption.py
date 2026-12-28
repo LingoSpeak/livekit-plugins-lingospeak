@@ -61,7 +61,8 @@ def test_normal_segment_events_and_position() -> None:
             kinds = [kind for kind, _ in log]
             started_at = kinds.index("started")
             first_audio_at = next(
-                i for i, (kind, item) in enumerate(log)
+                i
+                for i, (kind, item) in enumerate(log)
                 if kind == "item" and isinstance(item, rtc.AudioFrame)
             )
             assert started_at < first_audio_at
@@ -556,8 +557,7 @@ def test_background_poke_failures_surface_as_fatal_engine_errors() -> None:
                     [
                         item
                         for item in items
-                        if isinstance(item, rtc.VideoFrame)
-                        and bytes(item.data)[0] != 255
+                        if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255
                     ]
                 )
 
@@ -628,11 +628,7 @@ def _run_helper_death(seconds: tuple[float, ...], *, arm_after: int, batch: int 
         async def collect() -> None:
             async for item in gen:
                 items.append(item)
-                if (
-                    isinstance(item, rtc.VideoFrame)
-                    and bytes(item.data)[0] != 255
-                    and arm_after
-                ):
+                if isinstance(item, rtc.VideoFrame) and bytes(item.data)[0] != 255 and arm_after:
                     speech.append(item)
                     fake.armed = len(speech) >= arm_after
 
@@ -752,11 +748,7 @@ def test_abandoned_agen_close_does_not_cancel_an_inflight_topup_poke() -> None:
         def pump_frames(self, presented=None):  # type: ignore[override]
             self.calls += 1
             frames = super().pump_frames(presented)
-            if (
-                self.hold_from_call is not None
-                and self.calls >= self.hold_from_call
-                and frames
-            ):
+            if self.hold_from_call is not None and self.calls >= self.hold_from_call and frames:
                 self.entered.set()
                 self.release.wait(timeout=10)
             return frames

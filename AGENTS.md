@@ -16,15 +16,17 @@ See [README.md](README.md) for the product description.
 
 ## Checks (run locally)
 
-Before pushing or merging, run the Python unit suite and the Node
-checks in README.md "Checks (run locally)" and RELEASE.md (Python
-3.12 + uv; Node >= 22 + npm). The compat workflow additionally checks
-resolution against the newest published framework releases; it does
-not replace the local checks.
+Before pushing or merging, run `bash scripts/check.sh` (both Python
+packages, Python 3.12 + uv) and the Node checks in CONTRIBUTING.md
+(`npm ci`, Node >= 22). The compat workflow additionally runs the
+portable checks against the newest published framework releases; it
+publishes nothing. `scripts/sync_version.py` derives the
+Pipecat and Node versions; never edit them by hand.
 
 ## Offline quality gate (avatar-path PRs)
 
-Every PR touching the avatar path must attach a passing
-`lingospeak-eval gate offline --repo plugins --repo-root . --candidate-ref HEAD --baseline-ref origin/main`
-verdict. Reviewers: do not approve an avatar-path PR without it, and
-never accept a loosened band as a fix.
+Maintainers additionally run an offline quality gate in their own
+environment (corpus and tooling are not in this repository) for PRs
+touching the avatar path, and attach its verdict to the PR. External
+contributions run the portable checks above; reviewers do not accept a
+loosened band as a fix.

@@ -2,3 +2,5 @@ pytest==9.2.0
 pyright==1.1.414
 build==1.6.1
 twine==7.0.0
+coverage==7.18.0
+ruff==0.17.8

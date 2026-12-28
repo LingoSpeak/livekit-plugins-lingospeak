@@ -1,26 +1,28 @@
 # Contributing
 
 Thanks for considering a contribution to the LingoSpeak LiveKit plugins.
-This repository holds two packages on one shared version: the Python
-package in `python/livekit-plugins-lingospeak` and the Node package in
-`nodejs/livekit-plugins-lingospeak`. Use matching versions of the two
+This repository holds three packages on one shared version: the Python
+packages in `python/livekit-plugins-lingospeak` and
+`python/pipecat-lingospeak`, and the Node package in
+`nodejs/livekit-plugins-lingospeak`. Use matching versions of the
 packages.
 
 ## Setup
 
 Python (3.12 for the checks below; the packages themselves support
-Python 3.11 or later):
+Python 3.11 to 3.14):
 
 ```sh
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints-dev.txt -r python/livekit-plugins-lingospeak/requirements-dev.txt
 uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
+uv pip install --python .venv/bin/python "pipecat-ai==1.19.0" -e python/pipecat-lingospeak -r python/pipecat-lingospeak/requirements-dev.txt
 ```
 
 Node 22 or later, in `nodejs/livekit-plugins-lingospeak/`:
 
 ```sh
-npm install
+npm ci
 ```
 
 ## Checks
@@ -32,15 +34,20 @@ cases that need those skip cleanly when their environment is unset.
 ```sh
 # Python (from the repository root)
 python3 scripts/sync_version.py --check
+python3 scripts/check_metadata.py
 .venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
-.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
+.venv/bin/pyright --pythonpath .venv/bin/python -p python/pipecat-lingospeak
+.venv/bin/python -m pytest --import-mode=importlib python/livekit-plugins-lingospeak/tests python/pipecat-lingospeak/tests
+.venv/bin/python scripts/check_wheel_import.py   # builds both wheels and imports them
 
-# or both Python steps together:
-# scripts/check.sh
+# or all the Python steps together:
+# bash scripts/check.sh
 
 # Node (in nodejs/livekit-plugins-lingospeak/)
 npm run typecheck
-npm test
+npm run lint
+npm run format:check
+npm test                 # or: npm run coverage
 npm run build
 npm pack --dry-run
 ```

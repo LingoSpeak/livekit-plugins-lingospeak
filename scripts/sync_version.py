@@ -1,14 +1,14 @@
-"""Single version source for the Python and Node packages.
+"""Single version source for the LiveKit, Pipecat and Node packages.
 
 ``python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py``
 is the only hand-edited version literal. Hatch reads it for the Python
 build (``pyproject.toml`` declares ``dynamic = ["version"]``). This script
-derives the Node surfaces from it:
+derives every other version surface from it:
 
-    python3 scripts/sync_version.py           # sync Node files from version.py
+    python3 scripts/sync_version.py           # sync from version.py
     python3 scripts/sync_version.py --check   # fail if any surface differs
 
-Node surfaces synced: ``package.json`` ``version`` and the root package
+Surfaces synced: ``lingospeak_pipecat/version.py``, the Node ``package.json`` ``version`` and the root package
 versions in ``package-lock.json`` (top-level and ``packages[""]``).
 Replacements are surgical, so file formatting outside the version strings
 is preserved byte for byte.
@@ -24,10 +24,8 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VERSION_PY = (
-    REPO_ROOT
-    / "python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py"
-)
+VERSION_PY = REPO_ROOT / "python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py"
+PIPECAT_VERSION_PY = REPO_ROOT / "python/pipecat-lingospeak/lingospeak_pipecat/version.py"
 NODE_DIR = REPO_ROOT / "nodejs/livekit-plugins-lingospeak"
 PACKAGE_JSON = NODE_DIR / "package.json"
 PACKAGE_LOCK = NODE_DIR / "package-lock.json"
@@ -35,18 +33,20 @@ PACKAGE_NAME = "@lingospeak/livekit-plugin-lingospeak"
 SEMVER_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 
 
-def source_version() -> str:
-    """Return the bare ``MAJOR.MINOR.PATCH`` literal from version.py."""
-    tree = ast.parse(VERSION_PY.read_text(encoding="utf-8"), filename=str(VERSION_PY))
+def _literal_version(path: Path) -> str:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
         if any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets):
             if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                version = node.value.value
-                break
-    else:
-        raise ValueError(f"no __version__ assignment in {VERSION_PY}")
+                return node.value.value
+    raise ValueError(f"no __version__ assignment in {path}")
+
+
+def source_version() -> str:
+    """Return the bare ``MAJOR.MINOR.PATCH`` literal from version.py."""
+    version = _literal_version(VERSION_PY)
     if not SEMVER_RE.fullmatch(version):
         raise ValueError(f"__version__ is not bare MAJOR.MINOR.PATCH: {version!r}")
     return version
@@ -60,16 +60,22 @@ def node_versions() -> dict[str, str]:
     return {
         "nodejs/livekit-plugins-lingospeak/package.json": manifest["version"],
         "nodejs/livekit-plugins-lingospeak/package-lock.json (top-level)": lock["version"],
-        "nodejs/livekit-plugins-lingospeak/package-lock.json (packages[\"\"])": lock["packages"][
-            ""
-        ]["version"],
+        'nodejs/livekit-plugins-lingospeak/package-lock.json (packages[""])': lock["packages"][""][
+            "version"
+        ],
     }
 
 
 def mismatches(version: str) -> list[str]:
+    found_versions = {
+        "python/pipecat-lingospeak/lingospeak_pipecat/version.py": _literal_version(
+            PIPECAT_VERSION_PY
+        ),
+        **node_versions(),
+    }
     return [
         f"{label}: {found} != version.py {version}"
-        for label, found in node_versions().items()
+        for label, found in found_versions.items()
         if found != version
     ]
 
@@ -82,6 +88,13 @@ def _replace_once(text: str, pattern: str, version: str, label: str) -> str:
 
 
 def sync(version: str) -> None:
+    """Write ``version`` to every derived surface, or nothing if any one fails."""
+    pipecat_text = _replace_once(
+        PIPECAT_VERSION_PY.read_text(encoding="utf-8"),
+        r'(?m)(^__version__\s*=\s*")([^"]+)(")',
+        version,
+        str(PIPECAT_VERSION_PY),
+    )
     manifest_text = _replace_once(
         PACKAGE_JSON.read_text(encoding="utf-8"),
         r'("version"\s*:\s*")([^"]+)(")',
@@ -94,10 +107,13 @@ def sync(version: str) -> None:
     )
     lock_text = _replace_once(
         lock_text,
-        r'(\n    "": \{\n      "name": "' + re.escape(PACKAGE_NAME) + r'",\n      "version"\s*:\s*")([^"]+)(")',
+        r'(\n    "": \{\n      "name": "'
+        + re.escape(PACKAGE_NAME)
+        + r'",\n      "version"\s*:\s*")([^"]+)(")',
         version,
         str(PACKAGE_LOCK),
     )
+    PIPECAT_VERSION_PY.write_text(pipecat_text, encoding="utf-8")
     PACKAGE_JSON.write_text(manifest_text, encoding="utf-8")
     PACKAGE_LOCK.write_text(lock_text, encoding="utf-8")
 
@@ -107,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="exit 1 if any Node version differs from version.py, without writing",
+        help="exit 1 if any version differs from version.py, without writing",
     )
     args = parser.parse_args(argv)
     version = source_version()
@@ -117,11 +133,11 @@ def main(argv: list[str] | None = None) -> int:
             for line in found:
                 print(line, file=sys.stderr)
             print(
-                f"run python3 scripts/sync_version.py to sync Node from version.py {version}",
+                f"run python3 scripts/sync_version.py to sync from version.py {version}",
                 file=sys.stderr,
             )
             return 1
-        print(f"version {version} agrees across version.py, package.json and package-lock.json")
+        print(f"version {version} agrees across all three packages")
         return 0
     sync(version)
     remaining = mismatches(version)
@@ -129,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         for line in remaining:
             print(line, file=sys.stderr)
         return 1
-    print(f"synced Node package.json and package-lock.json to version.py {version}")
+    print(f"synced Pipecat and Node versions to version.py {version}")
     return 0
 
 

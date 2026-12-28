@@ -63,8 +63,12 @@ class FakeRoom:
         self.local_participant = FakeLocalParticipant(AVATAR)
         active = rtc.ParticipantState.PARTICIPANT_STATE_ACTIVE
         self.remote_participants = {
-            OTHER: SimpleNamespace(identity=OTHER, state=active, kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT),
-            BOUND: SimpleNamespace(identity=BOUND, state=active, kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT),
+            OTHER: SimpleNamespace(
+                identity=OTHER, state=active, kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+            ),
+            BOUND: SimpleNamespace(
+                identity=BOUND, state=active, kind=rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+            ),
         }
 
     def isconnected(self) -> bool:
@@ -133,7 +137,9 @@ def pcm_chunks(rate: int, seconds: float, chunk_seconds: float = 0.1) -> list[by
     return chunks
 
 
-def stream_reader(rate: int, seconds: float, *, attributes: dict[str, str] | None = None) -> FakeReader:
+def stream_reader(
+    rate: int, seconds: float, *, attributes: dict[str, str] | None = None
+) -> FakeReader:
     attrs = (
         attributes
         if attributes is not None
@@ -372,9 +378,7 @@ def test_session_start_rejects_a_preset_sender_that_is_not_the_caller(monkeypatc
 
 def test_runner_aclose_without_start_completes_cleanly() -> None:
     async def scenario() -> None:
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", sender_identity=BOUND
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", sender_identity=BOUND)
         runner, receiver, gen = _make_runner(FakeRoom(), config, engine=FakeEngine())
         try:
             await runner.aclose()

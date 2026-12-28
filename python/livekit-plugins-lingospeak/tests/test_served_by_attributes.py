@@ -15,7 +15,6 @@ import asyncio
 import hashlib
 import types
 
-import pytest
 from livekit import rtc
 
 from livekit.plugins.lingospeak import (
@@ -43,9 +42,7 @@ def _config(tmp_path, monkeypatch, *, helper: bool = True) -> LingospeakAvatarCo
     )
 
 
-def test_attributes_carry_version_helper_digest_and_image_digest(
-    tmp_path, monkeypatch
-) -> None:
+def test_attributes_carry_version_helper_digest_and_image_digest(tmp_path, monkeypatch) -> None:
     config = _config(tmp_path, monkeypatch)
     image_digest = "sha256:" + "d" * 64
     monkeypatch.setenv(IMAGE_DIGEST_ENV_VAR, image_digest)
@@ -59,9 +56,7 @@ def test_attributes_carry_version_helper_digest_and_image_digest(
     }
 
 
-def test_attributes_omit_image_digest_when_env_unset_or_blank(
-    tmp_path, monkeypatch
-) -> None:
+def test_attributes_omit_image_digest_when_env_unset_or_blank(tmp_path, monkeypatch) -> None:
     config = _config(tmp_path, monkeypatch)
 
     monkeypatch.delenv(IMAGE_DIGEST_ENV_VAR, raising=False)
@@ -71,9 +66,7 @@ def test_attributes_omit_image_digest_when_env_unset_or_blank(
     assert "image_digest" not in avatar_module._served_by_attributes(config)
 
 
-def test_attributes_omit_helper_digest_when_helper_unresolvable(
-    tmp_path, monkeypatch
-) -> None:
+def test_attributes_omit_helper_digest_when_helper_unresolvable(tmp_path, monkeypatch) -> None:
     missing = _config(tmp_path, monkeypatch, helper=False)
     missing.helper_binary = tmp_path / "no-such-helper"
     assert "helper_sha256" not in avatar_module._served_by_attributes(missing)
@@ -151,9 +144,7 @@ def test_worker_start_publishes_served_by_attributes(tmp_path, monkeypatch) -> N
     ]
 
 
-def test_worker_start_without_image_env_leaves_attribute_unset(
-    tmp_path, monkeypatch
-) -> None:
+def test_worker_start_without_image_env_leaves_attribute_unset(tmp_path, monkeypatch) -> None:
     config = _config(tmp_path, monkeypatch)
     monkeypatch.delenv(IMAGE_DIGEST_ENV_VAR, raising=False)
 
@@ -162,7 +153,5 @@ def test_worker_start_without_image_env_leaves_attribute_unset(
     assert len(participant.published_attributes) == 1
     published = participant.published_attributes[0]
     assert published["plugin_version"] == __version__
-    assert published["helper_sha256"] == hashlib.sha256(
-        b"helper-bytes-for-served-by"
-    ).hexdigest()
+    assert published["helper_sha256"] == hashlib.sha256(b"helper-bytes-for-served-by").hexdigest()
     assert "image_digest" not in published

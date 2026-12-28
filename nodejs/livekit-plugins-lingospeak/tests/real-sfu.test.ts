@@ -23,7 +23,15 @@ import { spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createSocket } from "node:dgram";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -38,11 +46,7 @@ import type { RemoteTrackPublication, RemoteTrack } from "@livekit/rtc-node";
 import { AccessToken } from "livekit-server-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LingospeakAvatarSession } from "../src/avatar-session.js";
-import {
-  AUDIO_STREAM_TOPIC,
-  RPC_CLEAR_BUFFER,
-  RPC_SET_STATE,
-} from "../src/constants.js";
+import { AUDIO_STREAM_TOPIC, RPC_CLEAR_BUFFER, RPC_SET_STATE } from "../src/constants.js";
 
 initializeLogger({ pretty: false, level: "silent" });
 
@@ -448,7 +452,9 @@ describe("real-SFU harness units", () => {
     ) as { include?: string[] };
     expect(buildConfig.include).toEqual(["src/**/*.ts"]);
     expect(FIXTURE_PATH.startsWith(join(TESTS_DIR, "fixtures"))).toBe(true);
-    const manifest = JSON.parse(readFileSync(join(PACKAGE_DIR, "package.json"), "utf8")) as {
+    const manifest = JSON.parse(
+      readFileSync(join(PACKAGE_DIR, "package.json"), "utf8"),
+    ) as {
       files?: string[];
     };
     expect(manifest.files).not.toContain("tests");
@@ -518,155 +524,145 @@ describe.skipIf(SERVER_BINARY === null)(
       });
       closeSync(logFd);
       const url = `ws://127.0.0.1:${ports.wsPort}`;
-      try {
-        let healthy = false;
-        const deadline = Date.now() + 20_000;
-        while (Date.now() < deadline && !healthy) {
-          if (server.exitCode !== null) {
-            throw new Error(
-              `livekit-server exited early:\n${readFileSync(logPath, "utf8").slice(-2000)}`,
-            );
-          }
-          try {
-            const response = await fetch(`http://127.0.0.1:${ports.wsPort}/`);
-            healthy = response.status === 200;
-          } catch {
-            await delay(200);
-          }
-        }
-        if (!healthy) {
-          throw new Error("livekit-server did not become healthy within 20s");
-        }
-
-        const roomName = `real-sfu-${randomBytes(4).toString("hex")}`;
-        tokens = {
-          bound: await mintToken(apiKey, apiSecret, BOUND, roomName, senderGrants),
-          other: await mintToken(apiKey, apiSecret, OTHER, roomName, senderGrants),
-          subscriber: await mintToken(apiKey, apiSecret, SUBSCRIBER, roomName, {
-            canPublish: false,
-            canSubscribe: true,
-            canPublishData: false,
-          }),
-          avatar: await mintToken(apiKey, apiSecret, AVATAR, roomName, {
-            canPublish: true,
-            canSubscribe: false,
-            canPublishData: true,
-          }),
-        };
-        const avatarGrants = decodeGrants(tokens.avatar!);
-        expect(avatarGrants.canPublish).toBe(true);
-        expect(avatarGrants.canSubscribe).toBe(false);
-        expect(avatarGrants.canPublishData).toBe(true);
-        for (const senderToken of [tokens.bound, tokens.other]) {
-          const grants = decodeGrants(senderToken!);
-          expect(grants.canPublish).toBe(false);
-          expect(grants.canSubscribe).toBe(false);
-          expect(grants.canPublishData).toBe(true);
-        }
-
-        // Spawn the Python fixture (the shipped `_make_runner` worker with
-        // a recording engine, sender-bound to the bound participant).
-        const python = pythonBinary();
-        const pythonTestsDir = join(
-          TESTS_DIR,
-          "..",
-          "..",
-          "..",
-          "python",
-          "livekit-plugins-lingospeak",
-          "tests",
-        );
-        const probe = spawnSync(python, [
-          "-c",
-          `import sys; sys.path.insert(0, ${JSON.stringify(pythonTestsDir)}); ` +
-            "import pytest; from test_unit import FakeEngine; import livekit.plugins.lingospeak",
-        ]);
-        if (probe.status !== 0) {
+      let healthy = false;
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline && !healthy) {
+        if (server.exitCode !== null) {
           throw new Error(
-            `Python fixture interpreter ${python} cannot import the fixture dependencies ` +
-              "(plugin, pytest, test_unit FakeEngine); " +
-              "install the Python package and test requirements into that interpreter (see the Python README Development section)",
+            `livekit-server exited early:\n${readFileSync(logPath, "utf8").slice(-2000)}`,
           );
         }
-        fixture = spawn(
-          python,
-          [FIXTURE_PATH, jsonlPath, BOUND],
-          {
-            env: {
-              ...process.env,
-              LIVEKIT_URL: url,
-              LIVEKIT_TOKEN: tokens.avatar,
-            },
-            stdio: ["ignore", "pipe", "pipe"],
-          },
-        );
-        fixture.stderr?.on("data", (chunk: Buffer) => {
-          fixtureStderr = (fixtureStderr + chunk.toString("utf8")).slice(-8000);
-        });
-        fixture.stdout?.on("data", () => undefined);
-        // The fixture's receiver waits for the bound sender participant
-        // inside runner.start(), so the Node rooms join between the
-        // fixture's `connected` and `ready` records (same ordering as
-        // the Python harness).
-        await waitUntil(
-          () => countEvents(events(), "connected") === 1,
-          30_000,
-          "Python fixture room join",
-          diagnostics,
-        );
-
-        otherRoom = new Room();
-        await otherRoom.connect(url, tokens.other!);
-        rooms.push(otherRoom);
-
-        boundRoom = new Room();
-        await boundRoom.connect(url, tokens.bound!);
-        rooms.push(boundRoom);
-
-        subscriberRoom = new Room();
-        counter.attach(subscriberRoom);
-        await subscriberRoom.connect(url, tokens.subscriber!);
-        rooms.push(subscriberRoom);
-
-        await waitUntil(
-          () => countEvents(events(), "ready") === 1,
-          30_000,
-          "Python fixture runner start",
-          diagnostics,
-        );
-
-        await waitUntil(
-          () =>
-            subscriberRoom!.remoteParticipants.has(AVATAR) &&
-            (subscriberRoom!.remoteParticipants.get(AVATAR)?.trackPublications.size ?? 0) > 0,
-          20_000,
-          "avatar publications visible to the subscriber",
-          diagnostics,
-        );
-
-        fakeAgent = new FakeAgentSession();
-        session = new LingospeakAvatarSession();
-        await session.start(
-          fakeAgent as unknown as AgentSession,
-          boundRoom as Room,
-        );
-        const output = session.audioOutput;
-        if (output === null) {
-          throw new Error("session.start() did not wire an audio output");
+        try {
+          const response = await fetch(`http://127.0.0.1:${ports.wsPort}/`);
+          healthy = response.status === 200;
+        } catch {
+          await delay(200);
         }
-        output.on("playbackStarted", () => {
-          playbackOrder.push("started");
-        });
-        output.on("playbackFinished", (event) => {
-          playbackOrder.push("finished");
-          finishedEvents.push({
-            playbackPosition: event.playbackPosition,
-            interrupted: event.interrupted,
-          });
-        });
-      } catch (error) {
-        throw error;
       }
+      if (!healthy) {
+        throw new Error("livekit-server did not become healthy within 20s");
+      }
+
+      const roomName = `real-sfu-${randomBytes(4).toString("hex")}`;
+      tokens = {
+        bound: await mintToken(apiKey, apiSecret, BOUND, roomName, senderGrants),
+        other: await mintToken(apiKey, apiSecret, OTHER, roomName, senderGrants),
+        subscriber: await mintToken(apiKey, apiSecret, SUBSCRIBER, roomName, {
+          canPublish: false,
+          canSubscribe: true,
+          canPublishData: false,
+        }),
+        avatar: await mintToken(apiKey, apiSecret, AVATAR, roomName, {
+          canPublish: true,
+          canSubscribe: false,
+          canPublishData: true,
+        }),
+      };
+      const avatarGrants = decodeGrants(tokens.avatar!);
+      expect(avatarGrants.canPublish).toBe(true);
+      expect(avatarGrants.canSubscribe).toBe(false);
+      expect(avatarGrants.canPublishData).toBe(true);
+      for (const senderToken of [tokens.bound, tokens.other]) {
+        const grants = decodeGrants(senderToken!);
+        expect(grants.canPublish).toBe(false);
+        expect(grants.canSubscribe).toBe(false);
+        expect(grants.canPublishData).toBe(true);
+      }
+
+      // Spawn the Python fixture (the shipped `_make_runner` worker with
+      // a recording engine, sender-bound to the bound participant).
+      const python = pythonBinary();
+      const pythonTestsDir = join(
+        TESTS_DIR,
+        "..",
+        "..",
+        "..",
+        "python",
+        "livekit-plugins-lingospeak",
+        "tests",
+      );
+      const probe = spawnSync(python, [
+        "-c",
+        `import sys; sys.path.insert(0, ${JSON.stringify(pythonTestsDir)}); ` +
+          "import pytest; from test_unit import FakeEngine; import livekit.plugins.lingospeak",
+      ]);
+      if (probe.status !== 0) {
+        throw new Error(
+          `Python fixture interpreter ${python} cannot import the fixture dependencies ` +
+            "(plugin, pytest, test_unit FakeEngine); " +
+            "install the Python package and test requirements into that interpreter (see the Python README Development section)",
+        );
+      }
+      fixture = spawn(python, [FIXTURE_PATH, jsonlPath, BOUND], {
+        env: {
+          ...process.env,
+          LIVEKIT_URL: url,
+          LIVEKIT_TOKEN: tokens.avatar,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      fixture.stderr?.on("data", (chunk: Buffer) => {
+        fixtureStderr = (fixtureStderr + chunk.toString("utf8")).slice(-8000);
+      });
+      fixture.stdout?.on("data", () => undefined);
+      // The fixture's receiver waits for the bound sender participant
+      // inside runner.start(), so the Node rooms join between the
+      // fixture's `connected` and `ready` records (same ordering as
+      // the Python harness).
+      await waitUntil(
+        () => countEvents(events(), "connected") === 1,
+        30_000,
+        "Python fixture room join",
+        diagnostics,
+      );
+
+      otherRoom = new Room();
+      await otherRoom.connect(url, tokens.other!);
+      rooms.push(otherRoom);
+
+      boundRoom = new Room();
+      await boundRoom.connect(url, tokens.bound!);
+      rooms.push(boundRoom);
+
+      subscriberRoom = new Room();
+      counter.attach(subscriberRoom);
+      await subscriberRoom.connect(url, tokens.subscriber!);
+      rooms.push(subscriberRoom);
+
+      await waitUntil(
+        () => countEvents(events(), "ready") === 1,
+        30_000,
+        "Python fixture runner start",
+        diagnostics,
+      );
+
+      await waitUntil(
+        () =>
+          subscriberRoom!.remoteParticipants.has(AVATAR) &&
+          (subscriberRoom!.remoteParticipants.get(AVATAR)?.trackPublications.size ?? 0) >
+            0,
+        20_000,
+        "avatar publications visible to the subscriber",
+        diagnostics,
+      );
+
+      fakeAgent = new FakeAgentSession();
+      session = new LingospeakAvatarSession();
+      await session.start(fakeAgent as unknown as AgentSession, boundRoom as Room);
+      const output = session.audioOutput;
+      if (output === null) {
+        throw new Error("session.start() did not wire an audio output");
+      }
+      output.on("playbackStarted", () => {
+        playbackOrder.push("started");
+      });
+      output.on("playbackFinished", (event) => {
+        playbackOrder.push("finished");
+        finishedEvents.push({
+          playbackPosition: event.playbackPosition,
+          interrupted: event.interrupted,
+        });
+      });
     }, 120_000);
 
     afterAll(async () => {
@@ -732,9 +728,7 @@ describe.skipIf(SERVER_BINARY === null)(
 
       // Unbound participant: a full 1.0 s segment on the frozen wire
       // format plus a clear RPC. The shipped receiver must ignore both.
-      const otherBytes = new Uint8Array(
-        toneInt16(OTHER_RATE, OTHER_SECONDS).buffer,
-      );
+      const otherBytes = new Uint8Array(toneInt16(OTHER_RATE, OTHER_SECONDS).buffer);
       const writer = await otherRoom!.localParticipant!.streamBytes({
         topic: AUDIO_STREAM_TOPIC,
         destinationIdentities: [AVATAR],
@@ -841,9 +835,7 @@ describe.skipIf(SERVER_BINARY === null)(
       );
       const interrupted = finishedEvents.find((e) => e.interrupted)!;
       expect(interrupted.playbackPosition).toBeLessThan(3.0);
-      expect(session!.lastHeardMs).toBe(
-        Math.round(interrupted.playbackPosition * 1000),
-      );
+      expect(session!.lastHeardMs).toBe(Math.round(interrupted.playbackPosition * 1000));
 
       // The next segment after the clear arrives intact and ends normally.
       const feedsBefore = feedTotals(events()).total;
@@ -863,8 +855,7 @@ describe.skipIf(SERVER_BINARY === null)(
         diagnostics,
       );
       await waitUntil(
-        () =>
-          finishedEvents.filter((e) => !e.interrupted).length === 2,
+        () => finishedEvents.filter((e) => !e.interrupted).length === 2,
         20_000,
         "normal playback_finished for the post-clear segment",
         diagnostics,
@@ -874,11 +865,9 @@ describe.skipIf(SERVER_BINARY === null)(
     it("clear() after flushSegment interrupts the flushed segment over the real wire", async () => {
       // Flush a long segment so the sender side is closed, let the
       // worker start playing it, then clear(): the interrupt must
-      // still reach the flushed-but-unplayed remainder (G1).
+      // still reach the flushed-but-unplayed remainder.
       const interruptsBefore = interruptTotal(events());
-      const interruptedBefore = finishedEvents.filter(
-        (e) => e.interrupted,
-      ).length;
+      const interruptedBefore = finishedEvents.filter((e) => e.interrupted).length;
       await session!.pushPcm(toneInt16(16000, 3.0), 16000);
       await session!.flushSegment();
       const feedsBefore = feedTotals(events()).total;
@@ -896,28 +885,20 @@ describe.skipIf(SERVER_BINARY === null)(
         diagnostics,
       );
       await waitUntil(
-        () =>
-          finishedEvents.filter((e) => e.interrupted).length >
-          interruptedBefore,
+        () => finishedEvents.filter((e) => e.interrupted).length > interruptedBefore,
         20_000,
         "interrupted playback_finished for the flushed segment",
         diagnostics,
       );
-      const interrupted = finishedEvents.filter(
-        (e) => e.interrupted,
-      )[interruptedBefore]!;
+      const interrupted = finishedEvents.filter((e) => e.interrupted)[interruptedBefore]!;
       expect(interrupted).toBeDefined();
       expect(interrupted.playbackPosition).toBeLessThan(3.0);
-      expect(session!.lastHeardMs).toBe(
-        Math.round(interrupted.playbackPosition * 1000),
-      );
+      expect(session!.lastHeardMs).toBe(Math.round(interrupted.playbackPosition * 1000));
 
       // The next segment after the post-flush clear arrives intact.
       const feedsAtSeg2 = feedTotals(events()).total;
       const flushTailsBefore = countEvents(events(), "flush_tail");
-      const normalBefore = finishedEvents.filter(
-        (e) => !e.interrupted,
-      ).length;
+      const normalBefore = finishedEvents.filter((e) => !e.interrupted).length;
       await session!.pushPcm(toneInt16(BOUND_RATE, BOUND_SECONDS), BOUND_RATE);
       await session!.flushSegment();
       await waitUntil(
@@ -933,9 +914,7 @@ describe.skipIf(SERVER_BINARY === null)(
         diagnostics,
       );
       await waitUntil(
-        () =>
-          finishedEvents.filter((e) => !e.interrupted).length ===
-          normalBefore + 1,
+        () => finishedEvents.filter((e) => !e.interrupted).length === normalBefore + 1,
         20_000,
         "normal playback_finished for the post-clear segment",
         diagnostics,

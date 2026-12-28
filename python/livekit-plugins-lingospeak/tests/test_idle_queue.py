@@ -5,6 +5,7 @@ The fake engine mirrors the helper's poke batch: up to four reply pictures
 while it holds audio, one idle-fallback picture otherwise. Every picture
 carries its handout number in its pixels.
 """
+
 import asyncio
 import math
 from array import array
@@ -78,23 +79,17 @@ class BatchEngine:
 def test_next_reply_starts_behind_at_most_three_idle_pictures():
     async def run():
         engine = BatchEngine()
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", fps=25.0, width=SIZE, height=SIZE
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0, width=SIZE, height=SIZE)
         gen = LingospeakVideoGenerator(config, engine=engine)
         shown = []
 
         async def consume():
             async for item in gen:
-                if isinstance(item, rtc.VideoFrame) and hasattr(
-                    item, "_lingospeak_serial"
-                ):
+                if isinstance(item, rtc.VideoFrame) and hasattr(item, "_lingospeak_serial"):
                     shown.append(int.from_bytes(bytes(item.data[:4]), "little"))
 
         consumer = asyncio.create_task(consume())
-        samples = array(
-            "f", (0.3 * math.sin(i / 10) for i in range(RATE * 3 // 2))
-        )
+        samples = array("f", (0.3 * math.sin(i / 10) for i in range(RATE * 3 // 2)))
         starts = []
         try:
             for _ in range(2):
@@ -111,9 +106,7 @@ def test_next_reply_starts_behind_at_most_three_idle_pictures():
 
     reply_pictures, shown, starts = asyncio.run(run())
     for start in starts:
-        ahead = next(
-            i for i, number in enumerate(shown[start:]) if number in reply_pictures
-        )
+        ahead = next(i for i, number in enumerate(shown[start:]) if number in reply_pictures)
         # Three held, one more for the picture already on its way out.
         assert ahead <= 4, f"{ahead} idle pictures before the reply"
     # Every picture the film moved on to is shown, once and in order.
