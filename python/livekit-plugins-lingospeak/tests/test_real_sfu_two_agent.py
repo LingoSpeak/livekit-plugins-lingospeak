@@ -15,7 +15,7 @@ The test skips cleanly when no `livekit-server` binary is present (set
 generated per run for the throwaway local server and are asserted absent
 from every participant's metadata and attributes. Ports default to a free
 block inside 21400-21499; set `LIVEKIT_SERVER_PORT` to pin the signalling
-port (CI). See DEVELOPMENT.md beside the package README.
+port (CI). Set `LIVEKIT_SERVER_BIN` to point at a prebuilt server binary.
 """
 
 from __future__ import annotations
@@ -59,7 +59,6 @@ from examples.wire_sender import (
     register_playback_handlers,
     stream_reply,
 )
-from test_listening_state import FakeAgentSession
 from test_unit import FakeEngine
 
 BOUND = "agent-bound"
@@ -114,9 +113,7 @@ def allocate_ports() -> tuple[int, int, int, int]:
     start = 21400 + (os.getpid() % 40)
     ordered = list(range(start, 21495)) + list(range(21400, start))
     for base in ordered:
-        if all(
-            _port_free(base + i, tcp=i in (0, 5)) for i in range(6)
-        ):
+        if all(_port_free(base + i, tcp=i in (0, 5)) for i in range(6)):
             return base, base + 1, base + 4, base + 5
     raise RuntimeError("no free six-port block in 21400-21499 for the local LiveKit server")
 
@@ -200,9 +197,7 @@ class TrackCounter:
             rtc.TrackKind.KIND_AUDIO: "audio",
             rtc.TrackKind.KIND_VIDEO: "video",
         }
-        self.kinds.append(
-            kind_names.get(track.kind, str(track.kind).lower())
-        )
+        self.kinds.append(kind_names.get(track.kind, str(track.kind).lower()))
         if track.kind == rtc.TrackKind.KIND_VIDEO:
             self._tasks.append(asyncio.create_task(self._count_video(rtc.VideoStream(track))))
         elif track.kind == rtc.TrackKind.KIND_AUDIO:
@@ -315,8 +310,13 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
                 await other_room.connect(
                     url,
                     mint_token(
-                        api_key, api_secret, OTHER, room_name,
-                        can_publish=False, can_subscribe=True, can_publish_data=True,
+                        api_key,
+                        api_secret,
+                        OTHER,
+                        room_name,
+                        can_publish=False,
+                        can_subscribe=True,
+                        can_publish_data=True,
                     ),
                 )
                 rooms.append(other_room)
@@ -324,15 +324,25 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
                 bound_room = rtc.Room()
                 bound_room.on("track_subscribed", counter.on_track_subscribed)
                 bound_token = mint_token(
-                    api_key, api_secret, BOUND, room_name,
-                    can_publish=False, can_subscribe=True, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    BOUND,
+                    room_name,
+                    can_publish=False,
+                    can_subscribe=True,
+                    can_publish_data=True,
                 )
                 await bound_room.connect(url, bound_token)
                 rooms.append(bound_room)
 
                 avatar_token = mint_token(
-                    api_key, api_secret, AVATAR, room_name,
-                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    AVATAR,
+                    room_name,
+                    can_publish=True,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 avatar_grants = decode_grants(avatar_token)
                 assert avatar_grants["canPublish"] is True
@@ -341,6 +351,7 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
 
                 started: dict[str, list[str]] = {BOUND: [], OTHER: []}
                 for identity, agent_room in ((BOUND, bound_room), (OTHER, other_room)):
+
                     def record_started(data, identity=identity):
                         started[identity].append(data.caller_identity)
                         return "ok"
@@ -360,8 +371,10 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
                 await runner.start()
 
                 assert await wait_until(
-                    lambda: AVATAR in bound_room.remote_participants
-                    and len(bound_room.remote_participants[AVATAR].track_publications) > 0,
+                    lambda: (
+                        AVATAR in bound_room.remote_participants
+                        and len(bound_room.remote_participants[AVATAR].track_publications) > 0
+                    ),
                     20,
                     "avatar publications visible to the bound agent",
                 )
@@ -395,11 +408,9 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
                     segment = tone(rate, seconds)
                     per_chunk = rate // 10
                     for offset in range(0, len(segment), per_chunk):
-                        piece = segment[offset:offset + per_chunk]
+                        piece = segment[offset : offset + per_chunk]
                         await output.capture_frame(
-                            rtc.AudioFrame(
-                                float_to_int16_bytes(piece), rate, 1, len(piece)
-                            )
+                            rtc.AudioFrame(float_to_int16_bytes(piece), rate, 1, len(piece))
                         )
                     output.flush()
                     return output
@@ -427,8 +438,10 @@ def test_real_sfu_only_bound_agent_drives_the_avatar():
                 assert {rate for _count, rate in engine.feeds} == {BOUND_RATE}
                 assert generator.stats["segments"] == 1
                 assert await wait_until(
-                    lambda: counter.video_frames >= 5
-                    and counter.loud_audio_samples >= int(48000 * BOUND_SECONDS * 0.5),
+                    lambda: (
+                        counter.video_frames >= 5
+                        and counter.loud_audio_samples >= int(48000 * BOUND_SECONDS * 0.5)
+                    ),
                     20,
                     "avatar audio and video received by the bound agent",
                 )
@@ -511,8 +524,13 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                 viewer_room = rtc.Room()
                 viewer_room.on("track_subscribed", counter.on_track_subscribed)
                 viewer_token = mint_token(
-                    api_key, api_secret, REST_VIEWER, room_name,
-                    can_publish=False, can_subscribe=True, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    REST_VIEWER,
+                    room_name,
+                    can_publish=False,
+                    can_subscribe=True,
+                    can_publish_data=True,
                 )
                 await viewer_room.connect(url, viewer_token)
                 rooms.append(viewer_room)
@@ -547,8 +565,13 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                 register_playback_handlers(other_room, other_started, other_finished)
 
                 avatar_token = mint_token(
-                    api_key, api_secret, AVATAR, room_name,
-                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    AVATAR,
+                    room_name,
+                    can_publish=True,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 engine = RecordingEngine()
                 config = LingospeakAvatarConfig(
@@ -561,8 +584,10 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                 await runner.start()
 
                 assert await wait_until(
-                    lambda: AVATAR in viewer_room.remote_participants
-                    and len(viewer_room.remote_participants[AVATAR].track_publications) > 0,
+                    lambda: (
+                        AVATAR in viewer_room.remote_participants
+                        and len(viewer_room.remote_participants[AVATAR].track_publications) > 0
+                    ),
                     20,
                     "avatar publications visible to the subscribing viewer",
                 )
@@ -570,7 +595,7 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                 assert other_room.local_participant.track_publications == {}
 
                 pcm = float_to_int16_bytes(tone(BOUND_RATE, BOUND_SECONDS))
-                chunks = [pcm[i:i + 3200] for i in range(0, len(pcm), 3200)]
+                chunks = [pcm[i : i + 3200] for i in range(0, len(pcm), 3200)]
 
                 async def byte_chunks():
                     for chunk in chunks:
@@ -582,9 +607,7 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                     sample_rate=BOUND_RATE,
                     destination_identity=AVATAR,
                 )
-                rejected = await interrupt_reply(
-                    other_room, destination_identity=AVATAR
-                )
+                rejected = await interrupt_reply(other_room, destination_identity=AVATAR)
                 assert rejected == "reject"
                 assert events[REST_OTHER] == []
                 assert engine.interrupts == 0
@@ -596,10 +619,7 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                     destination_identity=AVATAR,
                 )
                 assert await wait_until(
-                    lambda: len(
-                        [e for e in events[REST_BOUND] if e[0] == "finished"]
-                    )
-                    == 1,
+                    lambda: len([e for e in events[REST_BOUND] if e[0] == "finished"]) == 1,
                     20,
                     "playback_finished for the bound sender segment",
                 )
@@ -613,9 +633,10 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                 assert {rate for _count, rate in engine.feeds} == {BOUND_RATE}
                 assert generator.stats["segments"] == 1
                 assert await wait_until(
-                    lambda: counter.video_frames > 0
-                    and counter.loud_audio_samples
-                    >= int(48000 * BOUND_SECONDS * 0.5),
+                    lambda: (
+                        counter.video_frames > 0
+                        and counter.loud_audio_samples >= int(48000 * BOUND_SECONDS * 0.5)
+                    ),
                     20,
                     "avatar audio and video received by the subscribing viewer",
                 )
@@ -649,8 +670,10 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                 # pushed after the interrupt, open a fresh segment, and
                 # emit a stray playback_started after playback_finished.
                 assert await wait_until(
-                    lambda: sum(count for count, _rate in engine.feeds)
-                    == feeds_before + int(BOUND_RATE * BOUND_SECONDS),
+                    lambda: (
+                        sum(count for count, _rate in engine.feeds)
+                        == feeds_before + int(BOUND_RATE * BOUND_SECONDS)
+                    ),
                     20,
                     "second segment samples reached the engine",
                 )
@@ -665,15 +688,15 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                 # yielded. Reaching expected - 1 therefore means no
                 # speech frame is in flight at the clear.
                 assert await wait_until(
-                    lambda: generator.stats["audio_frames_yielded"]
-                    >= audio_before + round(BOUND_SECONDS / FRAME_SECONDS) - 1,
+                    lambda: (
+                        generator.stats["audio_frames_yielded"]
+                        >= audio_before + round(BOUND_SECONDS / FRAME_SECONDS) - 1
+                    ),
                     20,
                     "second segment audio frames yielded",
                 )
                 interrupts_before = engine.interrupts
-                unbound_rejected = await interrupt_reply(
-                    other_room, destination_identity=AVATAR
-                )
+                unbound_rejected = await interrupt_reply(other_room, destination_identity=AVATAR)
                 assert unbound_rejected == "reject"
                 assert engine.interrupts == interrupts_before
                 assert events[REST_OTHER] == []
@@ -682,17 +705,12 @@ def test_rest_sender_token_drives_avatar_on_real_sfu():
                     "finished",
                     "started",
                 ]
-                accepted = await interrupt_reply(
-                    bound_room, destination_identity=AVATAR
-                )
+                accepted = await interrupt_reply(bound_room, destination_identity=AVATAR)
                 assert accepted == "ok"
                 await queue.put(None)
                 await stream_task
                 assert await wait_until(
-                    lambda: len(
-                        [e for e in events[REST_BOUND] if e[0] == "finished"]
-                    )
-                    == 2,
+                    lambda: len([e for e in events[REST_BOUND] if e[0] == "finished"]) == 2,
                     20,
                     "interrupted playback_finished for the bound sender",
                 )
@@ -779,15 +797,25 @@ def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
                 await bound_room.connect(
                     url,
                     mint_token(
-                        api_key, api_secret, BOUND, room_name,
-                        can_publish=False, can_subscribe=True, can_publish_data=True,
+                        api_key,
+                        api_secret,
+                        BOUND,
+                        room_name,
+                        can_publish=False,
+                        can_subscribe=True,
+                        can_publish_data=True,
                     ),
                 )
                 rooms.append(bound_room)
 
                 avatar_token = mint_token(
-                    api_key, api_secret, AVATAR, room_name,
-                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    AVATAR,
+                    room_name,
+                    can_publish=True,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 config = LingospeakAvatarConfig(
                     avatar_package=avatar_package,
@@ -807,16 +835,16 @@ def test_real_sfu_datastream_sender_set_state_reaches_real_helper():
                 assert engine._state_supported
 
                 assert await wait_until(
-                    lambda: AVATAR in bound_room.remote_participants
-                    and len(bound_room.remote_participants[AVATAR].track_publications) > 0,
+                    lambda: (
+                        AVATAR in bound_room.remote_participants
+                        and len(bound_room.remote_participants[AVATAR].track_publications) > 0
+                    ),
                     20,
                     "avatar publications visible to the bound agent",
                 )
 
                 agent_session = FakeAgentSession()
-                sender = LingospeakAvatarSession(
-                    LingospeakAvatarConfig(identity=AVATAR)
-                )
+                sender = LingospeakAvatarSession(LingospeakAvatarConfig(identity=AVATAR))
                 sender.create_audio_output(bound_room)
                 sender.attach_to_agent_session(agent_session, bound_room)
 
@@ -864,10 +892,8 @@ async def _capture_tone(output, rate: int, seconds: float, *, pace: float = 0.0)
     segment = tone(rate, seconds)
     per_chunk = rate // 10
     for offset in range(0, len(segment), per_chunk):
-        piece = segment[offset:offset + per_chunk]
-        await output.capture_frame(
-            rtc.AudioFrame(float_to_int16_bytes(piece), rate, 1, len(piece))
-        )
+        piece = segment[offset : offset + per_chunk]
+        await output.capture_frame(rtc.AudioFrame(float_to_int16_bytes(piece), rate, 1, len(piece)))
         if pace:
             await asyncio.sleep(pace)
     output.flush()
@@ -892,15 +918,25 @@ def test_real_sfu_customer_playback_publishes_no_audio():
                 await observer_room.connect(
                     url,
                     mint_token(
-                        api_key, api_secret, OBSERVER, room_name,
-                        can_publish=False, can_subscribe=True, can_publish_data=False,
+                        api_key,
+                        api_secret,
+                        OBSERVER,
+                        room_name,
+                        can_publish=False,
+                        can_subscribe=True,
+                        can_publish_data=False,
                     ),
                 )
                 rooms.append(observer_room)
 
                 bound_token = mint_token(
-                    api_key, api_secret, BOUND, room_name,
-                    can_publish=False, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    BOUND,
+                    room_name,
+                    can_publish=False,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 bound_grants = decode_grants(bound_token)
                 assert bound_grants["canPublish"] is False
@@ -918,8 +954,13 @@ def test_real_sfu_customer_playback_publishes_no_audio():
 
                 other_room = rtc.Room()
                 other_token = mint_token(
-                    api_key, api_secret, OTHER, room_name,
-                    can_publish=False, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    OTHER,
+                    room_name,
+                    can_publish=False,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 await other_room.connect(url, other_token)
                 rooms.append(other_room)
@@ -928,8 +969,13 @@ def test_real_sfu_customer_playback_publishes_no_audio():
                 )
 
                 avatar_token = mint_token(
-                    api_key, api_secret, AVATAR, room_name,
-                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    AVATAR,
+                    room_name,
+                    can_publish=True,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 avatar_grants = decode_grants(avatar_token)
                 assert avatar_grants["canPublish"] is True
@@ -947,17 +993,14 @@ def test_real_sfu_customer_playback_publishes_no_audio():
                 avatar_room = rtc.Room()
                 await avatar_room.connect(url, avatar_token)
                 rooms.append(avatar_room)
-                runner, _receiver, generator = _make_runner(
-                    avatar_room, config, engine=engine
-                )
+                runner, _receiver, generator = _make_runner(avatar_room, config, engine=engine)
                 await runner.start()
 
                 assert await wait_until(
-                    lambda: AVATAR in observer_room.remote_participants
-                    and len(
-                        observer_room.remote_participants[AVATAR].track_publications
-                    )
-                    > 0,
+                    lambda: (
+                        AVATAR in observer_room.remote_participants
+                        and len(observer_room.remote_participants[AVATAR].track_publications) > 0
+                    ),
                     20,
                     "avatar publications visible to the observer",
                 )
@@ -993,9 +1036,9 @@ def test_real_sfu_customer_playback_publishes_no_audio():
 
                 await _capture_tone(output, BOUND_RATE, BOUND_SECONDS)
                 assert await wait_until(
-                    lambda: len(scheduled) >= 10
-                    and len(finished) == 1
-                    and counter.video_frames >= 10,
+                    lambda: (
+                        len(scheduled) >= 10 and len(finished) == 1 and counter.video_frames >= 10
+                    ),
                     20,
                     "customer playback schedules, finish and video on a real SFU",
                 )
@@ -1068,8 +1111,13 @@ def test_real_sfu_customer_playback_interrupt_stops_schedule():
             try:
                 room_name = f"real-sfu-interrupt-{secrets.token_hex(4)}"
                 bound_token = mint_token(
-                    api_key, api_secret, BOUND, room_name,
-                    can_publish=False, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    BOUND,
+                    room_name,
+                    can_publish=False,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 bound_grants = decode_grants(bound_token)
                 assert bound_grants["canPublish"] is False
@@ -1080,8 +1128,13 @@ def test_real_sfu_customer_playback_interrupt_stops_schedule():
                 rooms.append(bound_room)
 
                 avatar_token = mint_token(
-                    api_key, api_secret, AVATAR, room_name,
-                    can_publish=True, can_subscribe=False, can_publish_data=True,
+                    api_key,
+                    api_secret,
+                    AVATAR,
+                    room_name,
+                    can_publish=True,
+                    can_subscribe=False,
+                    can_publish_data=True,
                 )
                 engine = RecordingEngine()
                 config = LingospeakAvatarConfig(
@@ -1094,17 +1147,14 @@ def test_real_sfu_customer_playback_interrupt_stops_schedule():
                 avatar_room = rtc.Room()
                 await avatar_room.connect(url, avatar_token)
                 rooms.append(avatar_room)
-                runner, _receiver, generator = _make_runner(
-                    avatar_room, config, engine=engine
-                )
+                runner, _receiver, generator = _make_runner(avatar_room, config, engine=engine)
                 await runner.start()
 
                 assert await wait_until(
-                    lambda: AVATAR in bound_room.remote_participants
-                    and len(
-                        bound_room.remote_participants[AVATAR].track_publications
-                    )
-                    > 0,
+                    lambda: (
+                        AVATAR in bound_room.remote_participants
+                        and len(bound_room.remote_participants[AVATAR].track_publications) > 0
+                    ),
                     20,
                     "avatar publications visible to the bound agent",
                 )
@@ -1119,11 +1169,9 @@ def test_real_sfu_customer_playback_interrupt_stops_schedule():
                 segment = tone(BOUND_RATE, 1.0)
                 per_chunk = BOUND_RATE // 10
                 for offset in range(0, len(segment), per_chunk):
-                    piece = segment[offset:offset + per_chunk]
+                    piece = segment[offset : offset + per_chunk]
                     await output.capture_frame(
-                        rtc.AudioFrame(
-                            float_to_int16_bytes(piece), BOUND_RATE, 1, len(piece)
-                        )
+                        rtc.AudioFrame(float_to_int16_bytes(piece), BOUND_RATE, 1, len(piece))
                     )
                     await asyncio.sleep(0.02)
 
@@ -1232,9 +1280,7 @@ async def _start_server(binary: str, workdir: Path):
                 tail = log_path.read_text(encoding="utf-8")[-2000:]
                 raise RuntimeError(f"livekit-server exited early:\n{tail}")
             try:
-                with urllib.request.urlopen(
-                    f"http://127.0.0.1:{ws_port}/", timeout=1
-                ) as response:
+                with urllib.request.urlopen(f"http://127.0.0.1:{ws_port}/", timeout=1) as response:
                     if response.status == 200:
                         return process, f"ws://127.0.0.1:{ws_port}", api_key, api_secret
             except (urllib.error.URLError, OSError):

@@ -19,6 +19,8 @@ import re
 import tomllib
 from pathlib import Path
 
+from livekit.plugins.lingospeak._engine import OLDEST_LINUX
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PACKAGE_ROOT = REPO_ROOT / "python/livekit-plugins-lingospeak"
 SHIPPED_README = PACKAGE_ROOT / "README.md"
@@ -29,9 +31,7 @@ REQUIREMENTS_DEV = PACKAGE_ROOT / "requirements-dev.txt"
 CONSTRAINTS_DEV = PACKAGE_ROOT / "constraints-dev.txt"
 
 EXACT_PIN_RE = re.compile(r"^([A-Za-z0-9._-]+)==((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$")
-CONSTRAINT_LINE_RE = re.compile(
-    r"^([A-Za-z0-9._-]+)==([^\s;]+)(?:\s*;\s*.+)?$"
-)
+CONSTRAINT_LINE_RE = re.compile(r"^([A-Za-z0-9._-]+)==([^\s;]+)(?:\s*;\s*.+)?$")
 
 # Internal test-infra detail, stale version claims, and implementation
 # detail that must never reach the PyPI long description.
@@ -104,6 +104,17 @@ def test_shipped_python_sources_name_no_internal_technology() -> None:
             assert not re.search(rf"\b{term}\b", text, re.IGNORECASE), (
                 f"{path.name} names an internal implementation"
             )
+
+
+def test_readmes_state_the_oldest_linux_the_error_message_names() -> None:
+    for relative in (
+        "README.md",
+        "python/livekit-plugins-lingospeak/README.md",
+        "python/pipecat-lingospeak/README.md",
+        "nodejs/livekit-plugins-lingospeak/README.md",
+    ):
+        text = " ".join((REPO_ROOT / relative).read_text(encoding="utf-8").split())
+        assert OLDEST_LINUX in text, f"{relative} does not state {OLDEST_LINUX!r}"
 
 
 def test_internal_instructions_survive_in_development_md() -> None:
@@ -208,7 +219,7 @@ def test_dev_constraints_pin_the_test_tooling_tree() -> None:
         name = match.group(1).lower().replace("_", "-")
         assert name not in tools, f"duplicate dev requirement: {name}"
         tools[name] = match.group(2)
-    assert set(tools) == {"pytest", "pyright", "build", "twine"}
+    assert set(tools) == {"pytest", "pyright", "build", "twine", "coverage", "ruff"}
     pins = _constraints(CONSTRAINTS_DEV)
     for name, version in tools.items():
         assert pins.get(name) == version, f"{name} missing or differs in dev constraints"
