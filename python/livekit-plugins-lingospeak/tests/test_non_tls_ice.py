@@ -167,9 +167,7 @@ def test_default_connect_passes_no_options() -> None:
     room = _StrictRoom()
 
     async def scenario() -> None:
-        await _connect_worker_room(
-            room, "wss://example.test", "token", LingospeakAvatarConfig()
-        )
+        await _connect_worker_room(room, "wss://example.test", "token", LingospeakAvatarConfig())
 
     asyncio.run(scenario())
     assert room.calls == [("wss://example.test", "token")]

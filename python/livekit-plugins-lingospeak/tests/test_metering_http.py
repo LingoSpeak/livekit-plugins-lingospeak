@@ -241,9 +241,7 @@ class StubState:
 
     # -- request handling (called from handler threads) -------------------
 
-    def handle_post(
-        self, path: str, headers: dict, raw_body: bytes
-    ) -> tuple[int, dict, bool]:
+    def handle_post(self, path: str, headers: dict, raw_body: bytes) -> tuple[int, dict, bool]:
         with self._lock:
             record = RecordedRequest("POST", path, dict(headers), bytes(raw_body))
             self._requests.append(record)
@@ -295,7 +293,11 @@ class StubState:
         if stored is not None and stored[0] == payload_hash:
             # Duplicate ack is checked BEFORE the fence, mirroring the C service:
             # an identical retry after a lost ACK (or a fence bump) still acks.
-            return 200, self._lease_ack(lease_id, duplicate=True, terminal=bool(stored[1].get("final"))), False
+            return (
+                200,
+                self._lease_ack(lease_id, duplicate=True, terminal=bool(stored[1].get("final"))),
+                False,
+            )
         if lease_id not in self._leases:
             return 409, _error_body("ERR_NO_LEASE", "unknown lease"), False
         if int(parsed["fence"]) != int(self._current_fence.get(lease_id, parsed["fence"])):
@@ -313,7 +315,11 @@ class StubState:
             self._drop_ack_once.discard(key)
             ack = self._lease_ack(lease_id, duplicate=False, terminal=bool(parsed.get("final")))
             return 200, ack, True
-        return 200, self._lease_ack(lease_id, duplicate=False, terminal=bool(parsed.get("final"))), False
+        return (
+            200,
+            self._lease_ack(lease_id, duplicate=False, terminal=bool(parsed.get("final"))),
+            False,
+        )
 
     def _handle_renew(self, parsed: dict) -> tuple[int, dict, bool]:
         if set(parsed) != RENEW_FIELDS:
@@ -505,8 +511,12 @@ def test_http_happy_path_acks_extends_lease_and_never_logs_fence(stub_server, ca
     caplog.set_level(logging.DEBUG, logger="livekit.plugins.lingospeak.metering")
     clock = FakeClock()
     lease_id = unique_lease_id("happy")
-    client = lease_dict(clock, lease_id, fence=SENTINEL_FENCE, stop_after_ms=60000, expires_in_ms=60000)
-    extended = lease_dict(clock, lease_id, fence=SENTINEL_FENCE, stop_after_ms=180000, expires_in_ms=180000)
+    client = lease_dict(
+        clock, lease_id, fence=SENTINEL_FENCE, stop_after_ms=60000, expires_in_ms=60000
+    )
+    extended = lease_dict(
+        clock, lease_id, fence=SENTINEL_FENCE, stop_after_ms=180000, expires_in_ms=180000
+    )
     stub_server.state.register_lease(extended)
     guard = make_guard(client, clock)
     reporter = make_reporter(stub_server)
@@ -518,8 +528,10 @@ def test_http_happy_path_acks_extends_lease_and_never_logs_fence(stub_server, ca
             for index in range(15):
                 assert session.record_frame(speech=(index % 3 != 2), idle=False) is True
             await wait_until(
-                lambda: session.stats["intervals_acked"] >= 3
-                and len(stub_server.state.snapshot_rows(lease_id)) >= 3
+                lambda: (
+                    session.stats["intervals_acked"] >= 3
+                    and len(stub_server.state.snapshot_rows(lease_id)) >= 3
+                )
             )
             assert guard.stop_reason is None
             assert guard.is_valid() is True
@@ -735,7 +747,9 @@ def test_http_env_lease_privacy_no_fence_in_logs(stub_server, monkeypatch, caplo
     caplog.set_level(logging.DEBUG, logger="livekit.plugins.lingospeak.metering")
     clock = FakeClock()
     lease_id = unique_lease_id("envlease")
-    env_lease = lease_dict(clock, lease_id, fence=SENTINEL_FENCE, stop_after_ms=120000, expires_in_ms=120000)
+    env_lease = lease_dict(
+        clock, lease_id, fence=SENTINEL_FENCE, stop_after_ms=120000, expires_in_ms=120000
+    )
     monkeypatch.setenv("LINGOSPEAK_HOSTED_LEASE_JSON", json.dumps(env_lease))
     monkeypatch.delenv("LINGOSPEAK_HOSTED_BILLING", raising=False)
     stub_server.state.register_lease(env_lease)
@@ -817,7 +831,9 @@ def test_http_every_request_carries_product_user_agent(stub_server):
         assert _header_value(attempt.headers, "User-Agent") == expected
 
     watchdog_lease_id = unique_lease_id("useragentwatchdog")
-    watchdog_client = lease_dict(clock, watchdog_lease_id, fence=1, stop_after_ms=2000, expires_in_ms=2000)
+    watchdog_client = lease_dict(
+        clock, watchdog_lease_id, fence=1, stop_after_ms=2000, expires_in_ms=2000
+    )
     stub_server.state.register_lease(watchdog_client)
     guard = make_guard(watchdog_client, clock)
     session_reporter = make_reporter(stub_server)
@@ -1032,6 +1048,7 @@ def test_http_renew_stale_epoch_rejected(stub_server):
     assert attempts[0].response_body["error"]["code"] == "ERR_STALE_FENCE"
     assert stub_server.state.renew_holds(lease_id) == 0
 
+
 HOSTED_CONTRACT_FIXTURE_DIGEST = "97ce2f36736c685055a22ef90f5af19987a914370ccabfc369e548f4fab21a5a"
 
 
@@ -1041,18 +1058,22 @@ def load_hosted_contract_fixture() -> dict:
 
 
 def canonical_json_bytes(value: object) -> bytes:
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
 
 
 def test_frozen_h0_fixture_digest_and_negative_cases():
     fixture = load_hosted_contract_fixture()
-    assert hashlib.sha256(canonical_json_bytes(fixture)).hexdigest() == HOSTED_CONTRACT_FIXTURE_DIGEST
+    assert (
+        hashlib.sha256(canonical_json_bytes(fixture)).hexdigest() == HOSTED_CONTRACT_FIXTURE_DIGEST
+    )
 
     mutated = copy.deepcopy(fixture)
     mutated["worker_bind"]["canonical_request"]["job_id"] = "job_other"
-    assert hashlib.sha256(canonical_json_bytes(mutated)).hexdigest() != HOSTED_CONTRACT_FIXTURE_DIGEST
+    assert (
+        hashlib.sha256(canonical_json_bytes(mutated)).hexdigest() != HOSTED_CONTRACT_FIXTURE_DIGEST
+    )
 
     renewal = fixture["renewal"]
     assert sorted(renewal["canonical_request"]) == sorted(renewal["wire_request_fields"])
@@ -1060,8 +1081,9 @@ def test_frozen_h0_fixture_digest_and_negative_cases():
     bind = fixture["worker_bind"]["canonical_request"]
     assert renewal["canonical_request"]["dispatch_job_id"] == bind["dispatch_id"]
     assert renewal["canonical_request"]["dispatch_job_id"] != bind["job_id"]
-    assert renewal["canonical_request"]["expected_expires_at_ms"] == (
-        fixture["worker_bind"]["claim_response_example"]["lease"]["expires_at_unix_ms"]
+    assert (
+        renewal["canonical_request"]["expected_expires_at_ms"]
+        == (fixture["worker_bind"]["claim_response_example"]["lease"]["expires_at_unix_ms"])
     )
     assert fixture["interval_wire"]["fields"] == [
         "lease_id",
@@ -1114,9 +1136,10 @@ def test_frozen_h0_renewal_bytes_match_reporter_wire(stub_server):
     assert len(attempts) == 1
     expected_body = canonical_json_bytes(fixture["renewal"]["canonical_request"])
     assert attempts[0].raw_body == expected_body
-    assert hashlib.sha256(attempts[0].raw_body).hexdigest() == hashlib.sha256(
-        expected_body
-    ).hexdigest()
+    assert (
+        hashlib.sha256(attempts[0].raw_body).hexdigest()
+        == hashlib.sha256(expected_body).hexdigest()
+    )
     key = _header_value(attempts[0].headers, "Idempotency-Key")
     assert _header_value(attempts[0].headers, "X-Lingospeak-Signature") == (
         "v1=04c0bae0149f2825fe44ffc173aaff633f04f1e0c04b5c4ab55ae792e605b5de"
@@ -1125,9 +1148,7 @@ def test_frozen_h0_renewal_bytes_match_reporter_wire(stub_server):
         "<lease_id>", claim_lease["lease_id"]
     ).replace("<epoch>", str(claim_lease["epoch"])).replace(
         "<fence>", str(claim_lease["fence"])
-    ).replace(
-        "<expected_expires_at_ms>", str(claim_lease["expires_at_unix_ms"])
-    )
+    ).replace("<expected_expires_at_ms>", str(claim_lease["expires_at_unix_ms"]))
     assert stub_server.state.renew_holds(claim_lease["lease_id"]) == 1
 
 

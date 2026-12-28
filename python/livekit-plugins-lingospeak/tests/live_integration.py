@@ -1,20 +1,21 @@
 """Live integration proof for livekit-plugins-lingospeak against a real SFU.
 
 Manual script, not a unit test. For each scenario it mints its own room tokens
-in-process from the Fort-materialized environment names (`LSW_LIVEKIT_AGENT_API_KEY`,
-`LSW_LIVEKIT_AGENT_API_SECRET` for join tokens, `LSW_LIVEKIT_API_KEY` and
-`LSW_LIVEKIT_API_SECRET` for the room-delete API; values are never printed), joins
+in-process from credentials you supply in environment names
+(`LSW_DEV_LIVEKIT_AGENT_API_KEY`, `LSW_DEV_LIVEKIT_AGENT_API_SECRET` for join
+tokens, `LSW_DEV_LIVEKIT_API_KEY` and `LSW_DEV_LIVEKIT_API_SECRET` for the
+room-delete API; values are never printed), joins
 three roles per room (test agent streaming TTS segments with
 `DataStreamAudioOutput`, the plugin worker, and an independent subscriber), and
 reports what the subscriber actually received over a measured window. Rooms are
 deleted through the LiveKit API afterwards, pass or fail.
 
-Run under the Fort wrapper so the secrets arrive as environment names only, against
-an isolated dev or local SFU only (never the production host), e.g. local:
+Run it against an isolated dev or local SFU only (never a production
+host), with your credentials present in the environment names above, e.g. local:
 
-    fort run --repo lingospeak-web --env dev --mode env --ttl 10m \
-      --keys LSW_DEV_LIVEKIT_AGENT_API_KEY,LSW_DEV_LIVEKIT_AGENT_API_SECRET,LSW_DEV_LIVEKIT_API_KEY,LSW_DEV_LIVEKIT_API_SECRET \
-      -- .venv/bin/python tests/live_integration.py --env-mode local --url ws://127.0.0.1:7880
+    LSW_DEV_LIVEKIT_AGENT_API_KEY=... LSW_DEV_LIVEKIT_AGENT_API_SECRET=... \
+    LSW_DEV_LIVEKIT_API_KEY=... LSW_DEV_LIVEKIT_API_SECRET=... \
+      .venv/bin/python tests/live_integration.py --env-mode local --url ws://127.0.0.1:7880
 
 Select the environment explicitly with `--env-mode` (`local`|`dev`) or
 `LINGOSPEAK_ENV_MODE`; there is no default mode and no production mode.
@@ -26,7 +27,7 @@ only under dev-scoped env names in both modes; any prod-scoped
 mode/target mismatch (dev mode with a loopback URL, local mode with a
 dev URL) is refused — all before credential use, network I/O, or child
 launch. Credential genuineness cannot be proven offline: binding is by
-env-name provenance (the Fort scope that supplied the name), and the SFU
+env-name provenance, and the SFU
 auth handshake is the only proof a value is real. The URL is required
 (see `--url` / `LIVEKIT_URL`); there is no baked-in default.
 
@@ -76,7 +77,9 @@ AGENT_IDENTITY = "lingospeak-test-agent"
 SEGMENT_RATE = 24000
 
 
-def mint(api_key: str, api_secret: str, identity: str, room: str, *, publish: bool, agent: bool = False) -> str:
+def mint(
+    api_key: str, api_secret: str, identity: str, room: str, *, publish: bool, agent: bool = False
+) -> str:
     """Mints one room token in-process. The secret signs only; it is never printed."""
     grants = VideoGrants(
         room_join=True,
@@ -103,11 +106,7 @@ def speech_segment(seconds: float) -> array:
         t = i / SEGMENT_RATE
         gate = 1.0 if (int(t * 5) % 2 == 0) else 0.15
         out.append(
-            gate
-            * (
-                0.30 * math.sin(2 * math.pi * 300 * t)
-                + 0.15 * math.sin(2 * math.pi * 900 * t)
-            )
+            gate * (0.30 * math.sin(2 * math.pi * 300 * t) + 0.15 * math.sin(2 * math.pi * 900 * t))
         )
     return out
 
@@ -227,7 +226,9 @@ async def run_scenario(
             sender_identity=AGENT_IDENTITY,
         )
         worker = AvatarWorker(config)
-        await worker.start(url=url, token=mint(agent_key, agent_secret, AVATAR_IDENTITY, room, publish=True))
+        await worker.start(
+            url=url, token=mint(agent_key, agent_secret, AVATAR_IDENTITY, room, publish=True)
+        )
 
         subscriber = Subscriber(subscriber_room)
         await subscriber_room.connect(
@@ -373,15 +374,11 @@ def build_jsonl_records(
                 "emitted_at_ms": int(emitted_at_ms),
                 "label": label,
                 "room": str(result.get("room", "")),
-                "frame_seq": int(
-                    result.get("video_frame_seq") or result.get("video_frames") or 0
-                ),
+                "frame_seq": int(result.get("video_frame_seq") or result.get("video_frames") or 0),
                 "frame_monotonic_ms": int(result.get("last_video_frame_monotonic_ms") or 0),
                 "failed": _result_failed(result),
                 "result": {
-                    key: value
-                    for key, value in result.items()
-                    if key not in _SECRET_RESULT_KEYS
+                    key: value for key, value in result.items() if key not in _SECRET_RESULT_KEYS
                 },
             }
         )
@@ -517,7 +514,9 @@ def _derived_https_url(url: str) -> str:
     return f"{'https' if scheme == 'wss' else 'http'}://{authority}"
 
 
-def _read_bound_credentials(env_mode: str, environ=None) -> tuple[dict[str, str] | None, str | None]:
+def _read_bound_credentials(
+    env_mode: str, environ=None
+) -> tuple[dict[str, str] | None, str | None]:
     """(credentials, None) or (None, refusal detail naming env vars only).
 
     Binding rules, all decided before any credential is used: dev-scoped
@@ -535,11 +534,17 @@ def _read_bound_credentials(env_mode: str, environ=None) -> tuple[dict[str, str]
         )
     missing = [dev for dev, _prod in _CREDENTIAL_ENVS.values() if not env.get(dev)]
     if missing:
-        return None, f"missing required credential env names for {env_mode} mode: {', '.join(missing)}"
+        return (
+            None,
+            f"missing required credential env names for {env_mode} mode: {', '.join(missing)}",
+        )
     values = {role: env[dev] for role, (dev, _prod) in _CREDENTIAL_ENVS.items()}
     for role, value in values.items():
         if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
-            return None, f"refusing credential from {_CREDENTIAL_ENVS[role][0]}: whitespace or control characters"
+            return (
+                None,
+                f"refusing credential from {_CREDENTIAL_ENVS[role][0]}: whitespace or control characters",
+            )
     for key_role, secret_role in _CREDENTIAL_PAIRS:
         if values[key_role] == values[secret_role]:
             return None, (
@@ -557,11 +562,20 @@ async def main_async(args) -> int:
         )
         return 2
     if not args.url:
-        print("missing required --url / LIVEKIT_URL (isolated dev or local SFU only)", file=sys.stderr)
+        print(
+            "missing required --url / LIVEKIT_URL (isolated dev or local SFU only)", file=sys.stderr
+        )
         return 2
     if not _is_isolated_url(args.url, env_mode):
-        shown = args.url if not _has_forbidden_url_chars(args.url) else "<redacted: forbidden characters>"
-        print(f"refusing non-isolated SFU --url for {env_mode} mode (approved loopback or dev SFU only): {shown}", file=sys.stderr)
+        shown = (
+            args.url
+            if not _has_forbidden_url_chars(args.url)
+            else "<redacted: forbidden characters>"
+        )
+        print(
+            f"refusing non-isolated SFU --url for {env_mode} mode (approved loopback or dev SFU only): {shown}",
+            file=sys.stderr,
+        )
         return 2
     credentials, refusal = _read_bound_credentials(env_mode)
     if refusal:
@@ -660,9 +674,17 @@ def main() -> int:
         help="local (loopback only) or dev (allowlisted dev SFU only); required, no default",
     )
     parser.add_argument("--package", default=None, help="defaults to LINGOSPEAK_AVATAR_PACKAGE")
-    parser.add_argument("--solo", action="store_true", help="run only the single-room 10 s scenario")
-    parser.add_argument("--jsonl", default=None, help="also write one v2 envelope JSON line per scenario result")
-    parser.add_argument("--run-id", default=None, help="run id for JSONL envelopes (default: live-integration-<stamp>)")
+    parser.add_argument(
+        "--solo", action="store_true", help="run only the single-room 10 s scenario"
+    )
+    parser.add_argument(
+        "--jsonl", default=None, help="also write one v2 envelope JSON line per scenario result"
+    )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="run id for JSONL envelopes (default: live-integration-<stamp>)",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=os.environ.get("LINGOSPEAK_LOG", "WARNING"))
     return asyncio.run(main_async(args))
