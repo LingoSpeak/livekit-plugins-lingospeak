@@ -115,7 +115,7 @@ def test_sent_film_position_never_goes_back(
 
         async def more_pictures(count: int) -> None:
             target = len(sent()) + count
-            await _wait_until(lambda: len(sent()) >= target)
+            await _wait_until(lambda: len(sent()) >= target, progress=lambda: len(sent()))
 
         async def reply() -> None:
             for frame in tone_frames(24000, 1.2):
@@ -128,7 +128,9 @@ def test_sent_film_position_never_goes_back(
             for _ in range(2):
                 before = speech_sent()
                 producers.append(asyncio.create_task(reply()))
-                await _wait_until(lambda: speech_sent() >= before + stop_after)
+                await _wait_until(
+                    lambda: speech_sent() >= before + stop_after, progress=speech_sent
+                )
                 producers[-1].cancel()
                 runner._on_clear_buffer()
                 if second_stop is not None:
