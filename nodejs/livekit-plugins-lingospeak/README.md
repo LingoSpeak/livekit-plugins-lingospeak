@@ -4,6 +4,14 @@ LingoSpeak avatar plugin for LiveKit Agents (Node): send the agent's speech
 audio to the avatar and get a lip-synced talking avatar participant out, with
 synchronized video and speech audio tracks.
 
+This package draws nothing itself: it only sends speech to the Python
+avatar worker
+([`livekit-plugins-lingospeak`](https://github.com/LingoSpeak/livekit-plugins-lingospeak/tree/main/python/livekit-plugins-lingospeak)),
+which draws the picture through a companion renderer program. That program is
+tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and newer) and on Macs with
+Apple silicon; on Intel Macs it is built but not tested; Linux ARM and Windows
+are not supported.
+
 Status: published to npm as
 [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak).
 

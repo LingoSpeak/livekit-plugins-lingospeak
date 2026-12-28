@@ -10,7 +10,7 @@ This repository holds two packages on one shared version:
 
 - **Python** ([`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak)),
   published to PyPI as `livekit-plugins-lingospeak`. It carries both the
-  sender side and the avatar worker. Requires Python 3.11 or later. Its
+  sender side and the avatar worker. Requires Python 3.11 to 3.14. Its
   [README](python/livekit-plugins-lingospeak/README.md) covers install,
   the full quickstart, usage, and the credential rules.
 - **Node** ([`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak)),
@@ -45,13 +45,20 @@ npm install @lingospeak/livekit-plugin-lingospeak @livekit/agents @livekit/rtc-n
 The supported peer ranges are declared in
 [`package.json`](nodejs/livekit-plugins-lingospeak/package.json).
 
-A companion renderer program renders the avatar. It is installed
+The picture is drawn by the Python avatar worker (the LiveKit or Pipecat
+plugin) through a companion renderer program. The Node package draws nothing
+itself: it only sends speech to that worker. The renderer program is installed
 separately for your platform and pointed to by config, environment
 variable, or `PATH`. The packages never download or embed it. See
 [Companion renderer program](python/livekit-plugins-lingospeak/README.md#companion-renderer-program)
 in the Python README, and the
-[platforms guide](https://docs.lingospeak.ai/platforms/livekit) for the
-current download.
+[platforms guide](https://docs.lingospeak.ai/platforms/livekit) for
+supported platforms. The current download is on this repository's
+[releases page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases).
+
+The renderer program is tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and
+newer) and on Macs with Apple silicon. On Intel Macs it is built but not
+tested. Linux ARM and Windows are not supported.
 
 ## Quickstart
 
@@ -102,15 +109,11 @@ every push and pull request, and daily.
 # requirements-dev.txt + constraints-dev.txt pin the test tooling and
 # its transitive versions for this repository's own environments only,
 # never end-user installs)
-python3 scripts/sync_version.py --check
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints-dev.txt -r python/livekit-plugins-lingospeak/requirements-dev.txt
-uv pip install --python .venv/bin/python -c python/livekit-plugins-lingospeak/constraints.txt -e python/livekit-plugins-lingospeak
-.venv/bin/pyright --pythonpath .venv/bin/python -p python/livekit-plugins-lingospeak
-.venv/bin/python -m pytest python/livekit-plugins-lingospeak/tests/
+# create .venv as described in CONTRIBUTING.md, then:
+bash scripts/check.sh
 
 # Node (in nodejs/livekit-plugins-lingospeak/)
-npm install
+npm ci
 npm run typecheck
 npm test
 npm run build
@@ -118,10 +121,8 @@ npm pack --dry-run
 ```
 
 Prerequisites: Python 3.12 and uv for the checks above (the packages
-themselves support Python 3.11 or later); Node >= 22 and npm. The
-`uv venv` creation is for a fresh checkout: skip it when `.venv`
-already exists (re-running it fails). The Python command runs the
-whole `tests/` suite, including the version-sync tests and the
+themselves support Python 3.11 to 3.14); Node >= 22 and npm. The
+Python command runs both `tests/` suites, including the version-sync tests and the
 live-integration guard tests (offline), plus the real-SFU two-agent
 test, which skips itself when no `livekit-server` binary is present
 (set `LIVEKIT_SERVER_BIN` or put one on `PATH` to run it); cases that

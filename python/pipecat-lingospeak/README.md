@@ -15,6 +15,10 @@ variable, or `PATH`. The packages never download or embed it. It carries the
 same version as the LiveKit plugin it builds on, and the two are tested
 against each other.
 
+The renderer program is tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and
+newer) and on Macs with Apple silicon. On Intel Macs it is built but not
+tested. Linux ARM and Windows are not supported.
+
 ## Install
 
 This package is not yet published to a registry. Until it is, install it
@@ -26,7 +30,7 @@ pip install ./python/livekit-plugins-lingospeak ./python/pipecat-lingospeak
 
 Requires a Pipecat AI version in the supported range (declared in
 [`pyproject.toml`](pyproject.toml); the install resolves compatible versions
-beside the stack you already run) and Python 3.11 or later. Tested with
+beside the stack you already run) and Python 3.11 to 3.14. Tested with
 `pipecat-ai` 1.19.0 on Python 3.12.
 
 ## Usage
