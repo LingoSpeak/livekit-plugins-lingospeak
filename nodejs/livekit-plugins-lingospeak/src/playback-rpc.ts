@@ -60,9 +60,7 @@ export interface PlaybackRpcInvocationData {
   payload: string;
 }
 
-export type PlaybackRpcHandler = (
-  data: PlaybackRpcInvocationData,
-) => Promise<string>;
+export type PlaybackRpcHandler = (data: PlaybackRpcInvocationData) => Promise<string>;
 
 /**
  * The public `AudioOutput` surface the handlers forward to. A
@@ -203,7 +201,13 @@ export function parsePlaybackFinishedPayload(
       : undefined;
   const monotonicMs = finiteNumberOr(monotonicNow(), 0);
   const receivedAtMs = finiteNumberOr(now(), monotonicMs);
-  return { playbackPosition, interrupted, synchronizedTranscript, receivedAtMs, monotonicMs };
+  return {
+    playbackPosition,
+    interrupted,
+    synchronizedTranscript,
+    receivedAtMs,
+    monotonicMs,
+  };
 }
 
 const SCHEDULED_WIRE_KEYS = [
@@ -360,7 +364,15 @@ export function parsePlaybackScheduledPayload(
   }
   const monotonicMs = finiteNumberOr(monotonicNow(), 0);
   const receivedAtMs = finiteNumberOr(now(), monotonicMs);
-  return { playAtMs, segmentSeq, frameIndex, sampleRate, samplesPerFrame, receivedAtMs, monotonicMs };
+  return {
+    playAtMs,
+    segmentSeq,
+    frameIndex,
+    sampleRate,
+    samplesPerFrame,
+    receivedAtMs,
+    monotonicMs,
+  };
 }
 
 /**

@@ -11,11 +11,7 @@ import { AudioFrame } from "@livekit/rtc-node";
  * stream attributes.
  */
 
-export type PcmSamples =
-  | Int16Array
-  | Float32Array
-  | Float64Array
-  | Uint8Array;
+export type PcmSamples = Int16Array | Float32Array | Float64Array | Uint8Array;
 
 export function validateSampleRate(
   sampleRate: unknown,
@@ -37,9 +33,7 @@ export function validateSampleRate(
 
 export function validateNumChannels(numChannels: unknown): number {
   if (numChannels !== 1 && numChannels !== 2) {
-    throw new RangeError(
-      `numChannels must be 1 or 2, got ${String(numChannels)}`,
-    );
+    throw new RangeError(`numChannels must be 1 or 2, got ${String(numChannels)}`);
   }
   return numChannels;
 }
@@ -113,11 +107,8 @@ export class PcmSegmentBuffer {
     validateNumChannels(numChannels);
     const values = this.#toInt16(samples);
     const combined =
-      this.#sampleCarry.length === 0
-        ? values
-        : concatInt16(this.#sampleCarry, values);
-    const usableLength =
-      Math.floor(combined.length / numChannels) * numChannels;
+      this.#sampleCarry.length === 0 ? values : concatInt16(this.#sampleCarry, values);
+    const usableLength = Math.floor(combined.length / numChannels) * numChannels;
     this.#sampleCarry = combined.slice(usableLength);
     if (usableLength === combined.length) {
       return combined;
@@ -158,9 +149,7 @@ export class PcmSegmentBuffer {
     combined.set(samples, this.#byteCarry.length);
     const usableLength = combined.length - (combined.length % 2);
     this.#byteCarry =
-      usableLength === combined.length
-        ? new Uint8Array(0)
-        : combined.slice(usableLength);
+      usableLength === combined.length ? new Uint8Array(0) : combined.slice(usableLength);
     const out = new Int16Array(usableLength / 2);
     for (let i = 0; i < out.length; i += 1) {
       const low = combined[i * 2]!;
@@ -183,10 +172,7 @@ function concatInt16(a: Int16Array, b: Int16Array): Int16Array {
  * One-shot conversion used by tests: converts with a fresh buffer, so a
  * trailing odd byte or partial multi-channel frame is dropped.
  */
-export function pcmToInt16Interleaved(
-  samples: PcmSamples,
-  numChannels = 1,
-): Int16Array {
+export function pcmToInt16Interleaved(samples: PcmSamples, numChannels = 1): Int16Array {
   return new PcmSegmentBuffer().push(samples, numChannels);
 }
 
@@ -209,12 +195,7 @@ export function chunkToFrames(
   for (let offset = 0; offset < data.length; offset += frameLength) {
     const chunk = data.slice(offset, offset + frameLength);
     frames.push(
-      new AudioFrame(
-        chunk,
-        sampleRate,
-        numChannels,
-        chunk.length / numChannels,
-      ),
+      new AudioFrame(chunk, sampleRate, numChannels, chunk.length / numChannels),
     );
   }
   return frames;

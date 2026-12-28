@@ -97,9 +97,7 @@ export interface PushPcmOptions {
  * credentials and order; a server left with no URLs is dropped. The
  * input servers are not mutated.
  */
-export function filterNonTlsIceServers(
-  iceServers: readonly IceServer[],
-): IceServer[] {
+export function filterNonTlsIceServers(iceServers: readonly IceServer[]): IceServer[] {
   const filtered: IceServer[] = [];
   for (const server of iceServers) {
     const urls = server.urls.filter(
@@ -133,9 +131,7 @@ export function filterNonTlsIceServers(
  * (`GATHER_CONTINUALLY`) over all transports (`TRANSPORT_ALL`) with
  * the filtered servers.
  */
-export function nonTlsRtcConfig(
-  iceServers: readonly IceServer[],
-): RtcConfiguration {
+export function nonTlsRtcConfig(iceServers: readonly IceServer[]): RtcConfiguration {
   const filtered = filterNonTlsIceServers(iceServers);
   if (filtered.length === 0) {
     throw new Error(
@@ -164,9 +160,7 @@ function logSetStateFailure(
   }
 }
 
-function pushedDurationSeconds(
-  output: DataStreamAudioOutput,
-): number | undefined {
+function pushedDurationSeconds(output: DataStreamAudioOutput): number | undefined {
   const holder = output as unknown as Record<string, unknown>;
   const value = holder.pushedDuration;
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -444,10 +438,7 @@ export class LingospeakAvatarSession extends AvatarSession {
       }
       this.#lastHeardMs = Math.round(event.playbackPosition * 1000);
       this.#finishedSegmentOrdinal += 1;
-      if (
-        event.interrupted &&
-        this.#finishedSegmentOrdinal === this.#segmentOrdinal
-      ) {
+      if (event.interrupted && this.#finishedSegmentOrdinal === this.#segmentOrdinal) {
         this.#resetSegmentTracking();
       }
       this.#emitPlayback("playbackFinished", event);
@@ -625,8 +616,7 @@ export class LingospeakAvatarSession extends AvatarSession {
       didSettleFail = true;
     }
     const wasOpen = this.#segmentOpen;
-    const flushedPending =
-      this.#finishedSegmentOrdinal < this.#segmentOrdinal;
+    const flushedPending = this.#finishedSegmentOrdinal < this.#segmentOrdinal;
     this.#resetSegmentTracking();
     const output = this.#audioOutput;
     if (!wasOpen && !flushedPending) {
@@ -856,10 +846,7 @@ export class LingospeakAvatarSession extends AvatarSession {
     let attemptedVersion = this.#desiredStateVersion;
     let attemptedGeneration = this.#senderGeneration;
     try {
-      while (
-        this.#senderRoom !== null &&
-        this.#desiredState !== this.#sentState
-      ) {
+      while (this.#senderRoom !== null && this.#desiredState !== this.#sentState) {
         const state = this.#desiredState;
         const room = this.#senderRoom;
         attemptedVersion = this.#desiredStateVersion;
@@ -925,14 +912,8 @@ export class LingospeakAvatarSession extends AvatarSession {
     this.#wiredAgentSession = agentSession;
     this.#userState = agentSession.userState || "listening";
     this.#agentState = agentSession.agentState || "initializing";
-    agentSession.on(
-      AgentSessionEventTypes.UserStateChanged,
-      this.#onUserStateChanged,
-    );
-    agentSession.on(
-      AgentSessionEventTypes.AgentStateChanged,
-      this.#onAgentStateChanged,
-    );
+    agentSession.on(AgentSessionEventTypes.UserStateChanged, this.#onUserStateChanged);
+    agentSession.on(AgentSessionEventTypes.AgentStateChanged, this.#onAgentStateChanged);
     this.#applyWiredState();
   }
 
@@ -943,10 +924,7 @@ export class LingospeakAvatarSession extends AvatarSession {
     }
     this.#wiredAgentSession = null;
     try {
-      agentSession.off(
-        AgentSessionEventTypes.UserStateChanged,
-        this.#onUserStateChanged,
-      );
+      agentSession.off(AgentSessionEventTypes.UserStateChanged, this.#onUserStateChanged);
     } catch {
       // Listener removal is best-effort, mirroring the Python unwire.
     }
@@ -1178,9 +1156,7 @@ export class LingospeakAvatarSession extends AvatarSession {
    * The timeout defaults to 30,000 ms (inherited from the base class);
    * pass `{ timeout: null }` to wait indefinitely.
    */
-  override async waitForJoin(options?: {
-    timeout?: number | null;
-  }): Promise<void> {
+  override async waitForJoin(options?: { timeout?: number | null }): Promise<void> {
     try {
       await super.waitForJoin(options);
     } catch (error) {
