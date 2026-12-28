@@ -2077,6 +2077,20 @@ class LingospeakVideoGenerator(
                     if (shown := self._yield_segment()) is not None:
                         shown.hold_run = 0
                 if frame.idle and self._held_sound_segment() is not None:
+                    # An idle stand-in queued ahead of a speech picture
+                    # that is already here is no picture at all: the poke
+                    # that drew it ran before the next feed landed, so
+                    # the engine had nothing drawable and handed out its
+                    # rest stand-in between two speech pictures. Dropping
+                    # it without taking a presentation slot presents the
+                    # queued speech picture in this slot, in step with
+                    # its sound; holding the last picture and playing
+                    # held sound instead would run the sound ahead and
+                    # drop that speech picture as late.
+                    if any(not queued.idle for queued in self._queue) or any(
+                        not queued.idle for queued in self._pending
+                    ):
+                        continue
                     # An idle stand-in while the reply's sound is waiting
                     # for its picture: hold the last picture instead.
                     stop, item = await self._repeat_frame_paced(

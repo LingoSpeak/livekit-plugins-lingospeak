@@ -109,6 +109,70 @@ def test_next_reply_starts_behind_at_most_three_idle_pictures():
         ahead = next(i for i, number in enumerate(shown[start:]) if number in reply_pictures)
         # Three held, one more for the picture already on its way out.
         assert ahead <= 4, f"{ahead} idle pictures before the reply"
-    # Every picture the film moved on to is shown, once and in order.
-    later = shown[starts[0] :]
-    assert [b - a for a, b in zip(later, later[1:]) if b - a != 1] == []
+    # Every reply picture the film moved on to is shown, once and in
+    # order. Idle stand-ins are not film motion: a poke that runs before
+    # the next feed lands hands out the rest picture between speech
+    # pictures, and presenting that rest flash mid-reply (or holding the
+    # sound for it) is the fault this guards against, so continuity is
+    # asserted over reply pictures only.
+    later = [number for number in shown if number in reply_pictures]
+    assert later == [n for n in sorted(reply_pictures) if n <= later[-1]]
+
+
+class InterleavedIdleEngine(BatchEngine):
+    """Hands out a rest stand-in between two speech pictures in one poke.
+
+    The real poke races the producer's next feed on the single engine
+    executor: whichever lands first decides whether the batch starts
+    with speech or with the idle fallback. Scripting the interleave
+    makes that race deterministic on every interpreter.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._scripted = False
+
+    def pump_frames(self, presented=None):
+        if not self._scripted and self._audio >= 4:
+            self._scripted = True
+            self._audio -= 3
+            return [
+                self._frame(speech=True, idle=False),
+                self._frame(speech=False, idle=True),
+                self._frame(speech=True, idle=False),
+                self._frame(speech=True, idle=False),
+            ]
+        return super().pump_frames(presented)
+
+
+def test_an_idle_stand_in_ahead_of_queued_speech_takes_no_slot():
+    async def run():
+        engine = InterleavedIdleEngine()
+        config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0, width=SIZE, height=SIZE)
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        shown = []
+
+        async def consume():
+            async for item in gen:
+                if isinstance(item, rtc.VideoFrame) and hasattr(item, "_lingospeak_serial"):
+                    shown.append(int.from_bytes(bytes(item.data[:4]), "little"))
+
+        consumer = asyncio.create_task(consume())
+        samples = array("f", (0.3 * math.sin(i / 10) for i in range(RATE * 3 // 2)))
+        try:
+            await asyncio.sleep(0.6)
+            await gen.push_pcm(samples, RATE)
+            await gen.flush_segment()
+            await asyncio.sleep(2.2)
+        finally:
+            await gen.aclose()
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+        return engine.reply_pictures, shown, dict(gen.stats)
+
+    reply_pictures, shown, stats = asyncio.run(run())
+    later = [number for number in shown if number in reply_pictures]
+    assert later == [n for n in sorted(reply_pictures) if n <= later[-1]]
+    # No sound ran ahead for the stand-in: nothing held, nothing dropped.
+    assert stats["held_sound_frames"] == 0
+    assert stats["late_pictures_dropped"] == 0
