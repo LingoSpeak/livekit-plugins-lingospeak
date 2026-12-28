@@ -23,11 +23,12 @@ config; this package never downloads or embeds it.
 ### Companion renderer program
 
 This package does not include the program that renders the avatar.
-Install it separately for your platform: download the current release
-from this repository's
-[releases page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases)
-(macOS universal and Linux x86_64 tarballs, with SHA256SUMS), verify it
-against the sums, and point the plugin at it with
+Install it separately for your platform: download a renderer tarball
+(macOS universal or Linux x86_64) from this repository's
+[releases page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases).
+Today the helper tarballs are attached to release v0.3.0 (helper 0.2.73,
+with SHA256SUMS); helper 0.2.73 is verified to run with plugin 0.3.15.
+Verify the download against the sums, and point the plugin at it with
 `LingospeakAvatarConfig(helper_binary=...)`, the
 `LINGOSPEAK_HELPER_BIN` environment variable, or by putting the program on
 `PATH`.
