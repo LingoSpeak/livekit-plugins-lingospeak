@@ -101,10 +101,12 @@ MIT. See [LICENSE](LICENSE). Dependency advisory notes are in
 
 ### Checks (run locally)
 
-Run every check locally before pushing or merging. The compat workflow
-in [`.github/workflows/compat.yml`](.github/workflows/compat.yml)
-additionally resolves against the newest published framework releases on
-every push and pull request, and daily.
+Run every check locally before pushing or merging. GitHub Actions run
+the portable checks on every push and pull request
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)); the daily
+workflow in [`.github/workflows/daily.yml`](.github/workflows/daily.yml)
+additionally resolves against the newest published framework releases
+and installs the published packages.
 
 ```sh
 # Python (from the repository root; see RELEASE.md for the release gates;

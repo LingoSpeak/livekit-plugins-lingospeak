@@ -90,9 +90,10 @@ livekit-server --version   # or set LIVEKIT_SERVER_BIN=/path/to/livekit-server
 
 Locally the server uses a free port block inside 21400-21499. Pin the
 signalling port with `LIVEKIT_SERVER_PORT` (for example `7880`).
-The compat workflow (`.github/workflows/compat.yml`) runs the Python
-suite and the Node checks on GitHub runners, and daily against the
-newest published framework releases. This real-SFU test is not part of
-that workflow: put a prebuilt server binary on `PATH` (or set
+The CI workflow (`.github/workflows/ci.yml`) runs the Python
+suite and the Node checks on GitHub runners, including this real-SFU
+test against a downloaded server binary, and the daily workflow
+additionally runs against the newest published framework releases.
+Put a prebuilt server binary on `PATH` (or set
 `LIVEKIT_SERVER_BIN`), install the package as above, and run the same
 pytest command locally.
