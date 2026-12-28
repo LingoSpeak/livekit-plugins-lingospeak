@@ -34,7 +34,9 @@ describe("single version source", () => {
     const manifest = JSON.parse(readFileSync(join(NODE_DIR, "package.json"), "utf8")) as {
       version: string;
     };
-    const lock = JSON.parse(readFileSync(join(NODE_DIR, "package-lock.json"), "utf8")) as {
+    const lock = JSON.parse(
+      readFileSync(join(NODE_DIR, "package-lock.json"), "utf8"),
+    ) as {
       version: string;
       packages: Record<string, { version: string }>;
     };

@@ -56,7 +56,12 @@ function resetSdkRpcStatics(): void {
   sdk._playbackStartedHandlers = {};
 }
 
-function frame(sampleRate: number, channels: number, samples: number, fill: number): AudioFrame {
+function frame(
+  sampleRate: number,
+  channels: number,
+  samples: number,
+  fill: number,
+): AudioFrame {
   return new AudioFrame(
     new Int16Array(samples * channels).fill(fill),
     sampleRate,
@@ -117,10 +122,7 @@ describe("DataStreamAudioOutput -> mock receiver", () => {
       num_channels: "1",
     });
     expect(concatChunks(segment.chunks)).toEqual(
-      concatChunks([
-        new Uint8Array(f1.data.buffer),
-        new Uint8Array(f2.data.buffer),
-      ]),
+      concatChunks([new Uint8Array(f1.data.buffer), new Uint8Array(f2.data.buffer)]),
     );
   });
 
@@ -172,9 +174,9 @@ describe("DataStreamAudioOutput -> mock receiver", () => {
     output.flush();
     await nextTick();
 
-    await expect(
-      room.receiver.notifyPlaybackFinished(1.5, false, "hello"),
-    ).resolves.toBe("ok");
+    await expect(room.receiver.notifyPlaybackFinished(1.5, false, "hello")).resolves.toBe(
+      "ok",
+    );
     expect(finished).toEqual([
       { playbackPosition: 1.5, interrupted: false, synchronizedTranscript: "hello" },
     ]);
@@ -263,10 +265,7 @@ describe("DataStreamAudioOutput -> mock receiver", () => {
     const session = new LingospeakAvatarSession({
       destinationIdentity: DESTINATION,
     });
-    await session.start(
-      agent as unknown as AgentSession,
-      room as unknown as Room,
-    );
+    await session.start(agent as unknown as AgentSession, room as unknown as Room);
 
     const discarded = new Int16Array(6400).fill(7);
     await session.pushPcm(discarded, 16000);
