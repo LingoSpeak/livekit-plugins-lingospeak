@@ -6,7 +6,8 @@
   "author": "SHi-ON",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/LingoSpeak/livekit-plugins-lingospeak.git"
+    "url": "git+https://github.com/LingoSpeak/livekit-plugins-lingospeak.git",
+    "directory": "nodejs/livekit-plugins-lingospeak"
   },
   "type": "module",
   "engines": {
@@ -29,17 +30,26 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "coverage": "vitest run --coverage"
   },
   "peerDependencies": {
     "@livekit/agents": "^1.11.0",
     "@livekit/rtc-node": "^1.2.4"
   },
   "devDependencies": {
+    "@eslint/js": "10.0.1",
     "@livekit/agents": "1.12.1",
     "@livekit/rtc-node": "1.2.4",
     "@types/node": "22.20.8",
+    "@vitest/coverage-v8": "5.1.2",
+    "eslint": "10.17.0",
+    "prettier": "3.10.3",
     "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
     "vitest": "5.1.2"
   },
   "overrides": {
