@@ -1,1 +1,0 @@
-^python/livekit-plugins-lingospeak/tests/test_metering\.py$
