@@ -16,7 +16,6 @@ import asyncio
 import threading
 import types
 
-import pytest
 from livekit import rtc
 
 from livekit.plugins.lingospeak import (
@@ -55,9 +54,7 @@ class _BlockingRoom(FakeRoom):
 
     async def connect(self, url, token) -> None:
         self.connect_entered.set()
-        await asyncio.get_running_loop().run_in_executor(
-            None, self.connect_release.wait, 10
-        )
+        await asyncio.get_running_loop().run_in_executor(None, self.connect_release.wait, 10)
         self._connected = True
 
     async def disconnect(self) -> None:
@@ -91,9 +88,7 @@ def test_worker_start_overlaps_generator_creation_with_connect(monkeypatch) -> N
         return room
 
     monkeypatch.setattr(rtc, "Room", _room_factory)
-    monkeypatch.setattr(
-        avatar_module, "LingospeakVideoGenerator", _blocking_generator_class()
-    )
+    monkeypatch.setattr(avatar_module, "LingospeakVideoGenerator", _blocking_generator_class())
 
     async def scenario() -> None:
         worker = AvatarWorker(
@@ -141,9 +136,7 @@ def test_session_start_overlaps_generator_creation_with_connect(monkeypatch) -> 
         return room
 
     monkeypatch.setattr(rtc, "Room", _room_factory)
-    monkeypatch.setattr(
-        avatar_module, "LingospeakVideoGenerator", _blocking_generator_class()
-    )
+    monkeypatch.setattr(avatar_module, "LingospeakVideoGenerator", _blocking_generator_class())
 
     async def scenario() -> None:
         session = LingospeakAvatarSession(
@@ -155,9 +148,7 @@ def test_session_start_overlaps_generator_creation_with_connect(monkeypatch) -> 
             )
         )
         try:
-            task = asyncio.create_task(
-                session.start(_StartFakeAgentSession(), _StartFakeRoom())
-            )
+            task = asyncio.create_task(session.start(_StartFakeAgentSession(), _StartFakeRoom()))
             for _ in range(200):
                 if rooms:
                     break
@@ -200,9 +191,7 @@ def test_worker_start_uses_supplied_engine_without_creating_one(monkeypatch) -> 
         raise AssertionError("create_engine called despite a supplied engine")
 
     monkeypatch.setattr(rtc, "Room", _ImmediateRoom)
-    monkeypatch.setattr(
-        LingospeakAvatarConfig, "create_engine", _forbidden_create_engine
-    )
+    monkeypatch.setattr(LingospeakAvatarConfig, "create_engine", _forbidden_create_engine)
 
     supplied = FakeEngine()
 
@@ -211,9 +200,7 @@ def test_worker_start_uses_supplied_engine_without_creating_one(monkeypatch) -> 
             LingospeakAvatarConfig(avatar_package="unused", sender_identity=BOUND)
         )
         try:
-            await worker.start(
-                url="wss://127.0.0.1:7880", token="worker-token", engine=supplied
-            )
+            await worker.start(url="wss://127.0.0.1:7880", token="worker-token", engine=supplied)
             assert worker._generator._engine is supplied
         finally:
             await worker.aclose()

@@ -218,6 +218,7 @@ async def aclose_quietly(agen) -> None:
     except Exception:
         pass
 
+
 def test_segment_ends_when_pump_drains_before_flush_arrives():
     async def scenario() -> None:
         fake = FakeEngine()
@@ -239,6 +240,7 @@ def test_segment_ends_when_pump_drains_before_flush_arrives():
             await gen.aclose()
 
     asyncio.run(scenario())
+
 
 def test_segment_ends_when_idle_draws_fail_after_drain():
     class FailingIdleEngine(FakeEngine):
@@ -407,9 +409,7 @@ def test_anchored_helper_drops_the_kept_tail_legacy_preserves_it() -> None:
                 await gen.push_audio(frame)
             silent = array("f", [0.0] * 3840)
             await gen.push_audio(
-                rtc.AudioFrame(
-                    float_to_int16_bytes(silent), 24000, 1, len(silent)
-                )
+                rtc.AudioFrame(float_to_int16_bytes(silent), 24000, 1, len(silent))
             )
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
             await asyncio.wait_for(agen.__anext__(), timeout=5)
@@ -679,12 +679,36 @@ def test_config_reads_only_named_environment_variables(monkeypatch):
     assert explicit.resolved_url() == "wss://other.invalid"
 
 
-def test_subprocess_engine_refuses_a_binary_that_exits_before_ready():
+def _exiting_helper(tmp_path, code: int) -> str:
+    helper = tmp_path / f"exiting_helper{code}.py"
+    helper.write_text(f"#!{sys.executable}\nimport sys\nsys.exit({code})\n")
+    helper.chmod(0o755)
+    return str(helper)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the helper subprocess needs POSIX pipes")
+def test_subprocess_engine_refuses_a_helper_that_exits_before_ready(tmp_path):
     with pytest.raises(EngineError, match="exited before ready"):
-        SubprocessEngine("/usr/bin/false", "unused.lsavatar")
+        SubprocessEngine(_exiting_helper(tmp_path, 1), "unused.lsavatar")
 
     with pytest.raises(EngineError, match="cannot start"):
         SubprocessEngine("/nonexistent/lingospeak-avatar-helper", "unused.lsavatar")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the helper protocol needs POSIX pipes")
+@pytest.mark.parametrize("symbol", ["GLIBC_2.38", "GLIBCXX_3.4.32"])
+def test_subprocess_engine_names_the_oldest_system_when_the_loader_refuses(tmp_path, symbol):
+    loader_line = (
+        f"lingospeak-avatar-helper: /lib/x86_64-linux-gnu/libc.so.6: "
+        f"version `{symbol}' not found (required by lingospeak-avatar-helper)"
+    )
+    helper = tmp_path / "old_system_helper.py"
+    helper.write_text(f"#!{sys.executable}\nimport sys\nsys.exit({loader_line!r})\n")
+    helper.chmod(0o755)
+
+    with pytest.raises(EngineError, match="use Ubuntu 24.04 or Debian 13 and newer") as raised:
+        SubprocessEngine(helper, "unused.lsavatar")
+    assert symbol not in str(raised.value)
 
 
 def _make_stderr_engine(payload: bytes) -> SubprocessEngine:
@@ -715,11 +739,8 @@ def test_helper_stderr_lines_forward_to_plugin_log_at_info_capped(caplog) -> Non
     assert len(capped) == 1
     assert capped[0].endswith("[truncated]")
     assert "x" * 600 not in capped[0]
-    assert (
-        len(capped[0])
-        <= len("lingospeak helper stderr: ")
-        + _HELPER_STDERR_LOG_MAX_CHARS
-        + len("…[truncated]")
+    assert len(capped[0]) <= len("lingospeak helper stderr: ") + _HELPER_STDERR_LOG_MAX_CHARS + len(
+        "…[truncated]"
     )
     tail = engine._stderr_tail()
     assert anchor in tail
@@ -750,9 +771,7 @@ def test_helper_stderr_forwarding_is_rate_limited_with_summary(caplog) -> None:
     )
 
     caplog.clear()
-    engine._proc.stderr = io.BytesIO(
-        b"avatar-anchor kind=idle serial=9 outcome=hit anchor=9\n"
-    )
+    engine._proc.stderr = io.BytesIO(b"avatar-anchor kind=idle serial=9 outcome=hit anchor=9\n")
     engine._stderr_log_window_start -= _HELPER_STDERR_LOG_WINDOW_S + 1
     with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
         engine._drain_stderr()
@@ -760,11 +779,12 @@ def test_helper_stderr_forwarding_is_rate_limited_with_summary(caplog) -> None:
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert any(f"suppressed {overflow} lines" in message for message in messages)
     assert any(
-        "avatar-anchor kind=idle serial=9 outcome=hit anchor=9" in message
-        for message in messages
+        "avatar-anchor kind=idle serial=9 outcome=hit anchor=9" in message for message in messages
     )
     assert engine._stderr_log_suppressed == 0
-_FAKE_HELPER = '''
+
+
+_FAKE_HELPER = """
 import os, signal, struct, sys, time
 HEADER = struct.Struct("<BI")
 FRAME_HDR = struct.Struct("<IIIIB")
@@ -798,7 +818,7 @@ while True:
         send(8)
     elif kind == 5:
         send(7, idle_payload()); send(8)
-'''
+"""
 
 
 def _write_fake_helper(tmp_path) -> str:
@@ -815,6 +835,7 @@ def _reap_helper(engine) -> None:
         proc.wait(timeout=5)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the helper subprocess needs POSIX pipes")
 def test_subprocess_engine_pump_times_out_when_helper_never_answers(tmp_path, monkeypatch):
     monkeypatch.setenv("LINGOSPEAK_FAKE_HELPER_MODE", "wedge")
     engine = SubprocessEngine(_write_fake_helper(tmp_path), "unused.lsavatar", io_timeout=0.5)
@@ -837,6 +858,7 @@ def test_subprocess_engine_pump_times_out_when_helper_never_answers(tmp_path, mo
         _reap_helper(engine)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the helper subprocess needs POSIX pipes")
 def test_subprocess_engine_close_kills_helper_that_ignores_sigterm(tmp_path, monkeypatch):
     monkeypatch.setenv("LINGOSPEAK_FAKE_HELPER_MODE", "wedge_ignore_term")
     engine = SubprocessEngine(_write_fake_helper(tmp_path), "unused.lsavatar", io_timeout=0.5)
@@ -854,6 +876,7 @@ def test_subprocess_engine_close_kills_helper_that_ignores_sigterm(tmp_path, mon
         _reap_helper(engine)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the helper subprocess needs POSIX pipes")
 def test_subprocess_engine_roundtrip_with_answering_helper(tmp_path, monkeypatch):
     monkeypatch.setenv("LINGOSPEAK_FAKE_HELPER_MODE", "ok")
     engine = SubprocessEngine(_write_fake_helper(tmp_path), "unused.lsavatar", io_timeout=5.0)
@@ -891,12 +914,8 @@ def _pipe_engine(monkeypatch, select_fn, *, io_timeout: float = 10.0):
         timeouts.append(timeout)
         return select_fn(clock, rlist, wlist, timeout)
 
-    monkeypatch.setattr(
-        _engine_module, "time", SimpleNamespace(monotonic=clock.monotonic)
-    )
-    monkeypatch.setattr(
-        _engine_module, "select", SimpleNamespace(select=recording_select)
-    )
+    monkeypatch.setattr(_engine_module, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(_engine_module, "select", SimpleNamespace(select=recording_select))
     engine = object.__new__(SubprocessEngine)
     engine._lock = threading.Lock()
     engine._closed = False
@@ -958,9 +977,7 @@ def test_blocking_write_times_out_naming_write_phase(monkeypatch):
 
     engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn, io_timeout=3.0)
     try:
-        with pytest.raises(
-            EngineError, match="timed out after 3s waiting to write to the helper"
-        ):
+        with pytest.raises(EngineError, match="timed out after 3s waiting to write to the helper"):
             engine.feed(array("f", [0.0] * 640), 16000)
         assert engine.broken
         assert timeouts == [3.0]
@@ -1029,9 +1046,7 @@ def test_generator_survives_engine_feed_failure():
         gen = make_generator(RaisingEngine())
         frame = next(tone_frames(16000, 0.04))
         await gen.push_audio(frame)  # must not raise out of the receiver loop
-        items = await asyncio.wait_for(
-            collect_until_segment_end(gen.__aiter__()), timeout=5
-        )
+        items = await asyncio.wait_for(collect_until_segment_end(gen.__aiter__()), timeout=5)
         assert isinstance(items[-1], AudioSegmentEnd)
         assert items[-1].interrupted is True
         await gen.aclose()
@@ -1048,9 +1063,7 @@ def test_generator_survives_engine_flush_failure():
         gen = make_generator(RaisingFlushEngine())
         await gen.push_audio(next(tone_frames(16000, 0.04)))
         await gen.flush_segment()  # must not raise out of the flush path
-        items = await asyncio.wait_for(
-            collect_until_segment_end(gen.__aiter__()), timeout=5
-        )
+        items = await asyncio.wait_for(collect_until_segment_end(gen.__aiter__()), timeout=5)
         assert isinstance(items[-1], AudioSegmentEnd)
         assert items[-1].interrupted is True
         await gen.aclose()
@@ -1069,9 +1082,7 @@ def test_generator_survives_buffered_feed_failure_on_flush():
         # attempt happens inside the flush, not the push.
         await gen.push_audio(next(tone_frames(16000, 0.02)))
         await gen.flush_segment()  # must not raise out of the flush path
-        items = await asyncio.wait_for(
-            collect_until_segment_end(gen.__aiter__()), timeout=5
-        )
+        items = await asyncio.wait_for(collect_until_segment_end(gen.__aiter__()), timeout=5)
         assert isinstance(items[-1], AudioSegmentEnd)
         assert items[-1].interrupted is True
         await gen.aclose()
@@ -1401,9 +1412,7 @@ class TestHostedMetering:
 
     @staticmethod
     def _total_served_s(session):
-        direct = TestHostedMetering._value_from(
-            session, ("total_served_s", "served_s")
-        )
+        direct = TestHostedMetering._value_from(session, ("total_served_s", "served_s"))
         if direct is not None:
             return direct
         from_stats = TestHostedMetering._value_from(
@@ -1424,9 +1433,7 @@ class TestHostedMetering:
             )
             if found is not None:
                 return found
-            found_ms = TestHostedMetering._value_from(
-                accumulator, ("total_served_ms", "served_ms")
-            )
+            found_ms = TestHostedMetering._value_from(accumulator, ("total_served_ms", "served_ms"))
             if found_ms is not None:
                 return found_ms / 1000.0
         return None
@@ -1489,10 +1496,7 @@ class TestHostedMetering:
             seqs = [env["seq"] for env in reporter.intervals if "seq" in env]
             if seqs:
                 assert seqs[0] == 1
-                assert all(
-                    later - earlier == 1
-                    for earlier, later in zip(seqs, seqs[1:])
-                )
+                assert all(later - earlier == 1 for earlier, later in zip(seqs, seqs[1:]))
 
         asyncio.run(scenario())
 
@@ -1510,9 +1514,7 @@ class TestHostedMetering:
             fake = FakeEngine()
             reporter = RecordingReporter()
             session = MeteringSession(LeaseGuard(None, enabled=True), reporter)
-            config = LingospeakAvatarConfig(
-                avatar_package="unused", fps=50.0, hosted_billing=True
-            )
+            config = LingospeakAvatarConfig(avatar_package="unused", fps=50.0, hosted_billing=True)
             gen = LingospeakVideoGenerator(config, engine=fake, metering=session)
             try:
                 assert gen.metering is not None
@@ -1542,12 +1544,8 @@ class TestHostedMetering:
             spawns.append(1)
             return FakeEngine()
 
-        monkeypatch.setattr(
-            LingospeakAvatarConfig, "create_engine", counting_create_engine
-        )
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", hosted_lease=self._lease()
-        )
+        monkeypatch.setattr(LingospeakAvatarConfig, "create_engine", counting_create_engine)
+        config = LingospeakAvatarConfig(avatar_package="unused", hosted_lease=self._lease())
         with pytest.raises(RuntimeError, match="no metering reporter"):
             LingospeakVideoGenerator(config)
         assert spawns == []
@@ -1586,10 +1584,7 @@ class TestHostedMetering:
 
                 items = await asyncio.wait_for(drain(), timeout=5)
                 assert isinstance(items, list)
-                assert (
-                    gen.stats["lease_stops"] >= 1
-                    or gen.stats["lease_dropped_audio"] >= 1
-                )
+                assert gen.stats["lease_stops"] >= 1 or gen.stats["lease_dropped_audio"] >= 1
                 for env in reporter.intervals:
                     assert (env.get("speaking_ms") or 0) <= (env.get("served_ms") or 0)
             finally:
@@ -1623,10 +1618,7 @@ class TestHostedMetering:
                 await gen.aclose()
             total_served = self._total_served_s(gen.metering)
             if total_served is None:
-                total_served = (
-                    sum(env.get("served_ms") or 0 for env in reporter.intervals)
-                    / 1000.0
-                )
+                total_served = sum(env.get("served_ms") or 0 for env in reporter.intervals) / 1000.0
             expected = gen.stats["frames_yielded"] * 0.04
             assert total_served <= expected + 0.04
             assert total_served >= expected - 0.04
@@ -1661,9 +1653,7 @@ class TestHostedMetering:
 
     def test_enabled_without_reporter_or_service_env_fails_loudly(self, monkeypatch):
         self._clear_env(monkeypatch)
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", hosted_lease=self._lease()
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", hosted_lease=self._lease())
         with pytest.raises(RuntimeError, match="no metering reporter"):
             config.validate_hosted_start()
         with pytest.raises(RuntimeError, match="no metering reporter"):
@@ -1675,9 +1665,7 @@ class TestHostedMetering:
         self._clear_env(monkeypatch)
         monkeypatch.setenv("LINGOSPEAK_BILLING_SERVICE_URL", "https://service.test")
         monkeypatch.setenv("LINGOSPEAK_SERVICE_TOKEN", "synthetic-token-for-test")
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", hosted_lease=self._lease()
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", hosted_lease=self._lease())
         config.validate_hosted_start()
         session = config.create_metering_session()
         assert session is not None
@@ -1686,9 +1674,7 @@ class TestHostedMetering:
     def test_partial_service_env_fails_loudly(self, monkeypatch):
         self._clear_env(monkeypatch)
         monkeypatch.setenv("LINGOSPEAK_BILLING_SERVICE_URL", "https://service.test")
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", hosted_lease=self._lease()
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", hosted_lease=self._lease())
         with pytest.raises(RuntimeError, match="no metering reporter"):
             config.validate_hosted_start()
         with pytest.raises(RuntimeError, match="no metering reporter"):
@@ -1697,9 +1683,7 @@ class TestHostedMetering:
     def test_disabled_with_lease_and_no_reporter_stays_noop(self, monkeypatch):
         self._clear_env(monkeypatch)
         monkeypatch.setenv("LINGOSPEAK_HOSTED_BILLING", "off")
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", hosted_lease=self._lease()
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", hosted_lease=self._lease())
         config.validate_hosted_start()
         assert config.create_metering_session() is None
 
@@ -1709,9 +1693,7 @@ class TestHostedMetering:
         self._clear_env(monkeypatch)
         config = LingospeakAvatarConfig(avatar_package="unused")
         assert config.resolved_hosted_lease() is None
-        monkeypatch.setenv(
-            "LINGOSPEAK_HOSTED_LEASE_JSON", json.dumps(self._lease_dict())
-        )
+        monkeypatch.setenv("LINGOSPEAK_HOSTED_LEASE_JSON", json.dumps(self._lease_dict()))
         lease = config.resolved_hosted_lease()
         assert lease is not None
         assert lease.lease_id == "lease-test-1"
@@ -1839,9 +1821,7 @@ def test_creation_thread_predraws_idle_after_pump(monkeypatch) -> None:
 
     async def scenario() -> None:
         fake = FakeEngine()
-        monkeypatch.setattr(
-            LingospeakAvatarConfig, "create_engine", lambda self: fake
-        )
+        monkeypatch.setattr(LingospeakAvatarConfig, "create_engine", lambda self: fake)
         config = LingospeakAvatarConfig(avatar_package="unused")
         task = avatar_module._start_generator_creation(config, engine=None)
         assert task is not None
@@ -2032,9 +2012,7 @@ def test_ends_reply_without_flush_ends_after_bounded_idle() -> None:
                     break
                 assert len(items) < 200
             idle_videos = [
-                i
-                for i in items
-                if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
+                i for i in items if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
             ]
             assert len(idle_videos) == SEGMENT_END_IDLE_GRACE_FRAMES
             assert items[-1].interrupted is False
@@ -2125,9 +2103,7 @@ def test_stale_pending_segment_expires_after_grace_without_producer() -> None:
         try:
             items = await collect_until_segment_end(agen)
             idle_videos = [
-                i
-                for i in items
-                if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
+                i for i in items if isinstance(i, rtc.VideoFrame) and bytes(i.data)[0] == 255
             ]
             assert len(idle_videos) == SEGMENT_END_IDLE_GRACE_FRAMES
             assert items[-1].interrupted is False
@@ -2163,10 +2139,7 @@ def test_short_replies_back_to_back_present_closing_tail_before_rest() -> None:
                 assert sum(1 for a in audios[5:] if not any(a.data)) == 4
                 assert items[-1].interrupted is False
             tags = [
-                bytes(v.data)[0]
-                for items in turns
-                for v in items
-                if isinstance(v, rtc.VideoFrame)
+                bytes(v.data)[0] for items in turns for v in items if isinstance(v, rtc.VideoFrame)
             ]
             longest = 1
             run = 1
@@ -2174,9 +2147,7 @@ def test_short_replies_back_to_back_present_closing_tail_before_rest() -> None:
                 run = run + 1 if current == previous else 1
                 longest = max(longest, run)
             assert longest <= 25
-            assert [e for e in events if e[0] == "finished"] == [
-                ("finished", False, 0.4)
-            ] * 5
+            assert [e for e in events if e[0] == "finished"] == [("finished", False, 0.4)] * 5
         finally:
             await aclose_quietly(agen)
             await gen.aclose()
@@ -2195,20 +2166,12 @@ def test_closing_and_ends_reply_frames_survive_queue_pressure() -> None:
                     await gen.push_audio(frame)
                 await gen.push_audio(AudioSegmentEnd(interrupted=False))
             first = await collect_until_segment_end(agen)
-            silent_first = [
-                a
-                for a in first
-                if isinstance(a, rtc.AudioFrame) and not any(a.data)
-            ]
+            silent_first = [a for a in first if isinstance(a, rtc.AudioFrame) and not any(a.data)]
             assert len(silent_first) == 4
             assert first[-1].interrupted is False
             second = await collect_until_segment_end(agen)
             assert second[-1].interrupted is False
-            silent_second = [
-                a
-                for a in second
-                if isinstance(a, rtc.AudioFrame) and not any(a.data)
-            ]
+            silent_second = [a for a in second if isinstance(a, rtc.AudioFrame) and not any(a.data)]
             assert len(silent_second) == 4
             assert gen.stats["frames_dropped"] == 0
         finally:
@@ -2242,9 +2205,7 @@ def test_debug_frame_logging_only_when_debug_enabled(caplog) -> None:
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="livekit.plugins.lingospeak"):
         quiet_gen = asyncio.run(scenario())
-    assert not any(
-        "lingospeak frame yield" in record.getMessage() for record in caplog.records
-    )
+    assert not any("lingospeak frame yield" in record.getMessage() for record in caplog.records)
     assert quiet_gen._debug_frames is False
 
 
@@ -2487,15 +2448,10 @@ def test_yield_gap_after_interrupted_end_stays_within_two_frame_intervals():
                         break
             assert cleared_at, "interrupt watcher never fired"
             end_index = next(
-                index
-                for index, item in enumerate(items)
-                if isinstance(item, AudioSegmentEnd)
+                index for index, item in enumerate(items) if isinstance(item, AudioSegmentEnd)
             )
             assert stamps[end_index] - cleared_at[0] <= 0.08
-            gaps = [
-                b - a
-                for a, b in zip(stamps[end_index:], stamps[end_index + 1 :])
-            ]
+            gaps = [b - a for a, b in zip(stamps[end_index:], stamps[end_index + 1 :])]
             assert not gaps or max(gaps) <= 0.08, [round(g, 3) for g in gaps if g > 0.08]
         finally:
             if watcher is not None:
@@ -2516,9 +2472,7 @@ def test_downstream_suspension_resume_drops_no_speech_and_never_bursts_past_cap(
         producer = None
         try:
             await gen.push_audio(next(tone_frames(24000, 0.04)))
-            items = [
-                await asyncio.wait_for(agen.__anext__(), timeout=5) for _ in range(2)
-            ]
+            items = [await asyncio.wait_for(agen.__anext__(), timeout=5) for _ in range(2)]
 
             async def produce() -> None:
                 for frame in tone_frames(24000, 2.4):
@@ -2596,14 +2550,8 @@ def test_direct_idle_never_overtakes_queued_speech() -> None:
 
         fake.on_idle = queue_speech
         try:
-            items = [
-                await asyncio.wait_for(agen.__anext__(), timeout=5) for _ in range(6)
-            ]
-            tags = [
-                bytes(i.data)[0]
-                for i in items
-                if isinstance(i, rtc.VideoFrame)
-            ]
+            items = [await asyncio.wait_for(agen.__anext__(), timeout=5) for _ in range(6)]
+            tags = [bytes(i.data)[0] for i in items if isinstance(i, rtc.VideoFrame)]
             assert tags[:3] == [7, 7, 255]
         finally:
             await aclose_quietly(agen)
@@ -2733,12 +2681,8 @@ def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
 def test_frame_yield_info_log_present_and_rate_limited(caplog) -> None:
     from livekit.plugins.lingospeak import avatar as avatar_module
 
-    speech = SimpleNamespace(
-        _lingospeak_serial=3, idle=False, is_speech=True, ends_reply=False
-    )
-    tail = SimpleNamespace(
-        _lingospeak_serial=4, idle=False, is_speech=False, ends_reply=True
-    )
+    speech = SimpleNamespace(_lingospeak_serial=3, idle=False, is_speech=True, ends_reply=False)
+    tail = SimpleNamespace(_lingospeak_serial=4, idle=False, is_speech=False, ends_reply=True)
     idle_fallback = SimpleNamespace(
         _lingospeak_serial=5, idle=True, is_speech=False, ends_reply=False
     )
@@ -2782,15 +2726,9 @@ def test_frame_yield_info_log_present_and_rate_limited(caplog) -> None:
     with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
         for _ in range(avatar_module._YIELD_LOG_BUDGET * 3):
             gen._log_frame_yield("speech", speech)
-        lines = [
-            r.getMessage()
-            for r in caplog.records
-            if "frame yield kind=" in r.getMessage()
-        ]
+        lines = [r.getMessage() for r in caplog.records if "frame yield kind=" in r.getMessage()]
         assert len(lines) == avatar_module._YIELD_LOG_BUDGET
-        gen._yield_log_window_start = time.monotonic() - (
-            avatar_module._YIELD_LOG_WINDOW_S + 1
-        )
+        gen._yield_log_window_start = time.monotonic() - (avatar_module._YIELD_LOG_WINDOW_S + 1)
         gen._log_frame_yield("speech", speech)
     messages = [r.getMessage() for r in caplog.records]
     assert any("suppressed" in m for m in messages)
@@ -2897,9 +2835,7 @@ def test_segment_start_gate_bounds_first_pump_batch():
             items = await asyncio.wait_for(consume_task, timeout=20)
             assert isinstance(items[-1], AudioSegmentEnd)
             assert items[-1].interrupted is False
-            first_fed, first_batch = next(
-                (fed, batch) for fed, batch in fake.pump_log if batch > 0
-            )
+            first_fed, first_batch = next((fed, batch) for fed, batch in fake.pump_log if batch > 0)
             # The poke that draws the first presented frame ran with at
             # most the segment-start frontier fed, so the first frame
             # waits for that small batch draw, not a full-batch draw.

@@ -211,9 +211,7 @@ def _hosted(reporter: _Reporter) -> LingospeakAvatarConfig:
 
 
 @pytest.mark.parametrize("join_fails", [False, True])
-def test_the_lease_is_renewed_while_the_join_is_pending(
-    monkeypatch, requests, join_fails
-) -> None:
+def test_the_lease_is_renewed_while_the_join_is_pending(monkeypatch, requests, join_fails) -> None:
     monkeypatch.setattr(_join, "FIRST_CONNECT_TIMEOUT_S", 30.0)
     rooms = _rooms(monkeypatch, "stall", "fail")
     reporter = _Reporter()
