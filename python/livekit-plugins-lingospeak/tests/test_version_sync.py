@@ -1,8 +1,8 @@
 """Single version source test.
 
 ``version.py`` is the only hand-edited version literal (hatch reads it for
-the Python build). The Node surfaces in ``package.json`` and
-``package-lock.json`` are derived from it by ``scripts/sync_version.py``.
+the Python build). The Pipecat ``version.py`` and the Node surfaces in
+``package.json`` and ``package-lock.json`` are derived from it by ``scripts/sync_version.py``.
 This test fails when any surface differs from ``version.py``.
 """
 
@@ -15,11 +15,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
-VERSION_PY = (
-    REPO_ROOT
-    / "python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py"
-)
+VERSION_PY = REPO_ROOT / "python/livekit-plugins-lingospeak/livekit/plugins/lingospeak/version.py"
+PIPECAT_VERSION_PY = REPO_ROOT / "python/pipecat-lingospeak/lingospeak_pipecat/version.py"
 NODE_DIR = REPO_ROOT / "nodejs/livekit-plugins-lingospeak"
 SEMVER_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 
@@ -40,8 +40,9 @@ def test_version_is_bare_semver() -> None:
     assert SEMVER_RE.fullmatch(source_version()), source_version()
 
 
-def test_python_and_node_versions_agree() -> None:
+def test_all_package_versions_agree() -> None:
     version = source_version()
+    assert f'__version__ = "{version}"' in PIPECAT_VERSION_PY.read_text(encoding="utf-8")
     manifest = json.loads((NODE_DIR / "package.json").read_text(encoding="utf-8"))
     lock = json.loads((NODE_DIR / "package-lock.json").read_text(encoding="utf-8"))
     assert manifest["version"] == version
@@ -73,52 +74,53 @@ def _load_sync_module():
     return module
 
 
-def _diverged_copies(tmp_path: Path) -> tuple[Path, Path]:
-    manifest = (NODE_DIR / "package.json").read_text(encoding="utf-8")
-    lock = (NODE_DIR / "package-lock.json").read_text(encoding="utf-8")
+def _diverged_copies(module, tmp_path: Path, monkeypatch) -> dict[str, Path]:
+    """Point the script at copies of all three derived files, each set to 0.0.1."""
     version = source_version()
-    manifest_copy = tmp_path / "package.json"
-    lock_copy = tmp_path / "package-lock.json"
-    manifest_copy.write_text(manifest.replace(f'"version": "{version}"', '"version": "0.0.1"'), encoding="utf-8")
-    lock_copy.write_text(lock.replace(f'"version": "{version}"', '"version": "0.0.1"'), encoding="utf-8")
-    return manifest_copy, lock_copy
+    copies = {}
+    for attribute, source in (
+        ("PIPECAT_VERSION_PY", PIPECAT_VERSION_PY),
+        ("PACKAGE_JSON", NODE_DIR / "package.json"),
+        ("PACKAGE_LOCK", NODE_DIR / "package-lock.json"),
+    ):
+        text = source.read_text(encoding="utf-8")
+        old = f'"{version}"'
+        assert old in text, source
+        copy = tmp_path / source.name
+        copy.write_text(text.replace(old, '"0.0.1"'), encoding="utf-8")
+        monkeypatch.setattr(module, attribute, copy)
+        copies[attribute] = copy
+    return copies
 
 
 def test_sync_write_path_converges_diverged_surfaces(tmp_path, monkeypatch) -> None:
     module = _load_sync_module()
-    manifest_copy, lock_copy = _diverged_copies(tmp_path)
-    monkeypatch.setattr(module, "PACKAGE_JSON", manifest_copy)
-    monkeypatch.setattr(module, "PACKAGE_LOCK", lock_copy)
+    copies = _diverged_copies(module, tmp_path, monkeypatch)
 
-    assert module.mismatches("9.9.9")
+    assert len(module.mismatches("9.9.9")) == 4
     module.sync("9.9.9")
 
     assert module.mismatches("9.9.9") == []
-    assert json.loads(manifest_copy.read_text(encoding="utf-8"))["version"] == "9.9.9"
-    lock = json.loads(lock_copy.read_text(encoding="utf-8"))
+    assert '__version__ = "9.9.9"' in copies["PIPECAT_VERSION_PY"].read_text(encoding="utf-8")
+    assert json.loads(copies["PACKAGE_JSON"].read_text(encoding="utf-8"))["version"] == "9.9.9"
+    lock = json.loads(copies["PACKAGE_LOCK"].read_text(encoding="utf-8"))
     assert lock["version"] == "9.9.9"
     assert lock["packages"][""]["version"] == "9.9.9"
 
 
 def test_sync_failure_writes_nothing(tmp_path, monkeypatch) -> None:
     module = _load_sync_module()
-    manifest_copy, lock_copy = _diverged_copies(tmp_path)
-    # Break the lockfile pattern the sync rewrites: the root package
-    # version line disappears, so replacement computation must fail
-    # before either file is written.
+    copies = _diverged_copies(module, tmp_path, monkeypatch)
+    # Break the last pattern the sync rewrites: the root package version line
+    # disappears, so computation fails after the other files were computed.
+    lock_copy = copies["PACKAGE_LOCK"]
     lock_text = lock_copy.read_text(encoding="utf-8")
     broken = lock_text.replace('\n      "version": "0.0.1"', "", 1)
     assert broken != lock_text
     lock_copy.write_text(broken, encoding="utf-8")
-    manifest_before = manifest_copy.read_text(encoding="utf-8")
+    before = {path: path.read_bytes() for path in copies.values()}
 
-    monkeypatch.setattr(module, "PACKAGE_JSON", manifest_copy)
-    monkeypatch.setattr(module, "PACKAGE_LOCK", lock_copy)
-
-    try:
+    with pytest.raises(ValueError):
         module.sync("9.9.9")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("sync should have failed on the broken lockfile")
-    assert manifest_copy.read_text(encoding="utf-8") == manifest_before
+
+    assert {path: path.read_bytes() for path in copies.values()} == before
