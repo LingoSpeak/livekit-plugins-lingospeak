@@ -24,14 +24,20 @@ The renderer tarballs still come from the steps below, built from
 the runtime repository.
 
 Owner registration, once, before the first tagged release (no
-registration exists yet, so the publish jobs refuse until then):
-PyPI pending trusted publisher for `livekit-plugins-lingospeak`
-and for `pipecat-lingospeak` (owner `LingoSpeak`, repository
-`livekit-plugins-lingospeak`, workflow `release.yml`, environment
-`pypi`), and an npm trusted-publisher configuration for
-`@lingospeak/livekit-plugin-lingospeak` (same owner, repository,
-workflow, and environment `npm`). Until both exist, Steps 7 and 8
-below remain the manual fallback.
+registration exists yet): PyPI pending trusted publisher for
+`livekit-plugins-lingospeak` and for `pipecat-lingospeak` (owner
+`LingoSpeak`, repository `livekit-plugins-lingospeak`, workflow
+`release.yml`, environment `pypi`), and an npm trusted-publisher
+configuration for `@lingospeak/livekit-plugin-lingospeak` (same
+owner, repository, workflow, and environment `npm`).
+
+The publish jobs run only when the repository variable
+`TRUSTED_PUBLISHING_READY` is set to `true` (repository Settings,
+Variables). The owner sets it once, after all of the registrations
+above exist; until then the publish jobs are skipped and a tag run
+is decided by the verify and build jobs alone, so an ordinary tag
+no longer turns the workflow red. Until the variable is set, Steps
+7 and 8 below remain the manual fallback.
 
 ## Artifacts in one cut
 

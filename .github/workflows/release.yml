@@ -15,8 +15,11 @@
 #   user LingoSpeak, repository livekit-plugins-lingospeak,
 #   workflow release.yml, environment npm.
 #
-# Until those registrations exist the publish jobs will fail closed
-# (the registries refuse the exchange) and nothing is uploaded.
+# The publish jobs run only when the repository variable
+# TRUSTED_PUBLISHING_READY is set to "true", which the owner sets
+# after every registration above exists. Until then the publish
+# jobs are skipped, nothing is uploaded, and the verify and build
+# jobs decide the result. See RELEASE.md.
 #
 # The tag must be the bare version with a v prefix (v0.3.16), equal
 # to the single version literal in
@@ -117,6 +120,7 @@ jobs:
 
   publish-pypi-livekit:
     name: Publish livekit-plugins-lingospeak to PyPI (trusted publishing)
+    if: vars.TRUSTED_PUBLISHING_READY == 'true'
     needs: build-python
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -137,6 +141,7 @@ jobs:
 
   publish-pypi-pipecat:
     name: Publish pipecat-lingospeak to PyPI (trusted publishing)
+    if: vars.TRUSTED_PUBLISHING_READY == 'true'
     needs: build-python
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -157,6 +162,7 @@ jobs:
 
   publish-npm:
     name: Publish the Node package to npm (trusted publishing)
+    if: vars.TRUSTED_PUBLISHING_READY == 'true'
     needs: build-node
     runs-on: ubuntu-latest
     timeout-minutes: 15
