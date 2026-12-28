@@ -90,9 +90,7 @@ def watch_playback(avatar: Any, log: list) -> None:
     avatar.on("playback_started", lambda event: log.append(("started", event)))
     avatar.on(
         "playback_finished",
-        lambda event: log.append(
-            ("finished", event.playback_position, event.interrupted)
-        ),
+        lambda event: log.append(("finished", event.playback_position, event.interrupted)),
     )
 
 
