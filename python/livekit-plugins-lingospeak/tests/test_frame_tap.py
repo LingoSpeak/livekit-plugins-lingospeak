@@ -129,7 +129,9 @@ def test_hard_cap_stops_cleanly_without_partial_records(tmp_path, monkeypatch):
     tap_dir, n_videos, n_audios = asyncio.run(scenario())
     manifest = json.loads((tap_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["capped"] is True
-    total = sum((tap_dir / name).stat().st_size for name in ("video.bin", "audio.pcm", "index.jsonl"))
+    total = sum(
+        (tap_dir / name).stat().st_size for name in ("video.bin", "audio.pcm", "index.jsonl")
+    )
     assert total <= 20000
     records = list(iter_tap_records(tap_dir))  # raises if a record is partial/corrupt
     assert 0 < len(records) < n_videos + n_audios

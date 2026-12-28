@@ -91,16 +91,10 @@ def test_scheduled_play_at_arithmetic_is_exact() -> None:
     presented_ms = anchor_epoch + 1250 + hold_ms
     assert _scheduled_play_at_ms(anchor_epoch, 100.0, 101.25, 0) == presented_ms
     assert _scheduled_play_at_ms(anchor_epoch, 100.0, 101.25, 200) == presented_ms - 200
-    assert (
-        _scheduled_play_at_ms(anchor_epoch, 100.0, 100.0, 200)
-        == anchor_epoch + hold_ms - 200
-    )
+    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 100.0, 200) == anchor_epoch + hold_ms - 200
     # The helper takes no wall-clock "now" after anchoring, so a wall step
     # mid-segment cannot move the result: same monotonic inputs, same output.
-    assert (
-        _scheduled_play_at_ms(anchor_epoch, 100.0, 102.5, 200)
-        == anchor_epoch + 2300 + hold_ms
-    )
+    assert _scheduled_play_at_ms(anchor_epoch, 100.0, 102.5, 200) == anchor_epoch + 2300 + hold_ms
     table = [
         _scheduled_play_at_ms(anchor_epoch, 100.0, now, 200)
         for now in (100.0, 100.04, 100.08, 100.12)
@@ -182,11 +176,7 @@ def test_customer_mode_emits_scheduled_per_speech_frame() -> None:
             # presented time is the first yield (started) plus the
             # presentation hold the published runner applies.
             hold_ms = avatar_module.PRESENTATION_AUDIO_HOLD_MS
-            assert (
-                started_ms + hold_ms
-                <= scheduled[0].play_at_ms + 200
-                <= started_ms + hold_ms + 5
-            )
+            assert started_ms + hold_ms <= scheduled[0].play_at_ms + 200 <= started_ms + hold_ms + 5
             # Each scheduled event is recorded before its frame's audio item.
             for pos, (kind, ev) in enumerate(log):
                 if kind != "scheduled":
@@ -486,9 +476,7 @@ def test_runner_start_publishes_tracks_before_first_frame(monkeypatch) -> None:
 
         room = FakeRoom()
         room.local_participant.publish_track = fake_publish
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", sender_identity=BOUND
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", sender_identity=BOUND)
         gen = _NeverYieldingGenerator(config, engine=FakeEngine())
         runner, receiver, _gen = _make_runner(room, config, generator=gen)
         try:
@@ -758,9 +746,7 @@ def test_read_audio_and_forward_video_lifecycle_without_preset_playing() -> None
         try:
             recv_audio = _audio_frame()
             video = _video_frame()
-            video_gen = _LifecycleVideoGen(
-                [recv_audio, video, AudioSegmentEnd(interrupted=False)]
-            )
+            video_gen = _LifecycleVideoGen([recv_audio, video, AudioSegmentEnd(interrupted=False)])
             audio_recv = _LifecycleAudioRecv([recv_audio])
             av_sync = _RecordingAVSync()
             runner._video_gen = video_gen
@@ -932,6 +918,7 @@ def test_hosted_billing_refuses_customer_playback(monkeypatch) -> None:
         ),
         hosted_lease=lease,
     )
+
     # Injected metering case: an enabled metering session is hosted billing
     # even with the config flag and env off.
     async def injected() -> None:
@@ -939,17 +926,13 @@ def test_hosted_billing_refuses_customer_playback(monkeypatch) -> None:
         try:
             with pytest.raises(RuntimeError, match="customer playback"):
                 LingospeakVideoGenerator(
-                    LingospeakAvatarConfig(
-                        avatar_package="unused", publish_audio=False
-                    ),
+                    LingospeakAvatarConfig(avatar_package="unused", publish_audio=False),
                     engine=FakeEngine(),
                     metering=session,
                 )
         finally:
             await session.aclose()
-        counterpart_session = MeteringSession(
-            LeaseGuard(None, enabled=True), NullReporter()
-        )
+        counterpart_session = MeteringSession(LeaseGuard(None, enabled=True), NullReporter())
         gen = LingospeakVideoGenerator(
             LingospeakAvatarConfig(avatar_package="unused", publish_audio=True),
             engine=FakeEngine(),
@@ -1020,9 +1003,7 @@ def test_session_and_worker_forward_scheduled_events(monkeypatch) -> None:
     monkeypatch.setattr(avatar_module, "_make_runner", _fake_make_runner)
     # Generator creation now runs in a thread during start(); give it a
     # fake engine instead of the real helper subprocess.
-    monkeypatch.setattr(
-        LingospeakAvatarConfig, "create_engine", lambda self: FakeEngine()
-    )
+    monkeypatch.setattr(LingospeakAvatarConfig, "create_engine", lambda self: FakeEngine())
     event = PlaybackScheduledEvent(
         play_at_ms=1790000000120,
         segment_seq=3,
@@ -1257,8 +1238,7 @@ def test_schedule_rpc_failure_is_dropped_not_raised(caplog) -> None:
                 await asyncio.sleep(0.02)
             assert len(room.local_participant.calls) == 1
             assert any(
-                record.levelno == logging.DEBUG
-                and "playback_scheduled" in record.getMessage()
+                record.levelno == logging.DEBUG and "playback_scheduled" in record.getMessage()
                 for record in caplog.records
             )
         finally:
@@ -1274,15 +1254,11 @@ def test_sender_accepts_valid_schedule_from_avatar_only() -> None:
         session, output = _sender_output()
         received: list = []
         output.on_play_at = received.append
-        data = types.SimpleNamespace(
-            caller_identity=AVATAR, payload=_scheduled_payload()
-        )
+        data = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
         assert output._handle_playback_scheduled(data) == "ok"
         assert received == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
 
-        other = types.SimpleNamespace(
-            caller_identity=OTHER, payload=_scheduled_payload()
-        )
+        other = types.SimpleNamespace(caller_identity=OTHER, payload=_scheduled_payload())
         assert output._handle_playback_scheduled(other) == "reject"
         assert received == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
 
@@ -1297,9 +1273,7 @@ def test_sender_accepts_valid_schedule_from_avatar_only() -> None:
         ]
 
         room = FakeRoom()
-        connected_session = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        connected_session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         connected_output = connected_session.create_audio_output(room)
         try:
             await asyncio.sleep(0.02)
@@ -1366,9 +1340,7 @@ def test_sender_rejects_malformed_schedule_payloads() -> None:
             assert output._handle_playback_scheduled(data) == "reject", payload[:80]
         assert received == []
 
-        valid_data = types.SimpleNamespace(
-            caller_identity=AVATAR, payload=_scheduled_payload()
-        )
+        valid_data = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
         assert output._handle_playback_scheduled(valid_data) == "ok"
         assert received == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
 
@@ -1441,9 +1413,7 @@ def test_session_sender_mode_forwards_scheduled_events() -> None:
         agent_session = FakeAgentSession()
         sender_room = FakeSenderRoom()
         output_room = FakeRoom()
-        avatar = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        avatar = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         output = avatar.create_audio_output(output_room)
         avatar.attach_to_agent_session(agent_session, sender_room)
         received: list = []
@@ -1451,12 +1421,8 @@ def test_session_sender_mode_forwards_scheduled_events() -> None:
         event = PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)
         try:
             await asyncio.sleep(0.02)
-            handler = output_room.local_participant.rpc_handlers[
-                RPC_PLAYBACK_SCHEDULED
-            ]
-            data = types.SimpleNamespace(
-                caller_identity=AVATAR, payload=_scheduled_payload()
-            )
+            handler = output_room.local_participant.rpc_handlers[RPC_PLAYBACK_SCHEDULED]
+            data = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
             assert handler(data) == "ok"
             assert received == [event]
 
@@ -1484,9 +1450,7 @@ def test_session_sender_mode_forwards_scheduled_events() -> None:
 def test_schedule_dispatcher_routes_by_caller_identity() -> None:
     async def scenario() -> None:
         room = FakeRoom()
-        session = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         output = session.create_audio_output(room)
         received: list = []
         output.on_play_at = received.append
@@ -1494,9 +1458,7 @@ def test_schedule_dispatcher_routes_by_caller_identity() -> None:
         try:
             await asyncio.sleep(0.02)
             handler = room.local_participant.rpc_handlers[RPC_PLAYBACK_SCHEDULED]
-            valid = types.SimpleNamespace(
-                caller_identity=AVATAR, payload=_scheduled_payload()
-            )
+            valid = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
             assert handler(valid) == "ok"
             assert received == [event]
 
@@ -1530,9 +1492,7 @@ def test_schedule_dispatcher_routes_by_caller_identity() -> None:
 
 def test_replacing_sender_output_clears_previous_output() -> None:
     async def scenario() -> None:
-        avatar = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        avatar = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         received: list = []
         avatar.on("playback_scheduled", received.append)
         first = avatar.create_audio_output(FakeRoom(connected=False))
@@ -1540,9 +1500,7 @@ def test_replacing_sender_output_clears_previous_output() -> None:
         assert first.on_play_at is None
 
         event = PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)
-        data = types.SimpleNamespace(
-            caller_identity=AVATAR, payload=_scheduled_payload()
-        )
+        data = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
         assert first._handle_playback_scheduled(data) == "reject"
         assert first._last_schedule_segment_seq is None
         assert received == []
@@ -1587,22 +1545,16 @@ def test_blocked_schedule_sends_leave_no_tasks_after_acluse(caplog) -> None:
         room = _BlockingRoom()
         runner, receiver, gen = _make_runner(room, config, engine=FakeEngine())
         try:
-            with caplog.at_level(
-                logging.DEBUG, logger="livekit.plugins.lingospeak"
-            ):
+            with caplog.at_level(logging.DEBUG, logger="livekit.plugins.lingospeak"):
                 for index in range(70):
                     gen.emit(
                         "playback_scheduled",
-                        PlaybackScheduledEvent(
-                            1000 + index * 40, 3, index, 24000, 960
-                        ),
+                        PlaybackScheduledEvent(1000 + index * 40, 3, index, 24000, 960),
                     )
                 await asyncio.sleep(0.05)
             assert len(room.local_participant.calls) == 1
             assert room.local_participant.timeouts == [5.0]
-            assert any(
-                "queue full" in record.getMessage() for record in caplog.records
-            )
+            assert any("queue full" in record.getMessage() for record in caplog.records)
 
             await runner.aclose()
             await gen.aclose()
@@ -1610,8 +1562,7 @@ def test_blocked_schedule_sends_leave_no_tasks_after_acluse(caplog) -> None:
             pending = [
                 task
                 for task in asyncio.all_tasks()
-                if task.get_coro() is not None
-                and "_drain" in task.get_coro().__qualname__
+                if task.get_coro() is not None and "_drain" in task.get_coro().__qualname__
             ]
             assert pending == []
 
@@ -1670,9 +1621,7 @@ def test_schedule_rpc_round_trip_fake_room() -> None:
         )
         worker_room = FakeRoom()
         worker_room.local_participant = _RoundTripParticipant(output)
-        runner, receiver, gen = _make_runner(
-            worker_room, config, engine=FakeEngine()
-        )
+        runner, receiver, gen = _make_runner(worker_room, config, engine=FakeEngine())
         generated: list = []
         gen.on("playback_scheduled", generated.append)
         try:
@@ -1694,9 +1643,7 @@ def test_schedule_rpc_round_trip_fake_room() -> None:
 
 def test_cleared_output_not_reregistered_on_late_connect() -> None:
     async def scenario() -> None:
-        avatar = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        avatar = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         received: list = []
         avatar.on("playback_scheduled", received.append)
         late_room = FakeRoom(connected=False)
@@ -1713,16 +1660,10 @@ def test_cleared_output_not_reregistered_on_late_connect() -> None:
             assert handlers.get((live_room, AVATAR)) == second._handle_playback_scheduled
             assert first._last_schedule_segment_seq is None
 
-            handler = live_room.local_participant.rpc_handlers[
-                RPC_PLAYBACK_SCHEDULED
-            ]
-            data = types.SimpleNamespace(
-                caller_identity=AVATAR, payload=_scheduled_payload()
-            )
+            handler = live_room.local_participant.rpc_handlers[RPC_PLAYBACK_SCHEDULED]
+            data = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
             assert handler(data) == "ok"
-            assert received == [
-                PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)
-            ]
+            assert received == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
         finally:
             for output in (first, second):
                 task = getattr(output, "_start_atask", None)
@@ -1818,9 +1759,7 @@ def test_interrupted_finish_seals_segment_against_late_schedule() -> None:
             return output._handle_playback_finished(
                 types.SimpleNamespace(
                     caller_identity=AVATAR,
-                    payload=json.dumps(
-                        {"playback_position": 0.28, "interrupted": interrupted}
-                    ),
+                    payload=json.dumps({"playback_position": 0.28, "interrupted": interrupted}),
                 )
             )
 
@@ -1851,9 +1790,7 @@ class _BlockingLoopbackParticipant(FakeSenderParticipant):
         self.release = asyncio.Event()
         self.output = output
 
-    async def perform_rpc(
-        self, *, destination_identity, method, payload, response_timeout=None
-    ):
+    async def perform_rpc(self, *, destination_identity, method, payload, response_timeout=None):
         self.calls.append((destination_identity, method, payload))
         await self.release.wait()
         if method == RPC_PLAYBACK_SCHEDULED:
@@ -1870,9 +1807,7 @@ class _BlockingLoopbackParticipant(FakeSenderParticipant):
 async def _drive_blocked_drain(schedules_before, notify_position, schedules_after):
     session, output = _sender_output()
     order: list = []
-    output.on_play_at = lambda ev: order.append(
-        ("scheduled", ev.segment_seq, ev.frame_index)
-    )
+    output.on_play_at = lambda ev: order.append(("scheduled", ev.segment_seq, ev.frame_index))
 
     def _finished(playback_position=None, interrupted=None) -> None:
         order.append(("finished", interrupted))
@@ -1893,17 +1828,14 @@ async def _drive_blocked_drain(schedules_before, notify_position, schedules_afte
         for event in schedules_before:
             gen.emit("playback_scheduled", event)
         await asyncio.sleep(0.05)
-        receiver.notify_playback_finished(
-            playback_position=notify_position, interrupted=True
-        )
+        receiver.notify_playback_finished(playback_position=notify_position, interrupted=True)
         await asyncio.sleep(0.05)
         for event in schedules_after:
             gen.emit("playback_scheduled", event)
         await asyncio.sleep(0.02)
         participant.release.set()
         await settle(
-            lambda: len(participant.calls)
-            >= len(schedules_before) + 1 + len(schedules_after)
+            lambda: len(participant.calls) >= len(schedules_before) + 1 + len(schedules_after)
         )
         await asyncio.sleep(0.05)
         return order, list(participant.calls)
@@ -1941,9 +1873,7 @@ def test_finished_notify_serialized_behind_queued_schedules() -> None:
             0.12,
             [PlaybackScheduledEvent(1120, 4, 0, 24000, 960)],
         )
-        assert [destination for destination, _method, _payload in calls] == [
-            BOUND
-        ] * 5
+        assert [destination for destination, _method, _payload in calls] == [BOUND] * 5
         expected = [
             ("scheduled", 3, 0),
             ("scheduled", 3, 1),
@@ -1984,12 +1914,8 @@ def test_schedule_dispatcher_routes_by_room_and_identity() -> None:
     async def scenario() -> None:
         room_a = FakeRoom()
         room_b = FakeRoom()
-        session_a = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
-        session_b = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        session_a = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
+        session_b = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         output_a = session_a.create_audio_output(room_a)
         output_b = session_b.create_audio_output(room_b)
         received_a: list = []
@@ -2000,25 +1926,17 @@ def test_schedule_dispatcher_routes_by_room_and_identity() -> None:
             await asyncio.sleep(0.02)
             handler_a = room_a.local_participant.rpc_handlers[RPC_PLAYBACK_SCHEDULED]
             handler_b = room_b.local_participant.rpc_handlers[RPC_PLAYBACK_SCHEDULED]
-            first = types.SimpleNamespace(
-                caller_identity=AVATAR, payload=_scheduled_payload()
-            )
+            first = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
             assert handler_a(first) == "ok"
-            assert received_a == [
-                PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)
-            ]
+            assert received_a == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
             assert received_b == []
             second = types.SimpleNamespace(
                 caller_identity=AVATAR,
                 payload=_scheduled_payload(frame_index=8, play_at_ms=1790000000160),
             )
             assert handler_b(second) == "ok"
-            assert received_b == [
-                PlaybackScheduledEvent(1790000000160, 3, 8, 24000, 960)
-            ]
-            assert received_a == [
-                PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)
-            ]
+            assert received_b == [PlaybackScheduledEvent(1790000000160, 3, 8, 24000, 960)]
+            assert received_a == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
         finally:
             for output in (output_a, output_b):
                 task = getattr(output, "_start_atask", None)
@@ -2037,9 +1955,7 @@ def test_schedule_registries_pruned_after_teardown() -> None:
         outputs = []
         try:
             room = FakeRoom()
-            session = LingospeakAvatarSession(
-                LingospeakAvatarConfig(avatar_package="unused")
-            )
+            session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
             output = session.create_audio_output(room)
             outputs.append(output)
             await asyncio.sleep(0.02)
@@ -2053,9 +1969,7 @@ def test_schedule_registries_pruned_after_teardown() -> None:
             assert room not in dispatchers
 
             room2 = FakeRoom()
-            session2 = LingospeakAvatarSession(
-                LingospeakAvatarConfig(avatar_package="unused")
-            )
+            session2 = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
             output2 = session2.create_audio_output(room2)
             outputs.append(output2)
             await asyncio.sleep(0.02)
@@ -2113,17 +2027,16 @@ def test_cleared_output_removes_connection_listener_before_disconnect() -> None:
         outputs = []
         try:
             room = RealContractRoom()
-            session = LingospeakAvatarSession(
-                LingospeakAvatarConfig(avatar_package="unused")
-            )
+            session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
             first = session.create_audio_output(room)
             outputs.append(first)
             await asyncio.sleep(0.02)
             first_handler = first._schedule_room_disconnect_handler
             assert first_handler in room._handlers["connection_state_changed"]
-            assert type(first)._playback_scheduled_handlers.get(
-                (room, AVATAR)
-            ) == first._handle_playback_scheduled
+            assert (
+                type(first)._playback_scheduled_handlers.get((room, AVATAR))
+                == first._handle_playback_scheduled
+            )
 
             # Replacement clears the first output while the room stays
             # connected: its listener must go, not wait for disconnect.
@@ -2138,18 +2051,14 @@ def test_cleared_output_removes_connection_listener_before_disconnect() -> None:
             second_handler = second._schedule_room_disconnect_handler
             session.detach_from_agent_session()
             assert second._schedule_room_disconnect_handler is None
-            assert second_handler not in room._handlers.get(
-                "connection_state_changed", []
-            )
+            assert second_handler not in room._handlers.get("connection_state_changed", [])
             assert (room, AVATAR) not in type(second)._playback_scheduled_handlers
             assert room not in type(second)._playback_scheduled_dispatchers
 
             # Disconnect path on a fresh room: firing the room handlers
             # prunes the registries and unregisters this listener too.
             room2 = RealContractRoom()
-            session2 = LingospeakAvatarSession(
-                LingospeakAvatarConfig(avatar_package="unused")
-            )
+            session2 = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
             third = session2.create_audio_output(room2)
             outputs.append(third)
             await asyncio.sleep(0.02)
@@ -2157,9 +2066,7 @@ def test_cleared_output_removes_connection_listener_before_disconnect() -> None:
             assert third_handler in room2._handlers["connection_state_changed"]
             for callback in list(room2._handlers.get("connection_state_changed", [])):
                 callback(rtc.ConnectionState.CONN_DISCONNECTED)
-            assert third_handler not in room2._handlers.get(
-                "connection_state_changed", []
-            )
+            assert third_handler not in room2._handlers.get("connection_state_changed", [])
             assert (room2, AVATAR) not in type(third)._playback_scheduled_handlers
             assert room2 not in type(third)._playback_scheduled_dispatchers
             assert RPC_PLAYBACK_SCHEDULED not in room2.local_participant.rpc_handlers
@@ -2178,19 +2085,13 @@ def test_cleared_output_removes_connection_listener_before_disconnect() -> None:
 
 def test_cleared_output_rejects_direct_schedule_invocation() -> None:
     async def scenario() -> None:
-        session = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         first = session.create_audio_output(FakeRoom(connected=False))
         received: list = []
         first.on_play_at = received.append
-        valid = types.SimpleNamespace(
-            caller_identity=AVATAR, payload=_scheduled_payload()
-        )
+        valid = types.SimpleNamespace(caller_identity=AVATAR, payload=_scheduled_payload())
         assert first._handle_playback_scheduled(valid) == "ok"
-        assert received == [
-            PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)
-        ]
+        assert received == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
         second = session.create_audio_output(FakeRoom(connected=False))
         try:
             state_before = (
@@ -2208,9 +2109,7 @@ def test_cleared_output_rejects_direct_schedule_invocation() -> None:
                 first._last_schedule_frame_index,
                 first._last_schedule_play_at_ms,
             ) == state_before
-            assert received == [
-                PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)
-            ]
+            assert received == [PlaybackScheduledEvent(1790000000120, 3, 7, 24000, 960)]
         finally:
             for output in (first, second):
                 task = getattr(output, "_start_atask", None)
@@ -2232,9 +2131,7 @@ class _LoopbackParticipant(FakeSenderParticipant):
         self.identity = identity
         self.output = None
 
-    async def perform_rpc(
-        self, *, destination_identity, method, payload, response_timeout=None
-    ):
+    async def perform_rpc(self, *, destination_identity, method, payload, response_timeout=None):
         self.calls.append((destination_identity, method, payload))
         assert destination_identity == BOUND
         assert method == RPC_PLAYBACK_SCHEDULED
@@ -2285,9 +2182,7 @@ def test_in_process_session_without_schedule_rpc_emits_once_per_frame() -> None:
         session = LingospeakAvatarSession(config)
         output = session.create_audio_output(FakeRoom(connected=False))
         room.local_participant.output = output
-        runner, receiver, gen = _make_runner(
-            room, config, engine=FakeEngine(), schedule_rpc=False
-        )
+        runner, receiver, gen = _make_runner(room, config, engine=FakeEngine(), schedule_rpc=False)
         _forward_playback_events(gen, session)
         received: list = []
         session.on("playback_scheduled", received.append)
@@ -2307,9 +2202,7 @@ def test_in_process_session_without_schedule_rpc_emits_once_per_frame() -> None:
 
 def test_remote_sender_session_emits_one_scheduled_event_per_frame() -> None:
     async def scenario() -> None:
-        sender_session = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        sender_session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         output = sender_session.create_audio_output(FakeRoom(connected=False))
         room = FakeRoom()
         room.local_participant = _LoopbackParticipant(AVATAR)

@@ -72,20 +72,13 @@ def _metering_session() -> MeteringSession:
 
 
 def _config() -> LingospeakAvatarConfig:
-    return LingospeakAvatarConfig(
-        avatar_package="unused", identity=AVATAR, sender_identity=AGENT
-    )
+    return LingospeakAvatarConfig(avatar_package="unused", identity=AVATAR, sender_identity=AGENT)
 
 
 def test_caller_participant_classification_by_kind_and_identity():
     standard = rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
-    agent_kind = rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
-    assert _is_caller_participant(
-        _caller(), local_identity=AVATAR, sender_identity=AGENT
-    )
-    assert not _is_caller_participant(
-        _agent(), local_identity=AVATAR, sender_identity=AGENT
-    )
+    assert _is_caller_participant(_caller(), local_identity=AVATAR, sender_identity=AGENT)
+    assert not _is_caller_participant(_agent(), local_identity=AVATAR, sender_identity=AGENT)
     assert not _is_caller_participant(
         _participant(AVATAR, standard), local_identity=AVATAR, sender_identity=AGENT
     )

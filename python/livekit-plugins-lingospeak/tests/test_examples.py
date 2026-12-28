@@ -227,9 +227,7 @@ class FakeSenderParticipant:
         self._avatar_room = avatar_room
         self.stream_call: dict | None = None
 
-    async def stream_bytes(
-        self, name, *, topic, destination_identities, attributes
-    ) -> FakeWriter:
+    async def stream_bytes(self, name, *, topic, destination_identities, attributes) -> FakeWriter:
         self.stream_call = {
             "name": name,
             "topic": topic,
@@ -242,9 +240,7 @@ class FakeSenderParticipant:
         assert destination_identity == AVATAR
         assert method == RPC_CLEAR_BUFFER
         handler = self._avatar_room.local_participant.rpc_handlers[method]
-        return handler(
-            SimpleNamespace(caller_identity=self.identity, payload=payload)
-        )
+        return handler(SimpleNamespace(caller_identity=self.identity, payload=payload))
 
 
 def test_register_playback_handlers_registers_both_rpc_methods() -> None:
@@ -281,6 +277,7 @@ def test_stream_reply_and_interrupt_reply_on_the_wire_contract() -> None:
         sender = FakeSenderParticipant(avatar_room)
         sender_room = SimpleNamespace(local_participant=sender)
         try:
+
             async def chunks():
                 for chunk in pcm_chunks(16000, 0.4):
                     yield chunk
@@ -311,16 +308,10 @@ def test_stream_reply_and_interrupt_reply_on_the_wire_contract() -> None:
             assert sum(a.samples_per_channel for a in audios) == 19200
 
             sender.identity = OTHER
-            assert (
-                await interrupt_reply(sender_room, destination_identity=AVATAR)
-                == "reject"
-            )
+            assert await interrupt_reply(sender_room, destination_identity=AVATAR) == "reject"
             assert cleared == []
             sender.identity = BOUND
-            assert (
-                await interrupt_reply(sender_room, destination_identity=AVATAR)
-                == "ok"
-            )
+            assert await interrupt_reply(sender_room, destination_identity=AVATAR) == "ok"
             assert cleared == ["clear"]
         finally:
             await receiver.aclose()
@@ -334,6 +325,7 @@ def test_speak_pcm_interrupts_segment_when_chunks_raise() -> None:
         fake = FakeEngine()
         gen = make_generator(fake)
         try:
+
             async def failing_chunks():
                 yield float_to_int16_bytes(tone_floats(16000, 0.2))
                 raise RuntimeError("synthesis failed")
@@ -383,9 +375,7 @@ def int16_frame(samples, sample_rate: int = 24000):
 def test_speak_pcm_scheduled_plays_slices_in_schedule_order() -> None:
     async def scenario() -> None:
         gen = LingospeakVideoGenerator(
-            LingospeakAvatarConfig(
-                avatar_package="unused", fps=25.0, publish_audio=False
-            ),
+            LingospeakAvatarConfig(avatar_package="unused", fps=25.0, publish_audio=False),
             engine=FakeEngine(),
         )
         sink: list = []
@@ -405,12 +395,9 @@ def test_speak_pcm_scheduled_plays_slices_in_schedule_order() -> None:
                 )
             )
             await wait_until(
-                lambda: gen._producer_segment is not None
-                and gen._producer_segment.flushed
+                lambda: gen._producer_segment is not None and gen._producer_segment.flushed
             )
-            items = await asyncio.wait_for(
-                collect_until_segment_end(gen.__aiter__()), timeout=10
-            )
+            items = await asyncio.wait_for(collect_until_segment_end(gen.__aiter__()), timeout=10)
             await asyncio.wait_for(speak_task, timeout=10)
             assert isinstance(items[-1], AudioSegmentEnd)
             assert items[-1].interrupted is False
@@ -431,9 +418,7 @@ def test_speak_pcm_scheduled_plays_slices_in_schedule_order() -> None:
 def test_speak_pcm_scheduled_interrupt_stops_sink() -> None:
     async def scenario() -> None:
         gen = LingospeakVideoGenerator(
-            LingospeakAvatarConfig(
-                avatar_package="unused", fps=25.0, publish_audio=False
-            ),
+            LingospeakAvatarConfig(avatar_package="unused", fps=25.0, publish_audio=False),
             engine=FakeEngine(),
         )
         sink: list = []
@@ -452,9 +437,7 @@ def test_speak_pcm_scheduled_interrupt_stops_sink() -> None:
                     stop=lambda: stops.append("stop"),
                 )
             )
-            consume_task = asyncio.create_task(
-                collect_until_segment_end(gen.__aiter__())
-            )
+            consume_task = asyncio.create_task(collect_until_segment_end(gen.__aiter__()))
             for _ in range(500):
                 if len(sink) >= 3:
                     break
@@ -554,9 +537,7 @@ def test_customer_playback_output_clear_drops_buffer() -> None:
 def test_customer_playback_output_rejects_multichannel() -> None:
     async def scenario() -> None:
         inner = FakeInnerOutput()
-        out = CustomerPlaybackAudioOutput(
-            inner, lambda samples, rate, at: None, sample_rate=24000
-        )
+        out = CustomerPlaybackAudioOutput(inner, lambda samples, rate, at: None, sample_rate=24000)
         stereo = rtc.AudioFrame(bytes(2400 * 2 * 2), 24000, 2, 2400)
         with pytest.raises(ValueError, match="mono"):
             await out.capture_frame(stereo)
@@ -568,9 +549,7 @@ def test_customer_playback_output_rejects_multichannel() -> None:
 def test_customer_playback_output_flush_delegates() -> None:
     async def scenario() -> None:
         inner = FakeInnerOutput()
-        out = CustomerPlaybackAudioOutput(
-            inner, lambda samples, rate, at: None, sample_rate=24000
-        )
+        out = CustomerPlaybackAudioOutput(inner, lambda samples, rate, at: None, sample_rate=24000)
         out.flush()
         assert inner.flushes == 1
 
@@ -690,9 +669,7 @@ def test_customer_playback_output_skips_mismatched_rate_segment(caplog) -> None:
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(scenario())
-    warnings = [
-        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-    ]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len([w for w in warnings if "sample rate" in w]) == 1
 
 
@@ -712,9 +689,7 @@ def test_customer_playback_output_resyncs_after_mid_stream_mismatch(caplog) -> N
         out.flush()
         frame, _data = int16_frame(range(1000, 1960))
         await out.capture_frame(frame)
-        out.on_playback_scheduled(
-            sched(0, segment_seq=1, sample_rate=16000, samples_per_frame=640)
-        )
+        out.on_playback_scheduled(sched(0, segment_seq=1, sample_rate=16000, samples_per_frame=640))
         assert sink == [list(range(960))]
         out.flush()
         frame, _data = int16_frame(range(2000, 2960))
@@ -724,9 +699,7 @@ def test_customer_playback_output_resyncs_after_mid_stream_mismatch(caplog) -> N
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(scenario())
-    warnings = [
-        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
-    ]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len([w for w in warnings if "sample rate" in w]) == 1
 
 
@@ -760,9 +733,7 @@ def test_customer_playback_output_schedule_during_capture_warns_and_resyncs(
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(scenario())
-    assert any(
-        "arrived during capture_frame" in r.getMessage() for r in caplog.records
-    )
+    assert any("arrived during capture_frame" in r.getMessage() for r in caplog.records)
 
 
 def sched(frame_index, *, segment_seq=0, samples_per_frame=960, sample_rate=24000):
@@ -814,9 +785,7 @@ class RealInnerOutput(AudioOutput):
 def test_customer_playback_output_forwards_playback_events_and_wait_for_playout() -> None:
     async def scenario() -> None:
         inner = RealInnerOutput()
-        out = CustomerPlaybackAudioOutput(
-            inner, lambda samples, rate, at: None, sample_rate=24000
-        )
+        out = CustomerPlaybackAudioOutput(inner, lambda samples, rate, at: None, sample_rate=24000)
         started: list = []
         out.on("playback_started", started.append)
         frame, _data = int16_frame(range(2400))
@@ -1108,9 +1077,7 @@ def test_speak_pcm_scheduled_raising_stop_still_finishes(caplog) -> None:
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(scenario())
-    assert any(
-        "stop() failed" in record.getMessage() for record in caplog.records
-    )
+    assert any("stop() failed" in record.getMessage() for record in caplog.records)
 
 
 def test_customer_playback_output_drops_inflight_event_from_cleared_segment() -> None:
@@ -1214,9 +1181,7 @@ def test_customer_playback_output_raising_play_is_logged_and_alignment_kept(
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(scenario())
-    assert any(
-        "play() failed" in record.getMessage() for record in caplog.records
-    )
+    assert any("play() failed" in record.getMessage() for record in caplog.records)
 
 
 def test_speak_pcm_scheduled_raising_play_is_logged_and_alignment_kept(
@@ -1232,9 +1197,7 @@ def test_speak_pcm_scheduled_raising_play_is_logged_and_alignment_kept(
                 raise RuntimeError("player gone")
 
         chunks = [array("f", [float(i) for i in range(1920)])]
-        task = asyncio.create_task(
-            speak_pcm_scheduled(avatar, chunks, 24000, play)
-        )
+        task = asyncio.create_task(speak_pcm_scheduled(avatar, chunks, 24000, play))
         await wait_until(lambda: avatar.pushed)
         handler = avatar.handlers["playback_scheduled"]
         handler(sched(0))
@@ -1250,6 +1213,4 @@ def test_speak_pcm_scheduled_raising_play_is_logged_and_alignment_kept(
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(scenario())
-    assert any(
-        "play() failed" in record.getMessage() for record in caplog.records
-    )
+    assert any("play() failed" in record.getMessage() for record in caplog.records)

@@ -53,9 +53,7 @@ class PausingEngine:
     def feed(self, samples, sample_rate):
         if not self.replies or self.replies[-1][1]:
             self.replies.append([[], False])
-        self.replies[-1][0].extend(
-            samples[i : i + CHUNK] for i in range(0, len(samples), CHUNK)
-        )
+        self.replies[-1][0].extend(samples[i : i + CHUNK] for i in range(0, len(samples), CHUNK))
 
     def flush_tail(self):
         self.replies[-1][0].extend(array("f", bytes(4 * CHUNK)) for _ in range(TAIL))
@@ -113,9 +111,7 @@ class PausingEngine:
 
 def _speech(chunks: int, start: int = 0) -> bytes:
     """A ramp, so that a repeated, dropped or silenced stretch changes the stream."""
-    return array(
-        "h", (1000 + (start + i) % 20000 for i in range(chunks * CHUNK))
-    ).tobytes()
+    return array("h", (1000 + (start + i) % 20000 for i in range(chunks * CHUNK))).tobytes()
 
 
 def _published(pcm: bytes) -> bytes:
@@ -361,9 +357,7 @@ def test_interrupt_under_a_held_picture_leaves_no_audio_behind():
         return run, heard_ms, before
 
     run, heard_ms, before = asyncio.run(scenario())
-    cut = next(
-        i for i, (_, item) in enumerate(run.items) if isinstance(item, AudioSegmentEnd)
-    )
+    cut = next(i for i, (_, item) in enumerate(run.items) if isinstance(item, AudioSegmentEnd))
     heard = [
         item
         for _, item in run.items[:cut]

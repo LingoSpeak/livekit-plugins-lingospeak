@@ -142,9 +142,7 @@ def test_generator_set_state_sends_codes_and_rejects_unknown() -> None:
             gen.set_state("thinking")
             await settle(lambda: fake.states == [STATE_LISTENING, STATE_THINKING])
             gen.set_state("idle")
-            await settle(
-                lambda: fake.states == [STATE_LISTENING, STATE_THINKING, STATE_IDLE]
-            )
+            await settle(lambda: fake.states == [STATE_LISTENING, STATE_THINKING, STATE_IDLE])
             assert gen.current_state == "idle"
             with pytest.raises(ValueError, match="unknown avatar state"):
                 gen.set_state("bogus")  # type: ignore[arg-type]
@@ -181,9 +179,7 @@ def test_agents_events_wire_user_speaking_and_agent_thinking() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
         gen = make_generator(fake)
-        session = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         session._generator = gen
         agent_session = FakeAgentSession()
         try:
@@ -202,9 +198,7 @@ def test_agents_events_wire_user_speaking_and_agent_thinking() -> None:
             await settle(lambda: fake.states == [STATE_LISTENING, STATE_THINKING])
 
             agent_session.emit_agent_state("speaking")
-            await settle(
-                lambda: fake.states == [STATE_LISTENING, STATE_THINKING, STATE_IDLE]
-            )
+            await settle(lambda: fake.states == [STATE_LISTENING, STATE_THINKING, STATE_IDLE])
 
             session._unwire_agent_state_events()
             agent_session.emit_user_state("speaking")
@@ -220,9 +214,7 @@ def test_agents_wiring_speech_wins_while_avatar_speaks() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
         gen = make_generator(fake)
-        session = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         session._generator = gen
         agent_session = FakeAgentSession()
         try:
@@ -274,9 +266,7 @@ def test_datastream_sender_wires_agent_state_to_set_state_rpc() -> None:
     async def scenario() -> None:
         agent_session = FakeAgentSession()
         room = FakeSenderRoom()
-        avatar = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        avatar = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         avatar.create_audio_output(room)
         avatar.attach_to_agent_session(agent_session, room)
         with pytest.raises(RuntimeError, match="already attached"):
@@ -286,10 +276,7 @@ def test_datastream_sender_wires_agent_state_to_set_state_rpc() -> None:
         assert room.local_participant.calls == []
 
         agent_session.emit_user_state("speaking")
-        await settle(
-            lambda: room.local_participant.calls
-            == [(AVATAR, RPC_SET_STATE, "listening")]
-        )
+        await settle(lambda: room.local_participant.calls == [(AVATAR, RPC_SET_STATE, "listening")])
 
         # Listening wins over agent thinking; unchanged state is not resent.
         agent_session.emit_agent_state("thinking")
@@ -298,13 +285,10 @@ def test_datastream_sender_wires_agent_state_to_set_state_rpc() -> None:
 
         agent_session.emit_user_state("listening")
         await settle(
-            lambda: room.local_participant.calls[-1]
-            == (AVATAR, RPC_SET_STATE, "thinking")
+            lambda: room.local_participant.calls[-1] == (AVATAR, RPC_SET_STATE, "thinking")
         )
         agent_session.emit_agent_state("speaking")
-        await settle(
-            lambda: room.local_participant.calls[-1] == (AVATAR, RPC_SET_STATE, "idle")
-        )
+        await settle(lambda: room.local_participant.calls[-1] == (AVATAR, RPC_SET_STATE, "idle"))
 
         # A failed RPC is not raised and not marked sent; the next state
         # change retries the still-desired listening state.
@@ -344,23 +328,17 @@ def test_detach_unregisters_handlers_from_real_agent_session() -> None:
     async def scenario() -> None:
         agent_session = AgentSession()
         room = FakeSenderRoom()
-        avatar = LingospeakAvatarSession(
-            LingospeakAvatarConfig(avatar_package="unused")
-        )
+        avatar = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
         avatar.attach_to_agent_session(agent_session, room)
         for event in ("user_state_changed", "agent_state_changed"):
             assert len(agent_session._events.get(event, {})) == 1
-        agent_session.emit(
-            "user_state_changed", SimpleNamespace(new_state="speaking")
-        )
+        agent_session.emit("user_state_changed", SimpleNamespace(new_state="speaking"))
         assert avatar._user_state == "speaking"
 
         avatar.detach_from_agent_session()
         for event in ("user_state_changed", "agent_state_changed"):
             assert agent_session._events.get(event, {}) == {}
-        agent_session.emit(
-            "user_state_changed", SimpleNamespace(new_state="listening")
-        )
+        agent_session.emit("user_state_changed", SimpleNamespace(new_state="listening"))
         assert avatar._user_state == "speaking"
         avatar.detach_from_agent_session()
 
@@ -371,9 +349,7 @@ def test_session_and_worker_set_state_require_start() -> None:
     session = LingospeakAvatarSession(LingospeakAvatarConfig(avatar_package="unused"))
     with pytest.raises(RuntimeError, match="not started"):
         session.set_state("listening")
-    worker = AvatarWorker(
-        LingospeakAvatarConfig(avatar_package="unused", sender_identity=BOUND)
-    )
+    worker = AvatarWorker(LingospeakAvatarConfig(avatar_package="unused", sender_identity=BOUND))
     with pytest.raises(RuntimeError, match="not started"):
         worker.set_state("listening")
 
@@ -381,9 +357,7 @@ def test_session_and_worker_set_state_require_start() -> None:
 def test_set_state_rpc_accepts_only_bound_sender_and_known_states() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", sender_identity=BOUND
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", sender_identity=BOUND)
         gen = make_generator(fake, sender_identity=BOUND)
         room = FakeRoom()
         try:
@@ -416,9 +390,7 @@ def test_set_state_rpc_accepts_only_bound_sender_and_known_states() -> None:
 def test_make_runner_registers_the_set_state_rpc() -> None:
     async def scenario() -> None:
         fake = FakeEngine()
-        config = LingospeakAvatarConfig(
-            avatar_package="unused", sender_identity=BOUND
-        )
+        config = LingospeakAvatarConfig(avatar_package="unused", sender_identity=BOUND)
         room = FakeRoom()
         runner, receiver, gen = _make_runner(room, config, engine=fake)
         try:
@@ -435,7 +407,7 @@ def test_make_runner_registers_the_set_state_rpc() -> None:
     asyncio.run(scenario())
 
 
-FAKE_HELPER = '''
+FAKE_HELPER = """
 import struct, sys
 pkg = sys.argv[sys.argv.index("--package") + 1]
 payload = open(pkg + ".ready", "rb").read()
@@ -456,9 +428,10 @@ while True:
     if kind == 11:
         break
 sys.exit(0)
-'''
+"""
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the helper subprocess needs POSIX pipes")
 def _fake_helper(tmp_path, ready_payload: bytes):
     script = tmp_path / "fake_helper.py"
     script.write_text("#!" + sys.executable + "\n" + FAKE_HELPER)
@@ -475,7 +448,9 @@ def _received(tmp_path) -> list[tuple[int, int, str]]:
         return []
     rows = []
     for line in log_path.read_text().splitlines():
-        kind, length, hexdata = line.split(" ", 2) if line.count(" ") >= 2 else (*line.split(" "), "")
+        kind, length, hexdata = (
+            line.split(" ", 2) if line.count(" ") >= 2 else (*line.split(" "), "")
+        )
         rows.append((int(kind), int(length), hexdata))
     return rows
 
@@ -509,9 +484,7 @@ def test_old_version_helper_runs_legacy(tmp_path) -> None:
 
 
 def test_new_helper_with_state_cap_gets_state_and_shutdown11(tmp_path) -> None:
-    binary, package = _fake_helper(
-        tmp_path, b'{"v":"0.2.10","caps":["state"]}'
-    )
+    binary, package = _fake_helper(tmp_path, b'{"v":"0.2.10","caps":["state"]}')
     engine = SubprocessEngine(binary, package, startup_timeout=5)
     try:
         assert engine.helper_version == "0.2.10"
@@ -555,8 +528,7 @@ def required_helper_version() -> tuple[int, int, int]:
         return MIN_HELPER_VERSION_FOR_STATE
     parsed = _parse_version_tuple(env)
     assert parsed is not None, (
-        f"LINGOSPEAK_HELPER_VERSION={env!r} is not a helper version "
-        "(expected MAJOR.MINOR.PATCH)"
+        f"LINGOSPEAK_HELPER_VERSION={env!r} is not a helper version (expected MAJOR.MINOR.PATCH)"
     )
     return max(parsed, MIN_HELPER_VERSION_FOR_STATE)
 
