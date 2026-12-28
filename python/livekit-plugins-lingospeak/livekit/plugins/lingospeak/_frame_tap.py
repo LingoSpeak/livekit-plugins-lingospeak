@@ -89,7 +89,9 @@ class FrameTap:
     """Copies frames handed to the publisher to disk on a writer thread."""
 
     def __init__(self, root: str | Path, *, max_bytes: int | None = None) -> None:
-        self._max_bytes = max_bytes if max_bytes and max_bytes > 0 else frame_tap_max_bytes_from_env()
+        self._max_bytes = (
+            max_bytes if max_bytes and max_bytes > 0 else frame_tap_max_bytes_from_env()
+        )
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
         seq = next(_counter)
         self.dir = Path(root) / f"{stamp}-{os.getpid()}-{seq}"
@@ -239,9 +241,7 @@ class FrameTap:
         meta["sha256"] = hashlib.sha256(raw).hexdigest()
         if record["kind"] == "video":
             if record["pixel_type"] != rtc.VideoBufferType.I420:
-                frame = rtc.VideoFrame(
-                    record["width"], record["height"], record["pixel_type"], raw
-                )
+                frame = rtc.VideoFrame(record["width"], record["height"], record["pixel_type"], raw)
                 raw = bytes(frame.convert(rtc.VideoBufferType.I420).data)
                 meta["sha256"] = hashlib.sha256(raw).hexdigest()
             expected = record["width"] * record["height"] * 3 // 2
@@ -273,7 +273,9 @@ class FrameTap:
             "timestamps": "wall_s is time.time() and mono_s is time.monotonic() at handoff; t_rel_s is mono_s minus the tap start",
         }
         try:
-            (self.dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            (self.dir / "manifest.json").write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+            )
         except OSError as exc:
             log.warning("frame tap cannot write manifest: %s", exc)
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import select
 import struct
 import subprocess
@@ -49,6 +50,11 @@ log = logging.getLogger("livekit.plugins.lingospeak")
 _HELPER_STDERR_LOG_MAX_CHARS = 512
 _HELPER_STDERR_LOG_BUDGET = 60
 _HELPER_STDERR_LOG_WINDOW_S = 10.0
+
+# What the system loader prints when its C or C++ runtime is older than the helper needs.
+_SYSTEM_TOO_OLD_RE = re.compile(r"version `(?:GLIBC|GLIBCXX|CXXABI)_[\d.]+' not found")
+# The one statement of the oldest supported Linux; the READMEs are tested against it.
+OLDEST_LINUX = "Ubuntu 24.04 or Debian 13 and newer"
 
 
 def _cap_helper_stderr_line(text: str) -> str:
@@ -274,6 +280,17 @@ class SubprocessEngine:
         self._stderr_thread.start()
         try:
             self._await_ready(startup_timeout)
+        except EngineError as e:
+            # Closed stdout can be seen before stderr is drained; let the drain
+            # finish before close() closes the stream under it.
+            self._stderr_thread.join(timeout=2)
+            self.close()
+            if _SYSTEM_TOO_OLD_RE.search("\n".join(self._stderr_lines)):
+                raise EngineError(
+                    "the helper cannot start because this system is too old for it: "
+                    f"use {OLDEST_LINUX}"
+                ) from None
+            raise e
         except BaseException:
             self.close()
             raise
@@ -397,14 +414,10 @@ class SubprocessEngine:
             while view:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise self._timeout_error(
-                        "waiting to write to the helper", self._io_timeout
-                    )
+                    raise self._timeout_error("waiting to write to the helper", self._io_timeout)
                 _, writable, _ = select.select([], [fd], [], remaining)
                 if not writable:
-                    raise self._timeout_error(
-                        "waiting to write to the helper", self._io_timeout
-                    )
+                    raise self._timeout_error("waiting to write to the helper", self._io_timeout)
                 written = os.write(fd, view)
                 if written <= 0:
                     raise OSError("short write to the helper")
