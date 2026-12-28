@@ -36,23 +36,23 @@ const EXPECTED_PACKAGE_JSONS = ["nodejs/livekit-plugins-lingospeak/package.json"
 const SKIP_DIR_NAMES: Record<string, true> = {
   ".git": true,
   ".venv": true,
-  "__pycache__": true,
-  "dist": true,
-  "node_modules": true,
+  __pycache__: true,
+  dist: true,
+  node_modules: true,
 };
 
 const FORBIDDEN_PACKAGES: Record<string, true> = {
-  "assemblyai": true,
+  assemblyai: true,
   "aws-sdk": true,
-  "cartesia": true,
+  cartesia: true,
   "cohere-ai": true,
-  "deepgram": true,
-  "elevenlabs": true,
+  deepgram: true,
+  elevenlabs: true,
   "groq-sdk": true,
   "kokoro-js": true,
   "onnxruntime-node": true,
   "onnxruntime-web": true,
-  "openai": true,
+  openai: true,
   "sherpa-onnx": true,
 };
 
@@ -90,14 +90,21 @@ function packageName(specifier: string): string {
 
 function isInside(child: string, root: string): boolean {
   const rel = relative(root, child);
-  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !rel.startsWith("/"));
+  return (
+    rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !rel.startsWith("/"))
+  );
 }
 
 function forbiddenReason(specifier: string, importingFile: string): string | null {
   if (specifier.startsWith("node:") || specifier.startsWith("/")) {
     return null;
   }
-  if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+  if (
+    specifier.startsWith("./") ||
+    specifier.startsWith("../") ||
+    specifier === "." ||
+    specifier === ".."
+  ) {
     const resolved = resolve(dirname(importingFile), specifier);
     if (!isInside(resolved, SRC_ROOT)) {
       return "relative import escapes product src tree";
@@ -182,7 +189,9 @@ function importViolations(path: string): { count: number; violations: string[] }
   for (const match of text.matchAll(DYNAMIC_NONLITERAL_PATTERN)) {
     count += 1;
     const line = text.slice(0, match.index).split("\n").length;
-    violations.push(`${rel}:${line}: dynamic import with non-literal specifier (fail closed)`);
+    violations.push(
+      `${rel}:${line}: dynamic import with non-literal specifier (fail closed)`,
+    );
   }
   return { count, violations };
 }
@@ -239,7 +248,10 @@ describe("avatar-only boundary (Node)", () => {
 
   it("declared dependencies match product src imports exactly", () => {
     const manifest = JSON.parse(
-      readFileSync(join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/package.json"), "utf8"),
+      readFileSync(
+        join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/package.json"),
+        "utf8",
+      ),
     ) as {
       dependencies?: Record<string, string>;
       peerDependencies?: Record<string, string>;
@@ -293,8 +305,12 @@ describe("avatar-only boundary (Node)", () => {
     for (const exempt of EXEMPT_PATHS) {
       expect(srcRel === exempt || srcRel.startsWith(`${exempt}/`)).toBe(false);
     }
-    expect(existsSync(join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/tests"))).toBe(true);
-    expect(existsSync(join(REPO_ROOT, "python/livekit-plugins-lingospeak/tests"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak/tests"))).toBe(
+      true,
+    );
+    expect(existsSync(join(REPO_ROOT, "python/livekit-plugins-lingospeak/tests"))).toBe(
+      true,
+    );
   });
 });
 
@@ -337,7 +353,12 @@ describe("forbiddenReason classifier cases", () => {
   });
 
   it("flags provider dependency names", () => {
-    for (const name of ["@google/genai", "@google-cloud/speech", "groq-sdk", "cohere-ai"]) {
+    for (const name of [
+      "@google/genai",
+      "@google-cloud/speech",
+      "groq-sdk",
+      "cohere-ai",
+    ]) {
       expect(forbiddenDependencyReason(name), name).not.toBeNull();
     }
     expect(forbiddenDependencyReason("@livekit/agents")).toBeNull();
