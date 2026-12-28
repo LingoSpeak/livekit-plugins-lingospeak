@@ -31,6 +31,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`playback_position`, `synchronized_transcript`), the form the avatar
   worker sends.
 
+## [0.3.16] - 2026-12-28
+
+### Fixed
+
+- On busy machines, the mouth could skip a picture and the sound could
+  run ahead for a moment. That is corrected.
+
 ## [0.3.15] - 2026-12-26
 
 ### Changed
