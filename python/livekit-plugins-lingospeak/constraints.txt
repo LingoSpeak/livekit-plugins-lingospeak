@@ -60,9 +60,9 @@ grpcio==1.86.1
     # via opentelemetry-exporter-otlp-proto-grpc
 h11==0.16.0 ; sys_platform != 'emscripten'
     # via httpcore2
-httpcore2==2.18.1 ; sys_platform != 'emscripten'
+httpcore2==2.18.2 ; sys_platform != 'emscripten'
     # via httpx2
-httpx2==2.18.1
+httpx2==2.18.2
     # via
     #   livekit-agents
     #   openai
@@ -75,27 +75,27 @@ idna==3.22
     #   livekit-api
     #   requests
     #   yarl
-jiter==0.19.0
+jiter==0.21.0
     # via openai
-json-repair==0.63.5
+json-repair==0.64.10
     # via livekit-agents
-livekit==1.2.1
+livekit==1.4.0
     # via
     #   livekit-plugins-lingospeak (pyproject.toml)
     #   livekit-agents
-livekit-agents==1.9.6
+livekit-agents==1.9.7
     # via livekit-plugins-lingospeak (pyproject.toml)
-livekit-api==2.0.1
+livekit-api==2.1.0
     # via livekit-agents
 livekit-blingfire==1.2.1
     # via livekit-agents
 livekit-local-inference==0.3.2
     # via livekit-agents
-livekit-protocol==2.0.1
+livekit-protocol==2.1.0
     # via
     #   livekit-agents
     #   livekit-api
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
     # via rich
 mdurl==0.1.2
     # via markdown-it-py
@@ -110,9 +110,9 @@ numpy==2.5.5
     # via
     #   livekit
     #   livekit-agents
-openai==3.71.0
+openai==3.76.1
     # via livekit-agents
-opentelemetry-api==1.45.3
+opentelemetry-api==1.46.2
     # via
     #   livekit-agents
     #   opentelemetry-exporter-http-transport
@@ -120,34 +120,34 @@ opentelemetry-api==1.45.3
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-exporter-http-transport==0.66b3
+opentelemetry-exporter-http-transport==0.67b2
     # via opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp==1.45.3
+opentelemetry-exporter-otlp==1.46.2
     # via livekit-agents
-opentelemetry-exporter-otlp-common==0.66b3
+opentelemetry-exporter-otlp-common==0.67b2
     # via
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-common==1.45.3
+opentelemetry-exporter-otlp-proto-common==1.46.2
     # via
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-exporter-otlp-proto-grpc==1.45.3
+opentelemetry-exporter-otlp-proto-grpc==1.46.2
     # via opentelemetry-exporter-otlp
-opentelemetry-exporter-otlp-proto-http==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.46.2
     # via opentelemetry-exporter-otlp
-opentelemetry-proto==1.45.3
+opentelemetry-proto==1.46.2
     # via
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-sdk==1.45.3
+opentelemetry-sdk==1.46.2
     # via
     #   livekit-agents
     #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
-opentelemetry-semantic-conventions==0.66b3
+opentelemetry-semantic-conventions==0.67b2
     # via opentelemetry-sdk
 prometheus-client==0.27.0
     # via livekit-agents
@@ -155,7 +155,7 @@ propcache==0.5.4
     # via
     #   aiohttp
     #   yarl
-protobuf==7.37.0
+protobuf==7.37.1
     # via
     #   googleapis-common-protos
     #   livekit
@@ -174,7 +174,7 @@ pydantic==2.14.4
     #   typer
 pydantic-core==2.50.5
     # via pydantic
-pygments==2.21.0
+pygments==2.21.1
     # via rich
 pyjwt==2.15.1
     # via
@@ -198,9 +198,9 @@ truststore==0.10.5 ; sys_platform != 'emscripten'
     # via
     #   httpcore2
     #   httpx2
-typer==0.29.3
+typer==0.29.5
     # via livekit-agents
-types-protobuf==7.35.1.20261215
+types-protobuf==7.37.0.20261223
     # via
     #   livekit
     #   livekit-agents
