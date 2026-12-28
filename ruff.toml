@@ -1,0 +1,10 @@
+line-length = 100
+target-version = "py311"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# test_unit.py imports from the fixtures it defines at the bottom.
+"test_unit.py" = ["E402"]
+"__init__.py" = ["F401"]

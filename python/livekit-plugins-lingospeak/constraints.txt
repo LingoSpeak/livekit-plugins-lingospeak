@@ -1,5 +1,5 @@
 # Pinned transitive versions for reproducible plugin-tree installs in
-# test, audit and release environments (see RELEASE.md). Regenerate
+# test, audit and release environments. Regenerate
 # after changing the direct dependencies in pyproject.toml; this file
 # is not shipped in the wheel or sdist and does not constrain end-user
 # installs.
