@@ -1,0 +1,256 @@
+# Public checks for livekit-plugins-lingospeak.
+#
+# On every pull request and push to main: metadata, Python lint,
+# types and tests across the supported range (3.11 to 3.14, Linux and
+# one macOS leg), the Pipecat package against its tested framework
+# release, Node lint, format, types, tests and build on the Node LTS
+# lines (Linux and macOS), the shape of the built artifacts with a
+# clean-environment install of each, and the real-server suites.
+#
+# Every job is self-contained: installs come from public registries,
+# tests run offline against fake engines, and the real-server job
+# uses the open-source server binary. No job needs a private
+# service, package, or dataset, and cases that need an optional
+# program skip cleanly when it is absent. No job uses a secret, so
+# pull requests from forks get the same checks.
+#
+# The daily workflow (.github/workflows/daily.yml) covers the newest
+# framework releases and the published packages, so a break upstream
+# shows up there within a day instead of on a pull request.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metadata:
+    name: Metadata and version surfaces
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Version surfaces agree
+        run: python scripts/sync_version.py --check
+      - name: Package metadata and links are well formed
+        run: python scripts/check_metadata.py
+
+  python:
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: ubuntu-latest
+            python: "3.14"
+          - os: macos-latest
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Version surfaces agree
+        run: python scripts/sync_version.py --check
+      - name: Install against the newest published framework releases in range
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install -r python/livekit-plugins-lingospeak/requirements-dev.txt livekit-plugins-openai
+      - name: Import smoke test
+        run: python -c "import livekit.plugins.lingospeak; print(livekit.plugins.lingospeak.__version__)"
+      - name: Lint
+        run: python -m ruff check python/livekit-plugins-lingospeak
+      - name: Type check
+        run: pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
+      - name: Python test suite
+        run: python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+
+  pipecat:
+    name: Pipecat Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install against the tested Pipecat release
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install "pipecat-ai==1.19.0" -e python/pipecat-lingospeak
+          python -m pip install -r python/pipecat-lingospeak/requirements-dev.txt
+      - name: Import smoke test
+        run: python -c "import lingospeak_pipecat; print(lingospeak_pipecat.__version__)"
+      - name: Lint
+        run: python -m ruff check python/pipecat-lingospeak
+      - name: Type check
+        run: pyright --pythonpath "$(command -v python)" -p python/pipecat-lingospeak
+      - name: Pipecat test suite
+        run: python -m pytest python/pipecat-lingospeak/tests/ -q
+
+  node:
+    name: Node ${{ matrix.node }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: "22"
+          - os: ubuntu-latest
+            node: "24"
+          - os: macos-latest
+            node: "22"
+    defaults:
+      run:
+        working-directory: nodejs/livekit-plugins-lingospeak
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
+      - name: Install (exact development tree from the lockfile)
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Format check
+        run: npm run format:check
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Node test suite
+        run: npm test
+      - name: Build
+        run: npm run build
+
+  package-contents:
+    name: Package contents and clean install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
+      - name: Build both Python packages and check them
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r python/livekit-plugins-lingospeak/requirements-dev.txt
+          python -m build --outdir dist-livekit python/livekit-plugins-lingospeak
+          python -m build --outdir dist-pipecat python/pipecat-lingospeak
+          python -m twine check dist-livekit/* dist-pipecat/*
+      - name: Wheel contents allowlist, wheel file sets only
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          for wheel in sorted(glob.glob("dist-*/*.whl")):
+              names = zipfile.ZipFile(wheel).namelist()
+              print(wheel)
+              for name in names:
+                  print(" ", name)
+              if not any(n.endswith(".dist-info/LICENSE") or n.endswith("/LICENSE") or "/licenses/" in n.lower() for n in names):
+                  raise SystemExit(f"{wheel}: no license file inside the wheel")
+          PY
+      - name: Clean-environment install of the built wheels
+        run: python scripts/check_wheel_import.py
+      - name: Build the Node tarball and check its contents
+        working-directory: nodejs/livekit-plugins-lingospeak
+        run: |
+          npm ci
+          npm run build
+          npm pack
+          TARBALL=$(ls lingospeak-livekit-plugin-lingospeak-*.tgz)
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          tar -tzf "$TARBALL" | sort
+          UNEXPECTED=$(tar -tzf "$TARBALL" | grep -v '^package/dist/' | grep -v '^package/package.json$' | grep -v '^package/README.md$' | grep -v '^package/LICENSE$' || true)
+          test -z "$UNEXPECTED" || { echo "unexpected files in tarball:"; echo "$UNEXPECTED"; exit 1; }
+      - name: Clean-environment install of the built Node tarball
+        run: |
+          CONSUMER="$RUNNER_TEMP/node-consumer"
+          mkdir -p "$CONSUMER"
+          cd "$CONSUMER"
+          npm init -y > /dev/null
+          npm install "$GITHUB_WORKSPACE/nodejs/livekit-plugins-lingospeak/$TARBALL" @livekit/agents @livekit/rtc-node
+          node -e "import('@lingospeak/livekit-plugin-lingospeak').then(() => console.log('import ok'))"
+
+  livekit-server:
+    name: Real LiveKit server suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LIVEKIT_SERVER_VERSION: "1.14.1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
+      - name: Download the open-source LiveKit server binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/livekit-server-bin"
+          cd "$RUNNER_TEMP/livekit-server-bin"
+          base="https://github.com/livekit/livekit/releases/download/v${LIVEKIT_SERVER_VERSION}"
+          curl -fsSL -O "${base}/livekit_${LIVEKIT_SERVER_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -O "${base}/checksums.txt"
+          grep "livekit_${LIVEKIT_SERVER_VERSION}_linux_amd64.tar.gz" checksums.txt \
+            | sha256sum -c -
+          tar -xzf "livekit_${LIVEKIT_SERVER_VERSION}_linux_amd64.tar.gz"
+          ./livekit-server --version
+      - name: Install the Python package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install livekit-plugins-openai pytest
+      - name: Python real-server suite
+        env:
+          LIVEKIT_SERVER_BIN: ${{ runner.temp }}/livekit-server-bin/livekit-server
+        run: python -m pytest python/livekit-plugins-lingospeak/tests/test_real_sfu_two_agent.py -q
+      - name: Install the Node package
+        working-directory: nodejs/livekit-plugins-lingospeak
+        run: npm ci
+      - name: Node real-server suite
+        working-directory: nodejs/livekit-plugins-lingospeak
+        env:
+          LIVEKIT_SERVER_BIN: ${{ runner.temp }}/livekit-server-bin/livekit-server
+        run: |
+          LINGOSPEAK_REAL_SFU_PYTHON="$(command -v python)"
+          export LINGOSPEAK_REAL_SFU_PYTHON
+          npx vitest run tests/real-sfu.test.ts

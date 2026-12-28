@@ -1,0 +1,109 @@
+# Daily canaries for livekit-plugins-lingospeak.
+#
+# Once a day (and by hand):
+#
+# - a stranger's install of the PUBLISHED packages from the real
+#   registries (PyPI latest for both Python packages, npm latest for
+#   the Node package) in an empty environment, imported the way a
+#   user would;
+# - the newest framework releases in the declared ranges (the newest
+#   LiveKit Agents for the Python plugin, the newest framework
+#   release for the Pipecat package), linted, type-checked and
+#   tested, so an upstream break shows up here within a day instead
+#   of in a user's install.
+#
+# Nothing here publishes, and no job needs a secret.
+
+name: Daily
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  published-python:
+    name: Daily published Python packages install from PyPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install the published packages in an empty environment
+        run: |
+          python -m venv "$RUNNER_TEMP/published-venv"
+          PY="$RUNNER_TEMP/published-venv/bin/python"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install livekit-plugins-lingospeak pipecat-lingospeak
+          "$PY" -c "import livekit.plugins.lingospeak as m; print('livekit-plugins-lingospeak', m.__version__)"
+          "$PY" -c "import lingospeak_pipecat as m; print('pipecat-lingospeak', m.__version__)"
+
+  published-node:
+    name: Daily published Node package installs from npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Install the published package in an empty project
+        run: |
+          CONSUMER="$RUNNER_TEMP/node-consumer"
+          mkdir -p "$CONSUMER"
+          cd "$CONSUMER"
+          npm init -y > /dev/null
+          npm install @lingospeak/livekit-plugin-lingospeak @livekit/agents @livekit/rtc-node
+          node -e "import('@lingospeak/livekit-plugin-lingospeak').then(() => console.log('import ok'))"
+
+  newest-livekit-agents:
+    name: Daily newest LiveKit Agents
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install against the newest LiveKit Agents in range
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install -r python/livekit-plugins-lingospeak/requirements-dev.txt livekit-plugins-openai
+          python -m pip show livekit-agents | head -n 2
+      - name: Lint, type check and test
+        run: |
+          python -m ruff check python/livekit-plugins-lingospeak
+          pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
+          python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+
+  newest-pipecat:
+    name: Daily newest Pipecat
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install against the newest Pipecat in range
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install -e python/pipecat-lingospeak
+          python -m pip install -r python/pipecat-lingospeak/requirements-dev.txt
+          python -m pip show pipecat-ai | head -n 2
+      - name: Lint, type check and test
+        run: |
+          python -m ruff check python/pipecat-lingospeak
+          pyright --pythonpath "$(command -v python)" -p python/pipecat-lingospeak
+          python -m pytest python/pipecat-lingospeak/tests/ -q

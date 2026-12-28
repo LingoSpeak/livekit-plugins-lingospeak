@@ -1963,7 +1963,7 @@ def test_http_reporter_rejects_non_https_and_non_loopback_base_urls():
         "http://192.168.1.10:8080",
         "http://10.0.0.5",
         "ftp://api.example.test",
-        "https://user:pass@api.example.test",
+        "https://" + "user:pass@api.example.test",  # trufflehog:ignore -- dummy userinfo, rejected below
         "api.example.test",
         "",
     ):

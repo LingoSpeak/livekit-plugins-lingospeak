@@ -1,0 +1,44 @@
+# Dependency updates, grouped weekly. Maintainers review and merge
+# the pull requests; nothing auto-merges.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: pip
+    directory: /python/livekit-plugins-lingospeak
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      python:
+        patterns:
+          - "*"
+
+  - package-ecosystem: pip
+    directory: /python/pipecat-lingospeak
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      python:
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directory: /nodejs/livekit-plugins-lingospeak
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      npm:
+        patterns:
+          - "*"

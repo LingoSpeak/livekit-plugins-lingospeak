@@ -8,9 +8,30 @@ GitHub Release is marked `[INFERENCE]`. Publishing credentials are never
 named here: use your own PyPI and npm credentials for Steps 7 and 8.
 
 There is no release script in this repository. Every release step below
-is run by hand from a clean checkout; the compat workflow runs checks
-only and publishes nothing. `scripts/sync_version.py` derives and checks the Pipecat and Node
+is run by hand from a clean checkout; the CI and daily workflows run
+checks only and publish nothing. `scripts/sync_version.py` derives and checks the Pipecat and Node
 version surfaces from `version.py` (see "Single version source" below).
+
+## Trusted publishing (prepared, not yet registered)
+
+`.github/workflows/release.yml` publishes on a `vX.Y.Z` tag with no
+stored credential: PyPI trusted publishing for both Python projects
+(environment `pypi`) and npm trusted publishing with provenance for
+the Node package (environment `npm`). It builds the same wheels,
+sdists and Node tarball as the steps below, verifies that the tag
+equals `version.py`, and attaches the files to the GitHub release.
+The renderer tarballs still come from the steps below, built from
+the runtime repository.
+
+Owner registration, once, before the first tagged release (no
+registration exists yet, so the publish jobs refuse until then):
+PyPI pending trusted publisher for `livekit-plugins-lingospeak`
+and for `pipecat-lingospeak` (owner `LingoSpeak`, repository
+`livekit-plugins-lingospeak`, workflow `release.yml`, environment
+`pypi`), and an npm trusted-publisher configuration for
+`@lingospeak/livekit-plugin-lingospeak` (same owner, repository,
+workflow, and environment `npm`). Until both exist, Steps 7 and 8
+below remain the manual fallback.
 
 ## Artifacts in one cut
 

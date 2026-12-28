@@ -18,8 +18,13 @@ See [README.md](README.md) for the product description.
 
 Before pushing or merging, run `bash scripts/check.sh` (both Python
 packages, Python 3.12 + uv) and the Node checks in CONTRIBUTING.md
-(`npm ci`, Node >= 22). The compat workflow additionally runs the
-portable checks against the newest published framework releases; it
+(`npm ci`, Node >= 22). GitHub Actions run the portable checks on
+every pull request and push to `main` (`.github/workflows/ci.yml`:
+Python 3.11 to 3.14 on Linux plus a macOS leg, Pipecat against its
+tested release, Node on the LTS lines, built-package contents with
+clean-environment installs, and the real-server suites). The daily
+workflow additionally installs the published packages from PyPI and
+npm and runs the checks against the newest framework releases; it
 publishes nothing. `scripts/sync_version.py` derives the
 Pipecat and Node versions; never edit them by hand.
 

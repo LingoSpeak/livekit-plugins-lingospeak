@@ -30,6 +30,9 @@ npm ci
 Run the checks locally before opening a pull request. No check needs a
 private service, a companion renderer program, or an avatar package:
 cases that need those skip cleanly when their environment is unset.
+GitHub Actions run the same portable checks on every pull request
+and push to `main`, plus a daily canary against the newest
+framework releases and the published packages.
 
 ```sh
 # Python (from the repository root)
