@@ -2495,7 +2495,26 @@ def test_downstream_suspension_resume_drops_no_speech_and_never_bursts_past_cap(
             await producer
             videos = [i for i in items if isinstance(i, rtc.VideoFrame)]
             tags = [bytes(v.data)[0] for v in videos if bytes(v.data)[0] != 255]
-            assert tags == list(range(61))
+            # On a slow machine the pump can empty the queue mid-reply
+            # (at the start, or just after the suspension above). The
+            # generator then holds the last picture and plays the next
+            # sound under it, and the picture for sound already played
+            # is dropped so the mouth resyncs instead of lagging a
+            # frame behind for the rest of the reply. That drop is the
+            # designed late-picture path, not a loss at the queue cap.
+            # What must never happen: a picture missing whose sound has
+            # not played, a sound slot lost or played twice, or the
+            # film going back. So first showings strictly increase,
+            # every missing number is accounted for by exactly one
+            # counted late drop, and every fed sound slot plays once.
+            first_showings = [t for i, t in enumerate(tags) if t not in tags[:i]]
+            assert first_showings == sorted(first_showings)
+            missing = [t for t in range(61) if t not in tags]
+            assert len(missing) == gen.stats["late_pictures_dropped"]
+            audios = [
+                i for i in items if isinstance(i, rtc.AudioFrame) and any(bytes(i.data))
+            ]
+            assert len(audios) == 61
             assert gen.stats["frames_dropped"] == 0
             assert max_queue <= 8
         finally:

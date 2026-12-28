@@ -490,12 +490,64 @@ def _video_tags(frames) -> list[int]:
     return [bytes(frame.data)[0] for frame in frames if isinstance(frame, rtc.VideoFrame)]
 
 
-async def _wait_until(predicate, timeout: float = 5.0) -> None:
+async def _wait_until(predicate, timeout: float = 5.0, progress=None) -> None:
+    """Waits until `predicate` holds.
+
+    Without `progress`, the whole wait must finish within `timeout`.
+    With `progress` (a callable returning the measured quantity the
+    predicate is about), `timeout` bounds only the time without
+    progress: each change to the measured quantity extends the
+    deadline by `timeout`, so a slow machine that keeps moving still
+    passes, while a standstill — the measured quantity stops changing
+    — fails once the extension runs out.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
+    last = progress() if progress is not None else None
     while not predicate():
+        if progress is not None:
+            value = progress()
+            if value != last:
+                last = value
+                deadline = loop.time() + timeout
         assert loop.time() < deadline, "condition never became true"
         await asyncio.sleep(0.001)
+
+
+def test_wait_until_with_progress_outlasts_the_timeout_while_moving() -> None:
+    async def scenario() -> None:
+        value = 0
+
+        async def advance() -> None:
+            nonlocal value
+            for _ in range(10):
+                await asyncio.sleep(0.02)
+                value += 1
+
+        task = asyncio.create_task(advance())
+        # 0.2 s of progress in 0.02 s steps: past a 0.05 s fixed deadline,
+        # inside a 0.05 s no-progress window.
+        await _wait_until(lambda: value >= 10, timeout=0.05, progress=lambda: value)
+        await task
+
+    asyncio.run(scenario())
+
+
+def test_wait_until_with_progress_still_fails_on_a_standstill() -> None:
+    async def scenario() -> None:
+        value = 0
+
+        async def advance_once() -> None:
+            nonlocal value
+            await asyncio.sleep(0.01)
+            value += 1
+
+        task = asyncio.create_task(advance_once())
+        with pytest.raises(AssertionError, match="condition never became true"):
+            await _wait_until(lambda: value >= 10, timeout=0.05, progress=lambda: value)
+        await task
+
+    asyncio.run(scenario())
 
 
 async def _wait_for_engine_interrupt(fake: FakeEngine) -> None:

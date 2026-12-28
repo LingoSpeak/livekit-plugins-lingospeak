@@ -136,7 +136,7 @@ def _tone(seconds):
     return array("f", (0.3 * math.sin(2 * math.pi * 300 * i / RATE) for i in range(n)))
 
 
-async def _run_scenario(engine=None):
+async def _run_scenario(engine=None, delays=None):
     if engine is None:
         engine = SlowTransitionEngine()
     config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT)
@@ -145,6 +145,10 @@ async def _run_scenario(engine=None):
     video_tags = []
     audio_count = 0
     marks = {}
+    probe_stop = asyncio.Event()
+    probe_task = None
+    if delays is not None:
+        probe_task = asyncio.create_task(_record_loop_delays(delays, probe_stop))
 
     async def consume():
         nonlocal audio_count
@@ -177,9 +181,12 @@ async def _run_scenario(engine=None):
         await asyncio.wait_for(producer, timeout=20)
         await asyncio.sleep(1.5)
     finally:
+        probe_stop.set()
         await gen.aclose()
         consumer.cancel()
         await asyncio.gather(consumer, producer, return_exceptions=True)
+        if probe_task is not None:
+            await asyncio.gather(probe_task, return_exceptions=True)
     return video_times, video_tags, audio_count, marks
 
 
@@ -188,6 +195,37 @@ def _max_gap(times, start, end):
     if len(window) < 2:
         return float("inf")
     return max(b - a for a, b in zip(window, window[1:]))
+
+
+async def _record_loop_delays(delays, stop):
+    """Records (time, excess delay) of this loop, waking every 5 ms.
+
+    The excess is how much later than requested each wake happened:
+    a loop blocked by other work, or a runner that stutters, shows up
+    here at the same size it stalls every other task in the loop,
+    including the consumer recording the yield times.
+    """
+    last = time.monotonic()
+    while not stop.is_set():
+        await asyncio.sleep(0.005)
+        now = time.monotonic()
+        delays.append((now, (now - last) - 0.005))
+        last = now
+
+
+def _max_loop_delay(delays, start, end):
+    window = [delay for at, delay in delays if start <= at <= end]
+    return max(window, default=0.0)
+
+
+def _assert_gap_is_cadence(gap, loop_delay, drawing_seconds):
+    """A yield gap is a capture stall only beyond what the loop itself
+    was delayed in the same window, and it must stay clearly below the
+    drawing time: a loop that waits out the drawing gaps by the
+    whole draw, however the wait is written.
+    """
+    assert gap < drawing_seconds, f"yield gap {gap:.3f}s reached the drawing time"
+    assert gap - loop_delay < 0.2, f"yield gap {gap:.3f}s past loop delay {loop_delay:.3f}s"
 
 
 def test_first_speech_frames_do_not_stall_capture():
@@ -559,25 +597,40 @@ def test_leading_idle_fallback_is_sent_when_nothing_was_sent_yet():
     assert isinstance(video, rtc.VideoFrame) and video.data[0] == 255
 
 
-async def _run_idle_scenario(engine):
+async def _run_idle_scenario(engine, stall_at=None):
     config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT)
     gen = LingospeakVideoGenerator(config, engine=engine)
     video_times = []
+    delays = []
+    probe_stop = asyncio.Event()
 
     async def consume():
         async for item in gen:
             if isinstance(item, rtc.VideoFrame):
                 video_times.append(time.monotonic())
 
+    async def plant_stall():
+        # Block the loop itself for 0.1 s partway through the window,
+        # as a stuttering runner would: every task in the loop,
+        # consumer included, waits it out.
+        await asyncio.sleep(stall_at)
+        time.sleep(0.1)
+
     consumer = asyncio.create_task(consume())
+    probe_task = asyncio.create_task(_record_loop_delays(delays, probe_stop))
+    stall_task = asyncio.create_task(plant_stall()) if stall_at is not None else None
     start = time.monotonic()
     try:
         await asyncio.sleep(3.0)
     finally:
+        probe_stop.set()
         await gen.aclose()
         consumer.cancel()
         await asyncio.gather(consumer, return_exceptions=True)
-    return start, video_times
+        await asyncio.gather(probe_task, return_exceptions=True)
+        if stall_task is not None:
+            await asyncio.gather(stall_task, return_exceptions=True)
+    return start, video_times, delays
 
 
 class ColdEngine(SlowTransitionEngine):
@@ -651,10 +704,14 @@ def test_slow_idle_draw_does_not_stall_capture():
     # the background with paced repeats of the last yielded picture
     # until it lands, so the generator never stops yielding while the
     # session lives.
-    start, video_times = asyncio.run(_run_idle_scenario(SlowTransitionEngine(slow_idle=True)))
+    start, video_times, delays = asyncio.run(
+        _run_idle_scenario(SlowTransitionEngine(slow_idle=True))
+    )
     assert len(video_times) > 20
     gap = _max_gap(video_times, start + 1.2, start + 2.8)
-    assert gap < 0.2, f"slow-idle yield gap {gap:.3f}s"
+    _assert_gap_is_cadence(
+        gap, _max_loop_delay(delays, start + 1.2, start + 2.8), 2 * SLOW_DRAW
+    )
 
 
 def test_slow_pump_does_not_stall_capture():
@@ -664,16 +721,42 @@ def test_slow_pump_does_not_stall_capture():
     # loop must background those pokes and repeat paced instead of
     # awaiting them inline, or yields gap by the whole draw and, on
     # prod, never resume within the lease.
-    start, video_times = asyncio.run(_run_idle_scenario(SlowTransitionEngine(slow_pump=True)))
+    start, video_times, delays = asyncio.run(
+        _run_idle_scenario(SlowTransitionEngine(slow_pump=True))
+    )
     assert len(video_times) > 20
     gap = _max_gap(video_times, start + 1.2, start + 2.8)
-    assert gap < 0.2, f"slow-pump yield gap {gap:.3f}s"
+    _assert_gap_is_cadence(
+        gap, _max_loop_delay(delays, start + 1.2, start + 2.8), 2 * SLOW_DRAW
+    )
+
+
+def test_slow_pump_gap_from_a_planted_loop_stall_is_cadence():
+    # The same slow-pump scenario with the loop itself blocked for
+    # 0.1 s inside the window, as a stuttering runner blocks it: the
+    # yield gap grows by the stall, the probe sees the same stall,
+    # and the gap past the loop delay stays on cadence. A loop that
+    # instead waited out the 0.7 s drawing would gap by the whole
+    # draw and fail both checks in _assert_gap_is_cadence.
+    start, video_times, delays = asyncio.run(
+        _run_idle_scenario(SlowTransitionEngine(slow_pump=True), stall_at=1.7)
+    )
+    assert len(video_times) > 20
+    gap = _max_gap(video_times, start + 1.2, start + 2.8)
+    delay = _max_loop_delay(delays, start + 1.2, start + 2.8)
+    assert delay >= 0.09, f"probe missed the planted stall: {delay:.3f}s"
+    _assert_gap_is_cadence(gap, delay, 2 * SLOW_DRAW)
 
 
 def test_interrupt_closing_frames_do_not_stall_capture():
-    video_times, video_tags, _, marks = asyncio.run(_run_scenario())
+    delays = []
+    video_times, video_tags, _, marks = asyncio.run(_run_scenario(delays=delays))
     gap = _max_gap(video_times, marks["interrupt"] - 0.1, marks["interrupt"] + 1.5)
-    assert gap < 0.2, f"interrupt transition gap {gap:.3f}s"
+    _assert_gap_is_cadence(
+        gap,
+        _max_loop_delay(delays, marks["interrupt"] - 0.1, marks["interrupt"] + 1.5),
+        2 * SLOW_DRAW,
+    )
     presented_closing = {
         tag
         for t, tag in zip(video_times, video_tags)

@@ -1035,9 +1035,18 @@ def test_real_sfu_customer_playback_publishes_no_audio():
                 assert other_schedules == []
 
                 await _capture_tone(output, BOUND_RATE, BOUND_SECONDS)
+                # The stamp is part of the wait, not only of the asserts
+                # after it: idle frames received before the reply can
+                # satisfy the frame count, and the segment can finish
+                # at the sender before the first speech frame has been
+                # decoded here, so without it the wait can return while
+                # first_video_at_ms is still unset.
                 assert await wait_until(
                     lambda: (
-                        len(scheduled) >= 10 and len(finished) == 1 and counter.video_frames >= 10
+                        len(scheduled) >= 10
+                        and len(finished) == 1
+                        and counter.video_frames >= 10
+                        and counter.first_video_at_ms is not None
                     ),
                     20,
                     "customer playback schedules, finish and video on a real SFU",
