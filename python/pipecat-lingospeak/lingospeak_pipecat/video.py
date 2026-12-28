@@ -1,7 +1,7 @@
 """LingoSpeak video service for Pipecat: TTS audio in, avatar video and voice out.
 
-`LingospeakVideoService` is a Pipecat video service, like the Simli, HeyGen
-and Tavus services: it sits in the pipeline after the TTS service and
+`LingospeakVideoService` is a Pipecat video service, like other avatar
+video services: it sits in the pipeline after the TTS service and
 before the output transport. It consumes the bot's voice frames, renders
 the avatar locally through the LingoSpeak plugin's video generator, and
 pushes synchronized avatar video and voice frames downstream in their
@@ -61,8 +61,7 @@ def _bgra_to_rgb(data: bytes, width: int, height: int) -> bytes:
     expected = width * height * 4
     if pixels.size != expected:
         raise ValueError(
-            f"BGRA frame has {pixels.size} bytes, expected {expected} "
-            f"for a {width}x{height} frame"
+            f"BGRA frame has {pixels.size} bytes, expected {expected} for a {width}x{height} frame"
         )
     reshaped = pixels.reshape(height, width, 4)
     return np.ascontiguousarray(reshaped[:, :, [2, 1, 0]]).tobytes()
@@ -118,9 +117,7 @@ class LingospeakVideoService(AIService):
         if self._generator is None:
             # Generator creation starts the companion renderer program and
             # can block on its startup handshake, so it runs off the loop.
-            self._generator = await asyncio.to_thread(
-                LingospeakVideoGenerator, self._config
-            )
+            self._generator = await asyncio.to_thread(LingospeakVideoGenerator, self._config)
         self._pump_task = self.create_task(self._pump())
 
     async def stop(self, frame: EndFrame):
@@ -177,9 +174,7 @@ class LingospeakVideoService(AIService):
                     )
                 elif isinstance(item, rtc.AudioFrame):
                     frame_type = (
-                        SpeechOutputAudioRawFrame
-                        if self._speech_stream
-                        else TTSAudioRawFrame
+                        SpeechOutputAudioRawFrame if self._speech_stream else TTSAudioRawFrame
                     )
                     await self.push_frame(
                         frame_type(
@@ -192,9 +187,7 @@ class LingospeakVideoService(AIService):
             raise
         except Exception as e:
             logger.exception("LingoSpeak avatar pump failed")
-            await self.push_error(
-                error_msg=f"LingoSpeak avatar pump failed: {e}", exception=e
-            )
+            await self.push_error(error_msg=f"LingoSpeak avatar pump failed: {e}", exception=e)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Feeds bot voice to the avatar and passes everything else on.
