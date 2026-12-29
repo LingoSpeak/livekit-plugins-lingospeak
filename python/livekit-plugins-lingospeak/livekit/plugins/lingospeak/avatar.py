@@ -3369,18 +3369,20 @@ class LingospeakVideoGenerator(
         if drawn is not None:
             behind, serial = drawn
         if behind is not None:
-            # A late picture already presented (its serial is at or
-            # behind the last presented serial) must not show again:
-            # presenting it after the newer frames that followed it
-            # sends the film backwards. Treat it as no behind picture
-            # and let the repeat path below decide.
+            # A late picture older than the last yielded frame must
+            # not show now: it would present after those newer frames
+            # and send the film backwards. Only a behind picture at
+            # or ahead of the last yielded serial (the newest drawn,
+            # or the last yielded itself held back as late) may show.
+            # Anything older is treated as no behind picture and the
+            # repeat decision below handles the slot.
             behind_serial = serial
             if behind_serial is None:
                 behind_serial = getattr(behind, "_lingospeak_serial", None)
             if (
                 behind_serial is not None
-                and self._last_presented_serial is not None
-                and behind_serial <= self._last_presented_serial
+                and self._last_yielded_serial is not None
+                and behind_serial < self._last_yielded_serial
             ):
                 behind = None
                 serial = None
