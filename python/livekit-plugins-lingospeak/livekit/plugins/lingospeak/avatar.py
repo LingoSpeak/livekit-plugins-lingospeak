@@ -3792,6 +3792,27 @@ class _CodecAvatarRunner(AvatarRunner):
                     # were already dropped at the generator.
                     await self._flush_held_video()
                     self._drop_held_audio()
+                    # Cut the sound at the same frontier: audio already
+                    # queued in the source stops here instead of playing
+                    # out behind the closing pictures. The measure
+                    # (log line) is signal-to-last-sound lag per cut.
+                    _src = getattr(self, "_audio_source", None)
+                    _clear = getattr(_src, "clear_queue", None)
+                    if callable(_clear):
+                        _queued = None
+                        _qd = getattr(_src, "queued_duration", None)
+                        if callable(_qd):
+                            try:
+                                _queued = _qd()
+                            except Exception:
+                                _queued = None
+                        _clear()
+                        log.info(
+                            "audiocut t=%.3f frontier=%.3f queued_before=%s",
+                            time.monotonic(),
+                            self._playback_position,
+                            _queued,
+                        )
                 else:
                     await self._flush_held_audio()
                     await self._flush_held_video()
@@ -4000,6 +4021,20 @@ class _CodecAvatarRunner(AvatarRunner):
         # segment end, before the closing pictures. The synchronizer
         # queues likewise stay: clearing them would cut the pictures
         # while their sound plays on.
+        _src = getattr(self, "_audio_source", None)
+        _qd = getattr(_src, "queued_duration", None)
+        _queued = None
+        if callable(_qd):
+            try:
+                _queued = _qd()
+            except Exception:
+                _queued = None
+        log.info(
+            "audiocut-signal t=%.3f frontier=%.3f queued=%s",
+            time.monotonic(),
+            self._playback_position,
+            _queued,
+        )
         self._drop_held_audio()
         audio_playing = self._audio_playing
         self._audio_playing = False

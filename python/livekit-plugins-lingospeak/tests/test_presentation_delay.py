@@ -276,6 +276,41 @@ def test_interrupted_segment_end_flushes_held_speech_before_rest() -> None:
     assert sync.pending == sync.pushed
 
 
+def test_interrupted_segment_end_cuts_queued_audio_at_the_frontier(monkeypatch) -> None:
+    """At an interrupted end the sound already queued in the audio
+    source is cut at the handed-over frontier, so the voice stops
+    there instead of playing out its queue behind the closing
+    pictures; a normal end never cuts."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    class _FakeAudioSource:
+        def __init__(self):
+            self.clears = 0
+
+        def clear_queue(self):
+            self.clears += 1
+
+        def queued_duration(self):
+            return 0.1
+
+    videos = [_video_frame() for _ in range(2)]
+    audios = [_audio_frame() for _ in range(2)]
+    frames = [
+        videos[0], audios[0],
+        videos[1], audios[1],
+        AudioSegmentEnd(interrupted=True),
+        videos[0], audios[0],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, _sync, _receiver = _make_runner(frames)
+    source = _FakeAudioSource()
+    runner._audio_source = source
+
+    asyncio.run(runner._forward_video())
+
+    assert source.clears == 1
+
+
 def test_clear_buffer_keeps_queues_and_held() -> None:
     async def main() -> None:
         runner, sync, _receiver = _make_runner([])
