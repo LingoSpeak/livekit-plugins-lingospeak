@@ -6,7 +6,9 @@ Delete backups, archives, old footage, artifacts, test output, superseded docume
 ## Descriptions
 
 Descriptions say what the product does and never mention underlying
-technologies: no Rust, engine, ONNX, or framework internals in description
+technologies: no underlying-technology names (the banned list lives in
+`python/livekit-plugins-lingospeak/tests/test_shipped_metadata.py`) or
+framework internals in description
 text. This applies to README opening description paragraphs and package
 metadata (`description` in `pyproject.toml` and `package.json`). Technical
 body content (install steps, API, environment variables, helper binary
