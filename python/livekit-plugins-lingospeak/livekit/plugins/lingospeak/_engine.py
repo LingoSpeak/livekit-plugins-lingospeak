@@ -297,7 +297,7 @@ class SubprocessEngine:
         self._generation_base = 0
         self._frames_handed_out = 0
         self._binary = binary
-        self._proc: subprocess.Popen | None = None
+        self._proc: subprocess.Popen
         args = [str(binary), "--package", str(package)]
         if encoder_resource is not None:
             args += ["--encoder-resource", str(encoder_resource)]
@@ -814,7 +814,7 @@ class SubprocessEngine:
         if self._closed:
             return
         self._closed = True
-        proc = self._proc
+        proc = getattr(self, "_proc", None)
         if proc is None:
             return
         try:
