@@ -2036,6 +2036,7 @@ class LingospeakVideoGenerator(
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
         idle_failures = 0
+        closing_pending_since = None
         while not self._closed:
             self._top_up_queue()
             if self._fatal and not self._queue and not self._pending:
@@ -2091,6 +2092,54 @@ class LingospeakVideoGenerator(
                 if self._closing_lease_stopped:
                     return
                 continue
+            if not self._closing_drain_pending:
+                closing_pending_since = None
+            elif (
+                not self._fatal
+                and self._yield_segment() is None
+            ):
+                # An interrupt landed after the interrupted segment's
+                # end was already processed — its end yielded as a
+                # normal end before the clear marked it (the clear
+                # callback races the generator loop; under load the
+                # loop can finish the segment first), or a second
+                # signal aborted an earlier drain. No poke is issued
+                # here: the top-up poke queued after the interrupt
+                # draws the closing pictures into the queues, and they
+                # must present before any idle frame already queued
+                # ahead of them. Move queued closing frames ahead of
+                # the rest; until they arrive, hold idle yields
+                # (paced, bounded by the poke deadline) rather than
+                # presenting rest first. With a reply presenting, its
+                # own segment-end drain follows in due course.
+                queued = [*self._queue, *self._pending]
+                closing = [
+                    frame for frame in queued if not frame.idle and not frame.is_speech
+                ]
+                if closing:
+                    rest = [
+                        frame for frame in queued if frame.idle or frame.is_speech
+                    ]
+                    ordered = closing + rest
+                    cap = max(1, self._config.max_queued_frames)
+                    self._queue = deque(ordered[:cap])
+                    self._pending = deque(ordered[cap:])
+                    self._closing_drain_pending = False
+                    closing_pending_since = None
+                else:
+                    now = time.monotonic()
+                    if closing_pending_since is None:
+                        closing_pending_since = now
+                    if now - closing_pending_since > CLOSING_POKE_MAX_SECONDS:
+                        self._closing_drain_pending = False
+                        closing_pending_since = None
+                    else:
+                        # No top-up poke runs on this path (no reply is
+                        # presenting): start one so the closing batch
+                        # is drawn into the queues.
+                        self._start_topup_poke()
+                        await self._pace()
+                        continue
             if (
                 self._queue
                 and len(self._queue) + len(self._pending) < self._topup_target()
