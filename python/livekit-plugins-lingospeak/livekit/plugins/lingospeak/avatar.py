@@ -2931,12 +2931,7 @@ class LingospeakVideoGenerator(
             # its poke is still in flight instead of aborting to rest
             # (dev barge captures, 2026-12-29).
             seg = self._yield_segment()
-            return (
-                seg is not None
-                and seg.started
-                and seg.end_pending
-                and seg.end_interrupted
-            )
+            return seg is not None and seg.end_pending and seg.end_interrupted
 
         while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
@@ -3183,18 +3178,17 @@ class LingospeakVideoGenerator(
                 self._note_yielded(frame)
                 self._log_frame_yield("closing", frame)
                 yield self._to_video_frame(frame)
-            if epoch != self._epoch and _superseded():
+            if epoch != self._epoch:
                 # A newer stop supersedes this batch, as it does the queue:
                 # its own closing frames come from the engine next. The
-                # dropped frames keep their serials.
+                # dropped frames keep their serials. Unless no newer
+                # segment superseded: this abort already consumed the
+                # pending drain, so a later drain for the same epoch must
+                # not poke a second closing batch (the mouth would
+                # reopen through the anticipation frames again).
+                if not _superseded():
+                    self._closing_drain_pending = False
                 continue
-            if epoch != self._epoch:
-                # The same interruption signalled again while this batch
-                # was presenting: adopt the new epoch and queue the
-                # deferred closing frames below instead of dropping
-                # them (the drain is already consumed; no second batch
-                # follows).
-                epoch = self._epoch
             if held_rest or deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
                 # mark them idle so the normal yield path presents them
