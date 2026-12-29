@@ -141,13 +141,15 @@ DEFAULT_IO_TIMEOUT = 10.0
 # helper with the same arguments and retries the interrupted operation
 # on it, so the call survives a helper crash: audio fed after the
 # restart reaches the new helper, and only audio already inside the
-# dead helper is lost. At most this many restarts in a row per engine
-# (one engine serves one call): a successful operation on the new
-# helper resets the count, so isolated deaths spread over a long call
-# each recover, while a helper that dies again before anything
-# succeeds exhausts the budget and raises EngineError exactly as
-# before; the generator's fatal path then ends the call.
+# dead helper is lost. The budget is a window, not a total: at most
+# this many restarts within any `RESTART_WINDOW_S` second window per
+# engine (one engine serves one call). A death after the window has
+# passed still restarts, while three deaths inside one minute —
+# a helper that keeps dying at once — exhaust the budget: the third
+# death raises EngineError exactly as before and the generator's
+# fatal path then ends the call.
 MAX_HELPER_RESTARTS = 2
+RESTART_WINDOW_S = 60.0
 # A restarted helper must report ready within this bound (and within
 # the configured startup timeout), so a helper that never comes up
 # fails the restart fast instead of holding the call.
@@ -257,7 +259,7 @@ class SubprocessEngine:
     # without __init__ (test doubles) reads sane zeros; a real
     # instance shadows them in __init__ and _restart_locked.
     _restarts = 0
-    _consecutive_deaths = 0
+    _death_times: deque[float] | None = None
     _generation_base = 0
     _frames_handed_out = 0
 
@@ -296,7 +298,7 @@ class SubprocessEngine:
         self._stderr_log_count = 0
         self._stderr_log_suppressed = 0
         self._restarts = 0
-        self._consecutive_deaths = 0
+        self._death_times: deque[float] = deque()
         # Handed-out frame serials are the caller's, counted across
         # helper generations by the generator; `_generation_base` is
         # how many the previous helpers handed out, so a presented
@@ -474,15 +476,15 @@ class SubprocessEngine:
         old = self._proc
         old_thread = self._stderr_thread
         self._restarts += 1
-        self._consecutive_deaths += 1
         self._generation_base += self._frames_handed_out
         self._frames_handed_out = 0
         log.warning(
             "lingospeak helper died (%s); starting a new helper "
-            "(consecutive restart %d of %d, total %d)",
+            "(restart %s of %d in %.0fs window, total %d)",
             reason,
-            self._consecutive_deaths,
+            len(self._death_times) if self._death_times else self._restarts,
             MAX_HELPER_RESTARTS,
+            RESTART_WINDOW_S,
             self._restarts,
         )
         if old.poll() is None:
@@ -533,9 +535,7 @@ class SubprocessEngine:
                     and self._death_like()
                 ):
                     raise EngineError("the helper is not running")
-                result = op()
-                self._consecutive_deaths = 0
-                return result
+                return op()
             except EngineError as exc:
                 # Engines assembled without __init__ (test doubles over
                 # stub pipes) have no spawn arguments to restart from;
@@ -546,12 +546,30 @@ class SubprocessEngine:
                     or not hasattr(self, "_spawn_args")
                 ):
                     raise
-                if self._consecutive_deaths >= MAX_HELPER_RESTARTS:
+                if not self._note_death():
                     raise EngineError(
-                        f"the helper died and the restart budget "
-                        f"({MAX_HELPER_RESTARTS}) is exhausted: {exc}"
+                        f"the helper died {MAX_HELPER_RESTARTS + 1} times within "
+                        f"{RESTART_WINDOW_S:.0f}s and the restart budget is "
+                        f"exhausted: {exc}"
                     ) from exc
                 self._restart_locked(exc)
+
+    def _note_death(self) -> bool:
+        """Records one helper death; True while a restart is in budget.
+
+        Deaths older than the window are forgotten, so a long call
+        whose helper dies far apart restarts each time, while three
+        deaths inside one minute give up: the third death is not
+        restarted.
+        """
+        times = self._death_times
+        if times is None:
+            times = self._death_times = deque()
+        now = time.monotonic()
+        while times and now - times[0] > RESTART_WINDOW_S:
+            times.popleft()
+        times.append(now)
+        return len(times) <= MAX_HELPER_RESTARTS
 
     def _pack_presented(self, presented: int | None) -> bytes:
         """Packs a presented serial for the current helper generation.

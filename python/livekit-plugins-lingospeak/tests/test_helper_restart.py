@@ -204,6 +204,40 @@ def test_helper_killed_twice_in_a_row_recovers_twice(helper_script) -> None:
         engine.close()
 
 
+def test_third_kill_within_window_exhausts_budget(helper_script) -> None:
+    engine = build_engine(helper_script)
+    try:
+        for _ in range(2):
+            assert len(engine.pump_frames()) == 1
+            kill_helper(engine)
+        assert len(engine.pump_frames()) == 1
+        kill_helper(engine)
+        with pytest.raises(EngineError, match="restart budget is exhausted"):
+            engine.pump_frames()
+        assert engine._restarts == 2
+    finally:
+        engine.close()
+
+
+def test_deaths_far_apart_restart_again(helper_script) -> None:
+    engine = build_engine(helper_script)
+    try:
+        for _ in range(2):
+            assert len(engine.pump_frames()) == 1
+            kill_helper(engine)
+        assert len(engine.pump_frames()) == 1
+        # Backdate the recorded deaths past the window (no sleeping):
+        # the next death is a fresh first-in-window and restarts.
+        engine._death_times = engine._death_times.__class__(
+            t - 61.0 for t in engine._death_times
+        )
+        kill_helper(engine)
+        assert len(engine.pump_frames()) == 1
+        assert engine._restarts == 3
+    finally:
+        engine.close()
+
+
 def test_restart_budget_exhausted_raises(helper_script, monkeypatch) -> None:
     monkeypatch.setenv("FAKE_HELPER_DIE_ON_POKE", "1")
     engine = build_engine(helper_script)
