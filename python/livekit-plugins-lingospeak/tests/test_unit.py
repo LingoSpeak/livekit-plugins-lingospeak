@@ -2697,7 +2697,7 @@ def test_producer_branch_wait_is_bounded_by_frozen_floor_budget() -> None:
     asyncio.run(scenario())
 
 
-def test_frame_yield_info_log_present_and_rate_limited(caplog) -> None:
+def test_frame_yield_summary_per_segment(caplog) -> None:
     from livekit.plugins.lingospeak import avatar as avatar_module
 
     speech = SimpleNamespace(_lingospeak_serial=3, idle=False, is_speech=True, ends_reply=False)
@@ -2730,27 +2730,57 @@ def test_frame_yield_info_log_present_and_rate_limited(caplog) -> None:
     with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
         gen = asyncio.run(scenario())
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
-    assert any("kind=speech" in m and "serial=" in m for m in messages)
-    assert any("kind=tail" in m for m in messages)
-    assert any("producer=" in m for m in messages)
+    # One summary line per reply instead of one line per picture: no
+    # per-frame yield lines at INFO, and the reply's kinds are counted
+    # in its summary.
+    assert not [m for m in messages if "frame yield kind=" in m]
+    assert any(
+        "frame yield summary" in m and "speech=" in m and "tail=" in m for m in messages
+    )
     assert gen._yield_kind(speech) == "speech"
     assert gen._yield_kind(tail) == "tail"
     assert gen._yield_kind(idle_fallback) == "idle-fallback"
     assert gen._yield_kind(direct_idle) == "direct-idle"
 
+    # Many yields in one segment emit nothing until the segment ends,
+    # then exactly one summary with the full counts.
     caplog.clear()
-    gen._yield_log_window_start = time.monotonic()
-    gen._yield_log_count = 0
-    gen._yield_log_suppressed = 0
+    segment = SimpleNamespace(seq=42, started=True, finished_ms=None, heard_frames=0)
+    gen._segments.append(segment)
     with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
-        for _ in range(avatar_module._YIELD_LOG_BUDGET * 3):
+        for _ in range(180):
             gen._log_frame_yield("speech", speech)
-        lines = [r.getMessage() for r in caplog.records if "frame yield kind=" in r.getMessage()]
-        assert len(lines) == avatar_module._YIELD_LOG_BUDGET
-        gen._yield_log_window_start = time.monotonic() - (avatar_module._YIELD_LOG_WINDOW_S + 1)
+        assert not [
+            r for r in caplog.records if "frame yield summary" in r.getMessage()
+        ]
+        gen._emit_playback_finished(segment, False)
+    summaries = [
+        r.getMessage() for r in caplog.records if "frame yield summary" in r.getMessage()
+    ]
+    assert summaries == [
+        "lingospeak frame yield summary segment=42 kinds=speech=180 total=180"
+    ]
+
+    # Yields with no open segment (idle between replies) are summarized
+    # once when the next segment starts yielding.
+    caplog.clear()
+    gen._segments.clear()
+    segment = SimpleNamespace(seq=43, started=True, finished_ms=None, heard_frames=0)
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.lingospeak"):
+        for _ in range(3):
+            gen._log_frame_yield("idle-fallback", idle_fallback)
+        assert not [
+            r for r in caplog.records if "frame yield summary" in r.getMessage()
+        ]
+        gen._segments.append(segment)
         gen._log_frame_yield("speech", speech)
-    messages = [r.getMessage() for r in caplog.records]
-    assert any("suppressed" in m for m in messages)
+    summaries = [
+        r.getMessage() for r in caplog.records if "frame yield summary" in r.getMessage()
+    ]
+    assert summaries == [
+        "lingospeak frame yield summary segment=None kinds=idle-fallback=3 total=3"
+    ]
+    assert avatar_module._PLAYBACK_POSITION_TOLERANCE_S == 1e-6
 
 
 def test_pace_anchors_schedule_despite_sleep_overshoot(monkeypatch):

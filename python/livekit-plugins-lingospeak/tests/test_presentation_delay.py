@@ -149,6 +149,26 @@ def test_video_is_held_one_frame_behind_audio_and_flushed_at_segment_end(
     assert len(receiver.finished_notifications) == 1
 
 
+def test_synthesized_silence_never_counts_toward_playback_position(monkeypatch) -> None:
+    """Silence frames synthesized beside a repeat were never pushed by
+    the sender, so the reported playback position counts only pushed
+    audio, in published and customer modes alike."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    for publish_audio in (True, False):
+        tone = _audio_frame()
+        silence = _audio_frame()
+        silence._lingospeak_silence = True  # type: ignore[attr-defined]
+        runner, _sync, receiver = _make_runner(
+            [tone, silence, tone, AudioSegmentEnd(interrupted=False)]
+        )
+        runner._publish_audio = publish_audio
+
+        asyncio.run(runner._forward_video())
+
+        assert receiver.finished_notifications == [(pytest.approx(0.2), False)]
+
+
 def test_interrupted_segment_end_drops_held_video(monkeypatch) -> None:
     monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     videos = [_video_frame() for _ in range(3)]

@@ -288,11 +288,12 @@ HELD_SOUND_MAX_FRAMES = 50
 # drawing poke completes later, so the audio behind it keeps arriving and
 # can play while that picture is late.
 FEED_WAIT_S = 0.005
-# Per-yield INFO logging bounds, mirroring the helper-stderr forwarding
-# budget in `_engine.py`: at most this many lines per window, overflow
-# counted and summarized once when the next window opens.
-_YIELD_LOG_BUDGET = 60
-_YIELD_LOG_WINDOW_S = 10.0
+# Receiver-side tolerance for playback positions, in seconds. The two
+# sides sum the same total duration from differently chunked frames, so
+# a normal finish can differ by float-summation error alone. One
+# microsecond is far above that error and far below one audio frame, so
+# a position within it of the pushed bound is exact, not repaired.
+_PLAYBACK_POSITION_TOLERANCE_S = 1e-6
 # Closing-frame drain bounds: the helper's closing run is five frames, and
 # the drain must never delay the interrupted segment's aftermath beyond
 # that contract, whatever a misbehaving helper sends.
@@ -1215,9 +1216,13 @@ class LingospeakVideoGenerator(
         # drain while its poke draws: the hold stays on the last presented
         # picture (speech or closing) instead of cutting to an older rest pose.
         self._last_yielded_frame: tuple[bytes, int, int] | None = None
-        self._yield_log_window_start = time.monotonic()
-        self._yield_log_count = 0
-        self._yield_log_suppressed = 0
+        # Per-segment frame-yield kind counts, summarized in one INFO
+        # line per reply (see `_flush_yield_summary`). Keyed by segment
+        # seq; None counts yields with no open segment (idle between
+        # replies).
+        self._yield_counts: dict[int | None, dict[str, int]] = {}
+        self._yield_summary_key: int | None = None
+        self._yield_summary_pending = False
         self._warmed = False
         # Set by the creation thread when it pre-warmed the engine (see
         # `_start_generator_creation`); None on the synchronous path.
@@ -1834,8 +1839,11 @@ class LingospeakVideoGenerator(
         self.stats["last_heard_ms"] = position_ms
         self.emit(
             "playback_finished",
-            PlaybackFinishedEvent(playback_position=position_ms / 1000.0, interrupted=interrupted),
+            PlaybackFinishedEvent(
+                playback_position=round(position_ms / 1000.0, 6), interrupted=bool(interrupted)
+            ),
         )
+        self._flush_yield_summary(segment.seq)
 
     async def _lease_stop_pending_end(self) -> _SegmentState | None:
         """Stops locally for a dead lease and returns the segment owed an end."""
@@ -1856,6 +1864,7 @@ class LingospeakVideoGenerator(
         if self._closed:
             return
         self._closed = True
+        self._flush_all_yield_summaries()
         self._closing_tail.clear()
         sender = getattr(self, "_schedule_sender", None)
         if sender is not None:
@@ -2650,41 +2659,42 @@ class LingospeakVideoGenerator(
         return "tail"
 
     def _log_frame_yield(self, kind: str, frame) -> None:
-        """Logs one yield at INFO under the per-window rate limit.
+        """Counts one yield by kind for the per-reply INFO summary.
 
-        Carries the frame kind, handout serial, queue depths and producer
-        state so a presented-order locus can be identified from the host
-        log alone (no frame-kind record existed at INFO before).
+        Yields are attributed to the oldest unended segment (or to no
+        segment between replies). `_flush_yield_summary` emits one line
+        per reply at the segment end, so a presented-order locus still
+        reads from the host log (kind counts per reply) without one INFO
+        line per picture flooding the journal.
         """
-        now = time.monotonic()
-        if now - self._yield_log_window_start >= _YIELD_LOG_WINDOW_S:
-            if self._yield_log_suppressed:
-                log.info(
-                    "lingospeak frame yield: suppressed %d lines in the previous %.0fs rate window",
-                    self._yield_log_suppressed,
-                    _YIELD_LOG_WINDOW_S,
-                )
-            self._yield_log_window_start = now
-            self._yield_log_count = 0
-            self._yield_log_suppressed = 0
-        if self._yield_log_count >= _YIELD_LOG_BUDGET:
-            self._yield_log_suppressed += 1
+        segment = self._yield_segment()
+        key = segment.seq if segment is not None else None
+        if self._yield_summary_pending and key != self._yield_summary_key:
+            self._flush_yield_summary(self._yield_summary_key)
+        counts = self._yield_counts.setdefault(key, {})
+        counts[kind] = counts.get(kind, 0) + 1
+        self._yield_summary_key = key
+        self._yield_summary_pending = True
+
+    def _flush_yield_summary(self, key: int | None) -> None:
+        """Emits the counted yield kinds for one segment in one INFO line."""
+        counts = self._yield_counts.pop(key, None)
+        if self._yield_summary_key == key:
+            self._yield_summary_pending = False
+        if not counts:
             return
-        self._yield_log_count += 1
-        producer = self._producer_segment
-        producer_state = (
-            "none"
-            if producer is None
-            else f"seg{producer.seq}/{'flushed' if producer.flushed else 'open'}"
-        )
+        kinds = ",".join(f"{kind}={counts[kind]}" for kind in sorted(counts))
         log.info(
-            "lingospeak frame yield kind=%s serial=%s queue=%d pending=%d producer=%s",
-            kind,
-            getattr(frame, "_lingospeak_serial", None),
-            len(self._queue),
-            len(self._pending),
-            producer_state,
+            "lingospeak frame yield summary segment=%s kinds=%s total=%d",
+            key,
+            kinds,
+            sum(counts.values()),
         )
+
+    def _flush_all_yield_summaries(self) -> None:
+        """Flushes every pending yield summary, no-segment bucket first."""
+        for key in sorted(self._yield_counts, key=lambda k: (k is not None, k)):
+            self._flush_yield_summary(key)
 
     def _helper_anchored(self, min_version: tuple[int, int, int] = (0, 2, 18)) -> bool:
         """Whether the connected helper supports anchoring at `min_version`."""
@@ -3476,13 +3486,22 @@ class _CodecAvatarRunner(AvatarRunner):
                 if self._publish_audio:
                     await self._forward_audio(frame)
                 else:
-                    if self._playback_position == 0.0 and frame.duration > 0.0:
+                    # Synthesized silence paired with a repeat is not
+                    # audio the sender pushed, so it never counts toward
+                    # the playback position reported back.
+                    synthesized = bool(getattr(frame, "_lingospeak_silence", False))
+                    if (
+                        not synthesized
+                        and self._playback_position == 0.0
+                        and frame.duration > 0.0
+                    ):
                         notify_task = self._audio_recv.notify_playback_started()
                         if asyncio.iscoroutine(notify_task):
                             task = asyncio.create_task(notify_task)
                             self._tasks.add(task)
                             task.add_done_callback(self._tasks.discard)
-                    self._playback_position += frame.duration
+                    if not synthesized:
+                        self._playback_position += frame.duration
                     self._audio_playing = True
                 continue
 
@@ -3527,13 +3546,21 @@ class _CodecAvatarRunner(AvatarRunner):
     async def _push_audio_frame(self, frame: rtc.AudioFrame) -> None:
         """Pushes one audio frame and accounts its playback position."""
         await self._av_sync.push(frame)
-        if self._playback_position == 0.0 and frame.duration > 0.0:
+        # Synthesized silence paired with a repeat is presented on the
+        # track but was never pushed by the sender, so it does not count
+        # toward the playback position reported back. (With a positive
+        # presentation hold, the chunk merge in `_forward_audio` presents
+        # silence inside merged chunks; the hold is zero in supported
+        # configurations, where frames reach here as yielded.)
+        synthesized = bool(getattr(frame, "_lingospeak_silence", False))
+        if not synthesized and self._playback_position == 0.0 and frame.duration > 0.0:
             notify_task = self._audio_recv.notify_playback_started()
             if asyncio.iscoroutine(notify_task):
                 task = asyncio.create_task(notify_task)
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
-        self._playback_position += frame.duration
+        if not synthesized:
+            self._playback_position += frame.duration
         if not self._publish_audio:
             self._audio_playing = True
 
@@ -3919,6 +3946,24 @@ def _register_set_state_rpc(
     room.local_participant.register_rpc_method(RPC_SET_STATE, _handler)
 
 
+def _exact_playback_position(value: float) -> float:
+    """The exact wire value for a playback position, in seconds.
+
+    Sender-side float sums of per-frame durations carry summation error
+    in the last digits; rounding to microseconds (far below one audio
+    frame, far above the summation error) sends the exact total the
+    receiver compares against its own pushed duration. Non-finite or
+    negative values clamp to 0.0 so the wire value is always usable.
+    """
+    try:
+        position = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(position) or position < 0.0:
+        return 0.0
+    return round(position, 6)
+
+
 class _PlaybackScheduleSender:
     """Sends generator `playback_scheduled` events to the bound sender.
 
@@ -4079,8 +4124,8 @@ class _PlaybackScheduleSender:
     async def _send_finished(self, playback_position: float, interrupted: bool) -> None:
         payload = json.dumps(
             {
-                "playback_position": playback_position,
-                "interrupted": interrupted,
+                "playback_position": _exact_playback_position(playback_position),
+                "interrupted": bool(interrupted),
             }
         )
         for attempt in range(3):
@@ -4191,6 +4236,10 @@ class _BoundedDataStreamAudioReceiver(DataStreamAudioReceiver):
     _playback_schedule_sender = None
 
     def notify_playback_finished(self, playback_position: float, interrupted: bool) -> None:
+        # Exact wire values on both send paths (the ordered schedule
+        # drain and the framework fallback channel).
+        playback_position = _exact_playback_position(playback_position)
+        interrupted = bool(interrupted)
         sender = self._playback_schedule_sender
         if sender is not None and sender.enqueue_playback_finished(playback_position, interrupted):
             return
@@ -4448,7 +4497,14 @@ class _ValidatedDataStreamAudioOutput(DataStreamAudioOutput):
                 and math.isfinite(raw_position)
             ):
                 position = min(max(float(raw_position), 0.0), self._pushed_duration)
-                if position != float(raw_position):
+                # A position within summation tolerance of the pushed
+                # bound is the exact total both sides computed (see
+                # _PLAYBACK_POSITION_TOLERANCE_S), so clamping it is not
+                # a repair. Larger deviations still are.
+                if (
+                    position != float(raw_position)
+                    and abs(float(raw_position) - position) > _PLAYBACK_POSITION_TOLERANCE_S
+                ):
                     repaired = True
             else:
                 repaired = True
