@@ -24,6 +24,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The companion renderer instructions name the helper tarballs on
   release v0.3.0 (with SHA256SUMS) verified with plugin 0.3.16,
   instead of a pairing that goes stale with every release.
+- When hosted metering stops (for example the billing service refuses
+  an interval), the plugin now logs one error per call naming the stop
+  reason, the lease and what to check, instead of a warning. The avatar
+  session ends with that stop.
+- The README version guidance now matches the registries: the two
+  Python packages are published together at one version, while the Node
+  package's npm version is independent and need not match.
 - `AvatarWorker.start` now renews the hosted lease while it is still joining
   the room, so a slow join no longer lets the lease run out. A first room
   join that fails or has not finished after 2.5 seconds is given up, and

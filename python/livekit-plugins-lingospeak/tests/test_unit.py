@@ -33,6 +33,7 @@ from livekit.plugins.lingospeak import (
     LingospeakAvatarSession,
     LingospeakVideoGenerator,
     MeteringSession,
+    StopReason,
 )
 import livekit.plugins.lingospeak._engine as _engine_module
 from livekit.plugins.lingospeak._engine import (
@@ -1679,6 +1680,42 @@ class TestHostedMetering:
             config.validate_hosted_start()
         with pytest.raises(RuntimeError, match="no metering reporter"):
             config.create_metering_session()
+
+    def test_metering_stop_logs_one_error_with_check_text(self, monkeypatch, caplog):
+        self._clear_env(monkeypatch)
+        config = LingospeakAvatarConfig(
+            avatar_package="unused",
+            hosted_lease=self._lease(),
+            interval_reporter=RecordingReporter(),
+        )
+        session = config.create_metering_session()
+        assert session is not None
+
+        async def scenario() -> None:
+            await session.start()
+            try:
+                with caplog.at_level(logging.ERROR, logger="livekit.plugins.lingospeak"):
+                    assert session.guard.stop(StopReason.INSUFFICIENT) is True
+                    # Later stops and checks must not log again: the guard
+                    # fires its stop callback once, so one error per call.
+                    assert session.guard.stop(StopReason.FORBIDDEN) is False
+                    assert session.guard.check() is False
+                    assert session.guard.check() is False
+            finally:
+                await session.aclose(final=False)
+
+        asyncio.run(scenario())
+        errors = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.ERROR
+            and "hosted metering stopped" in record.getMessage()
+        ]
+        assert len(errors) == 1
+        message = errors[0].getMessage()
+        assert "reason=insufficient_balance" in message
+        assert "lease_id=lease-test-1" in message
+        assert "balance" in message
 
     def test_disabled_with_lease_and_no_reporter_stays_noop(self, monkeypatch):
         self._clear_env(monkeypatch)

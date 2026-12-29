@@ -1,11 +1,14 @@
 # Contributing
 
 Thanks for considering a contribution to the LingoSpeak LiveKit plugins.
-This repository holds three packages on one shared version: the Python
-packages in `python/livekit-plugins-lingospeak` and
-`python/pipecat-lingospeak`, and the Node package in
-`nodejs/livekit-plugins-lingospeak`. Use matching versions of the
-packages.
+This repository holds three packages with one shared version in this
+checkout (`scripts/sync_version.py` derives the Pipecat and Node versions
+from the Python plugin's): the Python packages in
+`python/livekit-plugins-lingospeak` and `python/pipecat-lingospeak`, and
+the Node package in `nodejs/livekit-plugins-lingospeak`. Published
+releases are on separate tracks (the two Python packages together, the
+Node package independently on npm), so matching versions apply inside a
+checkout.
 
 ## Setup
 
