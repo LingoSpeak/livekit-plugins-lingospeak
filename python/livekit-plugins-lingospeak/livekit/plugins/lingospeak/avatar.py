@@ -3360,6 +3360,18 @@ class LingospeakVideoGenerator(
         serial = None
         if drawn is not None:
             behind, serial = drawn
+        if (
+            behind is None
+            and self._last_presented_frame is not None
+            and self._last_yielded_epoch != self._epoch
+            and self._last_presented_serial != self._last_yielded_serial
+        ):
+            # The repeat would hold the last presented picture while
+            # newer yielded frames are still to present: sending it
+            # now goes backwards once those present. Yield nothing
+            # this slot (the caller moves on; the synchronizer holds
+            # the last presented frame meanwhile).
+            return False, None
         self.stats["idle_frames"] += 1
         if self.metering is not None:
             ok = self.metering.record_frame(speech=segment is not None, idle=segment is None)
