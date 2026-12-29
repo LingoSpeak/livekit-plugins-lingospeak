@@ -254,6 +254,7 @@ class SubprocessEngine:
     """
 
     _broken: bool = False
+    _closed = False
     _io_timeout: float = DEFAULT_IO_TIMEOUT
     # Restart counters as class defaults so an engine assembled
     # without __init__ (test doubles) reads sane zeros; a real
@@ -298,7 +299,7 @@ class SubprocessEngine:
         self._stderr_log_count = 0
         self._stderr_log_suppressed = 0
         self._restarts = 0
-        self._death_times: deque[float] = deque()
+        self._death_times = deque()
         # Handed-out frame serials are the caller's, counted across
         # helper generations by the generator; `_generation_base` is
         # how many the previous helpers handed out, so a presented
