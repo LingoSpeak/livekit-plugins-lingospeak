@@ -2895,6 +2895,23 @@ class LingospeakVideoGenerator(
         poke_deadline = time.monotonic() + CLOSING_POKE_MAX_SECONDS
         yielded = 0
 
+        def _drain_repeat():
+            # Repeats while the poke draws hold the last presented
+            # picture (the anchored closing continues the film from
+            # just after it). While presented tracking lags the last
+            # yielded serial, repeating that older picture would send
+            # the film backwards once the newer yielded frames
+            # present, and repeating the last yielded picture would
+            # jump the film ahead of the anchored closing. Yield
+            # nothing then: the synchronizer holds the last presented
+            # frame on screen through the wait either way.
+            if (
+                self._last_presented_frame is not None
+                and self._last_yielded_serial != self._last_presented_serial
+            ):
+                return None
+            return self._repeat_frame(self._repeat_source())
+
         def _superseded() -> bool:
             # A newer segment reached its interrupted end: its end (and
             # the drain after it) supersedes this batch, as before. An
@@ -3008,6 +3025,9 @@ class LingospeakVideoGenerator(
                                 break
                             epoch = self._epoch
                         await self._pace()
+                        repeat = _drain_repeat()
+                        if repeat is None:
+                            continue
                         self.stats["idle_frames"] += 1
                         if self.metering is not None:
                             ok = self.metering.record_frame(speech=False, idle=True)
@@ -3021,7 +3041,7 @@ class LingospeakVideoGenerator(
                                 "lingospeak frame yield t=%.3f kind=repeat-closing",
                                 time.monotonic(),
                             )
-                        yield self._repeat_frame(self._repeat_source())
+                        yield repeat
                     if not poke.done() and self._last_yielded_frame is not None:
                         poke.add_done_callback(_queue_late_poke)
                         return
@@ -3088,6 +3108,9 @@ class LingospeakVideoGenerator(
                     await self._pace()
                     if self._last_yielded_frame is None:
                         continue
+                    repeat = _drain_repeat()
+                    if repeat is None:
+                        continue
                     self.stats["idle_frames"] += 1
                     if self.metering is not None:
                         ok = self.metering.record_frame(speech=False, idle=True)
@@ -3101,7 +3124,7 @@ class LingospeakVideoGenerator(
                             "lingospeak frame yield t=%.3f kind=repeat-closing",
                             time.monotonic(),
                         )
-                    yield self._repeat_frame(self._repeat_source())
+                    yield repeat
                 deadline = max(
                     deadline, time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
                 )
