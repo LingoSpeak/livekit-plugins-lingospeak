@@ -157,7 +157,10 @@ def test_sent_film_position_never_goes_back(
             for index in range(1, len(positions))
             if positions[index] < positions[index - 1]
         ]
-        assert not back, f"film went back at (presented index, positions around): {back}"
+        assert not back, (
+            f"film went back at (presented index, positions around): {back}; "
+            f"presented={positions}"
+        )
 
     asyncio.run(scenario())
 
