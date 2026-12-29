@@ -954,6 +954,7 @@ def test_poke_and_idle_deadline_covers_write_plus_read(monkeypatch, op, cmd):
         if wlist:
             clock.now += 6.0
             return [], list(wlist), []
+        clock.now += timeout or 0.0
         return [], [], []
 
     engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn)
@@ -964,7 +965,9 @@ def test_poke_and_idle_deadline_covers_write_plus_read(monkeypatch, op, cmd):
         ):
             getattr(engine, op)()
         assert engine.broken
-        assert timeouts == [10.0, 4.0]
+        # One write slice, then the read waits out the remaining 4 s in
+        # live-check slices.
+        assert timeouts == [0.25] + [0.25] * 16
         os.set_blocking(fds[0], False)
         assert os.read(fds[0], 64) == _HEADER.pack(cmd, 0)
     finally:
@@ -981,7 +984,7 @@ def test_blocking_write_times_out_naming_write_phase(monkeypatch):
         with pytest.raises(EngineError, match="timed out after 3s waiting to write to the helper"):
             engine.feed(array("f", [0.0] * 640), 16000)
         assert engine.broken
-        assert timeouts == [3.0]
+        assert timeouts == [0.25] * 12
         assert clock.now == 3.0
     finally:
         _close_pipe_fds(fds)
@@ -995,7 +998,10 @@ def test_startup_read_timeout_names_startup_bound(monkeypatch):
         if rlist:
             readable_calls += 1
             # The ready bytes start arriving, then the message stalls.
-            return (list(rlist), [], []) if readable_calls == 1 else ([], [], [])
+            if readable_calls == 1:
+                return (list(rlist), [], [])
+            clock.now += timeout or 0.0
+            return ([], [], [])
         return [], list(wlist), []
 
     engine, clock, timeouts, fds = _pipe_engine(monkeypatch, select_fn)
@@ -1005,7 +1011,7 @@ def test_startup_read_timeout_names_startup_bound(monkeypatch):
             match="timed out after 60s waiting for the startup ready message",
         ):
             engine._await_ready(60.0)
-        assert timeouts == [0.5, 60.0]
+        assert timeouts == [0.5] + [0.25] * 240
     finally:
         _close_pipe_fds(fds)
 

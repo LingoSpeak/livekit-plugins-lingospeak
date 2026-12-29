@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -135,6 +136,29 @@ class _IoTimeout(EngineError):
 
 DEFAULT_IO_TIMEOUT = 10.0
 
+# Same-call helper restarts. When the helper process dies (exit, EOF,
+# a stopped process, or an io deadline), the engine starts a fresh
+# helper with the same arguments and retries the interrupted operation
+# on it, so the call survives a helper crash: audio fed after the
+# restart reaches the new helper, and only audio already inside the
+# dead helper is lost. The budget is a window, not a total: at most
+# this many restarts within any `RESTART_WINDOW_S` second window per
+# engine (one engine serves one call). A death after the window has
+# passed still restarts, while three deaths inside one minute —
+# a helper that keeps dying at once — exhaust the budget: the third
+# death raises EngineError exactly as before and the generator's
+# fatal path then ends the call.
+MAX_HELPER_RESTARTS = 2
+RESTART_WINDOW_S = 60.0
+# A restarted helper must report ready within this bound (and within
+# the configured startup timeout), so a helper that never comes up
+# fails the restart fast instead of holding the call.
+RESTART_READY_TIMEOUT = 10.0
+# Select slices in the io loops are capped at this interval so a
+# helper that exited or stopped (SIGSTOP) is noticed within one slice
+# instead of at the full io deadline.
+_LIVE_CHECK_INTERVAL_S = 0.25
+
 
 @dataclass
 class EngineFrame:
@@ -230,7 +254,15 @@ class SubprocessEngine:
     """
 
     _broken: bool = False
+    _closed = False
     _io_timeout: float = DEFAULT_IO_TIMEOUT
+    # Restart counters as class defaults so an engine assembled
+    # without __init__ (test doubles) reads sane zeros; a real
+    # instance shadows them in __init__ and _restart_locked.
+    _restarts = 0
+    _death_times: deque[float] | None = None
+    _generation_base = 0
+    _frames_handed_out = 0
 
     def __init__(
         self,
@@ -249,10 +281,15 @@ class SubprocessEngine:
         `DEFAULT_IO_TIMEOUT`, 10.0 seconds) bounds each later command.
         Raises `EngineError` when the binary cannot start, exits
         before ready, or does not become ready in time.
+
+        If the helper dies later, mid-call, a fresh helper is started
+        in its place (see `MAX_HELPER_RESTARTS`) instead of failing
+        the call at once.
         """
         self._lock = threading.Lock()
         self._closed = False
         self._io_timeout = io_timeout
+        self._startup_timeout = startup_timeout
         self._broken = False
         self.helper_version: str | None = None
         self._state_supported = False
@@ -261,29 +298,28 @@ class SubprocessEngine:
         self._stderr_log_window_start = time.monotonic()
         self._stderr_log_count = 0
         self._stderr_log_suppressed = 0
+        self._restarts = 0
+        self._death_times = deque()
+        # Handed-out frame serials are the caller's, counted across
+        # helper generations by the generator; `_generation_base` is
+        # how many the previous helpers handed out, so a presented
+        # serial can be translated into the current helper's count.
+        self._generation_base = 0
+        self._frames_handed_out = 0
+        self._binary = binary
+        self._proc: subprocess.Popen
         args = [str(binary), "--package", str(package)]
         if encoder_resource is not None:
             args += ["--encoder-resource", str(encoder_resource)]
+        self._spawn_args = args
         try:
-            self._proc = subprocess.Popen(
-                args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-        except OSError as e:
-            raise EngineError(f"cannot start the helper binary {binary}: {e}") from e
-        self._stderr_thread = threading.Thread(
-            target=self._drain_stderr, name="lingospeak-helper-stderr", daemon=True
-        )
-        self._stderr_thread.start()
-        try:
-            self._await_ready(startup_timeout)
+            self._spawn(startup_timeout)
         except EngineError as e:
             # Closed stdout can be seen before stderr is drained; let the drain
             # finish before close() closes the stream under it.
-            self._stderr_thread.join(timeout=2)
+            thread = getattr(self, "_stderr_thread", None)
+            if thread is not None:
+                thread.join(timeout=2)
             self.close()
             if _SYSTEM_TOO_OLD_RE.search("\n".join(self._stderr_lines)):
                 raise EngineError(
@@ -293,6 +329,42 @@ class SubprocessEngine:
             raise e
         except BaseException:
             self.close()
+            raise
+
+    def _spawn(self, ready_timeout: float) -> None:
+        """Starts one helper process and waits for its ready message."""
+        try:
+            proc = subprocess.Popen(
+                self._spawn_args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+        except OSError as e:
+            raise EngineError(
+                f"cannot start the helper binary {self._binary}: {e}"
+            ) from e
+        self._proc = proc
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            args=(proc,),
+            name="lingospeak-helper-stderr",
+            daemon=True,
+        )
+        self._stderr_thread.start()
+        try:
+            self._await_ready(ready_timeout)
+        except BaseException:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
             raise
 
     def _await_ready(self, timeout: float) -> None:
@@ -326,13 +398,22 @@ class SubprocessEngine:
             raise EngineError(f"the helper sent an unexpected first message (kind {kind})")
         self.helper_version, self._state_supported = _parse_ready_capability(payload)
 
-    def _drain_stderr(self) -> None:
-        assert self._proc.stderr is not None
-        for line in self._proc.stderr:
-            text = line.decode("utf-8", "replace").strip()
-            self._stderr_lines.append(text)
-            if text:
-                self._log_helper_stderr_line(text)
+    def _drain_stderr(self, proc: subprocess.Popen | None = None) -> None:
+        if proc is None:
+            proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+        assert proc.stderr is not None
+        try:
+            for line in proc.stderr:
+                text = line.decode("utf-8", "replace").strip()
+                self._stderr_lines.append(text)
+                if text:
+                    self._log_helper_stderr_line(text)
+        except (OSError, ValueError):
+            # The stream was closed under this thread (restart or
+            # engine close); the drain simply ends.
+            return
 
     def _log_helper_stderr_line(self, text: str) -> None:
         now = time.monotonic()
@@ -355,6 +436,156 @@ class SubprocessEngine:
 
     def _stderr_tail(self) -> str:
         return "\n".join(list(self._stderr_lines)[-5:])
+
+    def _proc_stopped(self) -> bool:
+        """True when the helper process sits in SIGSTOP state (Linux /proc)."""
+        pid = getattr(self._proc, "pid", None)
+        if pid is None:
+            return False
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return False
+        try:
+            state = stat.rsplit(b")", 1)[1].split()[0]
+        except (IndexError, ValueError):
+            return False
+        return state == b"T"
+
+    def _death_like(self) -> bool:
+        """True when the helper is gone, stopped, or its stream desynced.
+
+        An engine-reported error (a helper that answered with an error
+        message) is not death-like: the stream stays in sync and the
+        error propagates to the caller unchanged.
+        """
+        return (
+            self._broken
+            or self._proc.poll() is not None
+            or self._proc_stopped()
+        )
+
+    def _restart_locked(self, reason: object) -> None:
+        """Kills the dead helper and starts a fresh one. Lock must be held.
+
+        The old process is killed outright: it is dead, stopped, or
+        desynced, and a stopped process would not act on SIGTERM.
+        Raises `EngineError` when the new helper cannot start; the
+        restart count stays spent, so a later operation may retry
+        while budget remains.
+        """
+        old = self._proc
+        old_thread = self._stderr_thread
+        self._restarts += 1
+        self._generation_base += self._frames_handed_out
+        self._frames_handed_out = 0
+        log.warning(
+            "lingospeak helper died (%s); starting a new helper "
+            "(restart %s of %d in %.0fs window, total %d)",
+            reason,
+            len(self._death_times) if self._death_times else self._restarts,
+            MAX_HELPER_RESTARTS,
+            RESTART_WINDOW_S,
+            self._restarts,
+        )
+        if old.poll() is None:
+            try:
+                old.kill()
+            except OSError:
+                pass
+            try:
+                old.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (old.stdin, old.stdout, old.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        old_thread.join(timeout=2)
+        self._broken = False
+        self._state_supported = False
+        try:
+            self._spawn(
+                min(self._startup_timeout, RESTART_READY_TIMEOUT)
+            )
+        except BaseException as exc:
+            self._broken = True
+            raise EngineError(f"the helper restart failed: {exc}") from exc
+        log.info(
+            "lingospeak helper restarted (helper %s, generation base %d)",
+            self.helper_version or "unreported",
+            self._generation_base,
+        )
+
+    def _run_locked(self, op):
+        """Runs `op` under the engine lock, restarting the helper on death.
+
+        `op` rebuilds its payload and deadline each time it runs, so a
+        retry after a restart sends a fresh command to the new helper.
+        Helper-reported errors propagate unchanged; only a dead,
+        stopped, or desynced helper is restarted, and only while
+        restart budget remains. The lock must be held by the caller.
+        """
+        while True:
+            try:
+                if (
+                    not self._closed
+                    and hasattr(self, "_spawn_args")
+                    and self._death_like()
+                ):
+                    raise EngineError("the helper is not running")
+                return op()
+            except EngineError as exc:
+                # Engines assembled without __init__ (test doubles over
+                # stub pipes) have no spawn arguments to restart from;
+                # their errors propagate exactly as before.
+                if (
+                    self._closed
+                    or not self._death_like()
+                    or not hasattr(self, "_spawn_args")
+                ):
+                    raise
+                if not self._note_death():
+                    raise EngineError(
+                        f"the helper died {MAX_HELPER_RESTARTS + 1} times within "
+                        f"{RESTART_WINDOW_S:.0f}s and the restart budget is "
+                        f"exhausted: {exc}"
+                    ) from exc
+                self._restart_locked(exc)
+
+    def _note_death(self) -> bool:
+        """Records one helper death; True while a restart is in budget.
+
+        Deaths older than the window are forgotten, so a long call
+        whose helper dies far apart restarts each time, while three
+        deaths inside one minute give up: the third death is not
+        restarted.
+        """
+        times = self._death_times
+        if times is None:
+            times = self._death_times = deque()
+        now = time.monotonic()
+        while times and now - times[0] > RESTART_WINDOW_S:
+            times.popleft()
+        times.append(now)
+        return len(times) <= MAX_HELPER_RESTARTS
+
+    def _pack_presented(self, presented: int | None) -> bytes:
+        """Packs a presented serial for the current helper generation.
+
+        Serials handed out by a previous (dead) helper name pictures
+        the new helper never drew, so they pack as the empty payload:
+        the helper anchors at its newest picture instead. Serials from
+        the current generation subtract the generation base.
+        """
+        if presented is None:
+            return b""
+        local = presented - self._generation_base
+        if local < 0:
+            return b""
+        return struct.pack("<Q", local)
 
     def _read_message(self, deadline: float, phase: str, bound: float) -> tuple[int, bytes]:
         kind, length = _HEADER.unpack(self._read_exact(_HEADER.size, deadline, phase, bound))
@@ -380,9 +611,23 @@ class SubprocessEngine:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise self._timeout_error(phase, bound)
-            readable, _, _ = select.select([fd], [], [], remaining)
+            readable, _, _ = select.select(
+                [fd], [], [], min(remaining, _LIVE_CHECK_INTERVAL_S)
+            )
             if not readable:
-                raise self._timeout_error(phase, bound)
+                if self._proc_stopped():
+                    self._broken = True
+                    raise EngineError(
+                        "the helper stopped responding (process stopped)"
+                    )
+                if self._proc.poll() is not None:
+                    self._broken = True
+                    tail = self._stderr_tail()
+                    suffix = f": {tail}" if tail else ""
+                    raise EngineError(
+                        f"the helper exited unexpectedly (EOF){suffix}"
+                    )
+                continue
             chunk = os.read(fd, count - filled)
             if not chunk:
                 self._broken = True
@@ -415,9 +660,23 @@ class SubprocessEngine:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise self._timeout_error("waiting to write to the helper", self._io_timeout)
-                _, writable, _ = select.select([], [fd], [], remaining)
+                _, writable, _ = select.select(
+                    [], [fd], [], min(remaining, _LIVE_CHECK_INTERVAL_S)
+                )
                 if not writable:
-                    raise self._timeout_error("waiting to write to the helper", self._io_timeout)
+                    if self._proc_stopped():
+                        self._broken = True
+                        raise EngineError(
+                            "the helper stopped responding (process stopped)"
+                        )
+                    if self._proc.poll() is not None:
+                        self._broken = True
+                        tail = self._stderr_tail()
+                        suffix = f": {tail}" if tail else ""
+                        raise EngineError(
+                            f"the helper is not running (exit {self._proc.returncode}){suffix}"
+                        )
+                    continue
                 written = os.write(fd, view)
                 if written <= 0:
                     raise OSError("short write to the helper")
@@ -436,12 +695,12 @@ class SubprocessEngine:
             data.byteswap()
         payload = struct.pack("<II", sample_rate, len(data)) + data.tobytes()
         with self._lock:
-            self._write_message(CMD_FEED, payload)
+            self._run_locked(lambda: self._write_message(CMD_FEED, payload))
 
     def flush_tail(self) -> None:
         """Ends the current reply so its drawn tail can be pumped."""
         with self._lock:
-            self._write_message(CMD_FLUSH)
+            self._run_locked(lambda: self._write_message(CMD_FLUSH))
 
     def interrupt(self, presented: int | None = None) -> None:
         """Interrupts the current reply, closing from `presented` when given."""
@@ -449,9 +708,12 @@ class SubprocessEngine:
         # frame this caller actually presented (8-byte little-endian). The
         # legacy empty payload asks for the unanchored form, and helpers
         # older than 0.2.18 ignore the payload entirely.
-        payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            self._write_message(CMD_INTERRUPT, payload)
+            self._run_locked(
+                lambda: self._write_message(
+                    CMD_INTERRUPT, self._pack_presented(presented)
+                )
+            )
 
     def pump_frames(self, presented: int | None = None) -> list[EngineFrame]:
         """Pokes the engine until it has nothing drawn, and returns every frame drawn.
@@ -466,36 +728,41 @@ class SubprocessEngine:
         unanchored; older helpers reuse a stale serial or ignore the
         payload.
         """
-        payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            # One deadline covers the poke write plus the batch read, so a slow
-            # write cannot buy a second io_timeout window for the read.
-            deadline = time.monotonic() + self._io_timeout
-            self._write_message(CMD_POKE, payload, deadline=deadline)
-            frames: list[EngineFrame] = []
-            error: str | None = None
-            while True:
-                kind, payload = self._read_message(
-                    deadline,
-                    "waiting for a response from the helper",
-                    self._io_timeout,
-                )
-                if kind == MSG_BATCH_END:
-                    break
-                if kind == MSG_FRAME:
-                    try:
-                        frames.append(_parse_frame(payload))
-                    except EngineError:
-                        self._broken = True
-                        raise
-                elif kind == MSG_ENGINE_ERROR:
-                    error = payload.decode("utf-8", "replace")
-                else:
+            return self._run_locked(lambda: self._pump_once(presented))
+
+    def _pump_once(self, presented: int | None) -> list[EngineFrame]:
+        # One deadline covers the poke write plus the batch read, so a slow
+        # write cannot buy a second io_timeout window for the read.
+        deadline = time.monotonic() + self._io_timeout
+        self._write_message(
+            CMD_POKE, self._pack_presented(presented), deadline=deadline
+        )
+        frames: list[EngineFrame] = []
+        error: str | None = None
+        while True:
+            kind, msg_payload = self._read_message(
+                deadline,
+                "waiting for a response from the helper",
+                self._io_timeout,
+            )
+            if kind == MSG_BATCH_END:
+                break
+            if kind == MSG_FRAME:
+                try:
+                    frames.append(_parse_frame(msg_payload))
+                    self._frames_handed_out += 1
+                except EngineError:
                     self._broken = True
-                    raise EngineError(f"the helper sent an unexpected message (kind {kind})")
-            if error is not None:
-                raise EngineError(error)
-            return frames
+                    raise
+            elif kind == MSG_ENGINE_ERROR:
+                error = msg_payload.decode("utf-8", "replace")
+            else:
+                self._broken = True
+                raise EngineError(f"the helper sent an unexpected message (kind {kind})")
+        if error is not None:
+            raise EngineError(error)
+        return frames
 
     def idle_frame(self, presented: int | None = None) -> EngineFrame:
         """Draws one idle frame (the avatar at rest, from the package alone).
@@ -504,37 +771,42 @@ class SubprocessEngine:
         the last presented frame's serial as 8-byte little-endian, or None
         for the legacy empty payload.
         """
-        payload = b"" if presented is None else struct.pack("<Q", presented)
         with self._lock:
-            # One deadline covers the idle write plus the batch read (see pump_frames).
-            deadline = time.monotonic() + self._io_timeout
-            self._write_message(CMD_IDLE, payload, deadline=deadline)
-            frame: EngineFrame | None = None
-            error: str | None = None
-            while True:
-                kind, payload = self._read_message(
-                    deadline,
-                    "waiting for a response from the helper",
-                    self._io_timeout,
-                )
-                if kind == MSG_BATCH_END:
-                    break
-                if kind == MSG_FRAME:
-                    try:
-                        frame = _parse_frame(payload)
-                    except EngineError:
-                        self._broken = True
-                        raise
-                elif kind == MSG_ENGINE_ERROR:
-                    error = payload.decode("utf-8", "replace")
-                else:
+            return self._run_locked(lambda: self._idle_once(presented))
+
+    def _idle_once(self, presented: int | None) -> EngineFrame:
+        # One deadline covers the idle write plus the batch read (see pump_frames).
+        deadline = time.monotonic() + self._io_timeout
+        self._write_message(
+            CMD_IDLE, self._pack_presented(presented), deadline=deadline
+        )
+        frame: EngineFrame | None = None
+        error: str | None = None
+        while True:
+            kind, msg_payload = self._read_message(
+                deadline,
+                "waiting for a response from the helper",
+                self._io_timeout,
+            )
+            if kind == MSG_BATCH_END:
+                break
+            if kind == MSG_FRAME:
+                try:
+                    frame = _parse_frame(msg_payload)
+                    self._frames_handed_out += 1
+                except EngineError:
                     self._broken = True
-                    raise EngineError(f"the helper sent an unexpected message (kind {kind})")
-            if error is not None:
-                raise EngineError(error)
-            if frame is None:
-                raise EngineError("the helper sent no idle frame")
-            return frame
+                    raise
+            elif kind == MSG_ENGINE_ERROR:
+                error = msg_payload.decode("utf-8", "replace")
+            else:
+                self._broken = True
+                raise EngineError(f"the helper sent an unexpected message (kind {kind})")
+        if error is not None:
+            raise EngineError(error)
+        if frame is None:
+            raise EngineError("the helper sent no idle frame")
+        return frame
 
     @property
     def broken(self) -> bool:
@@ -564,7 +836,11 @@ class SubprocessEngine:
                 )
             return
         with self._lock:
-            self._write_message(CMD_STATE, bytes([state_code]))
+            def _send_state() -> None:
+                if self._state_supported:
+                    self._write_message(CMD_STATE, bytes([state_code]))
+
+            self._run_locked(_send_state)
 
     def close(self) -> None:
         """Shuts the helper down deterministically. Safe to call more than once.
@@ -579,8 +855,15 @@ class SubprocessEngine:
         if self._closed:
             return
         self._closed = True
-        proc = self._proc
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
         try:
+            if proc.poll() is None and self._proc_stopped():
+                try:
+                    os.kill(proc.pid, signal.SIGCONT)
+                except OSError:
+                    pass
             if proc.poll() is None and not self._broken:
                 try:
                     assert proc.stdin is not None
@@ -620,4 +903,6 @@ class SubprocessEngine:
                         stream.close()
                     except OSError:
                         pass
-            self._stderr_thread.join(timeout=2)
+            thread = getattr(self, "_stderr_thread", None)
+            if thread is not None:
+                thread.join(timeout=2)
