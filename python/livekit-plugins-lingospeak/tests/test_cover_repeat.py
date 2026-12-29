@@ -138,7 +138,6 @@ def test_sent_film_position_never_goes_back(
                 await _wait_until(
                     lambda: speech_sent() >= before + stop_after, progress=speech_sent
                 )
-                sync.capture_pending()
                 producers[-1].cancel()
                 runner._on_clear_buffer()
                 if second_stop is not None:
