@@ -2092,35 +2092,6 @@ class LingospeakVideoGenerator(
                     return
                 continue
             if (
-                self._closing_drain_pending
-                and not self._fatal
-                and self._yield_segment() is None
-                and all(frame.idle for frame in self._queue)
-                and all(frame.idle for frame in self._pending)
-            ):
-                # An interrupt landed after the interrupted segment's
-                # end was already processed — its end yielded as a
-                # normal end before the clear marked it (the clear
-                # callback races the generator loop; under load the
-                # loop can finish the segment first), or a second
-                # signal aborted an earlier drain. Present the
-                # closing pictures now, before any further queued or
-                # idle frame, so rest never cuts in ahead of them.
-                # Gated on no live segment and no speech queued: with
-                # a reply presenting, its own segment-end drain
-                # follows in due course and interleaving this drain
-                # ahead of its queued frames disturbs their
-                # presentation order.
-                async for closing_frame in self._drain_closing_frames(
-                    suppress_repeats=True
-                ):
-                    if self._tap is not None:
-                        self._tap.video(closing_frame, idle=False, segment_seq=None)
-                    yield closing_frame
-                if self._closing_lease_stopped:
-                    return
-                continue
-            if (
                 self._queue
                 and len(self._queue) + len(self._pending) < self._topup_target()
                 and (self._producer_segment is not None or self._segments)
