@@ -88,21 +88,24 @@ def _positions(frames) -> list[int]:
     ]
 
 
-# Speech pictures of a 30-picture reply sent before the stop: before the
-# first one, start, middle, end.
-@pytest.mark.parametrize("stop_after", [0, 1, 12, 29])
-# Slow draws outlast a frame period, so paced cover repeats fill the wait.
-@pytest.mark.parametrize("draw_seconds", [0.0, 0.1])
-@pytest.mark.parametrize("closing", [0, 5])
-# Pictures sent between the two stops of a double interruption.
-@pytest.mark.parametrize("second_stop", [None, 0, 2])
-def test_sent_film_position_never_goes_back(
-    stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
-) -> None:
+class _SlowPushSynchronizer(_CapturingSynchronizer):
+    """Pushes take 50 ms, so the runner lags the generator by design."""
+
+    async def push(self, frame, timestamp=None) -> None:
+        await asyncio.sleep(0.05)
+        await super().push(frame, timestamp)
+
+
+async def _cover_scenario(
+    stop_after: int,
+    draw_seconds: float,
+    closing: int,
+    second_stop: int | None,
+    sync: _CapturingSynchronizer,
+) -> list[int]:
     async def scenario() -> None:
         engine = FilmEngine(draw_seconds=draw_seconds, closing=closing)
         gen = make_generator(engine, fps=100.0)
-        sync = _CapturingSynchronizer()
         runner = _presented_runner(gen, sync)
         forward = asyncio.create_task(runner._forward_video())
         producers = []
@@ -151,18 +154,55 @@ def test_sent_film_position_never_goes_back(
             await asyncio.gather(forward, *producers, return_exceptions=True)
             await gen.aclose()
 
-        positions = _positions(sync.presented)
-        back = [
-            (index, positions[index - 3 : index + 3])
-            for index in range(1, len(positions))
-            if positions[index] < positions[index - 1]
-        ]
-        assert not back, (
-            f"film went back at (presented index, positions around): {back}; "
-            f"presented={positions}"
-        )
+        return _positions(sync.presented)
 
-    asyncio.run(scenario())
+    return await scenario()
+
+
+# Speech pictures of a 30-picture reply sent before the stop: before the
+# first one, start, middle, end.
+@pytest.mark.parametrize("stop_after", [0, 1, 12, 29])
+# Slow draws outlast a frame period, so paced cover repeats fill the wait.
+@pytest.mark.parametrize("draw_seconds", [0.0, 0.1])
+@pytest.mark.parametrize("closing", [0, 5])
+# Pictures sent between the two stops of a double interruption.
+@pytest.mark.parametrize("second_stop", [None, 0, 2])
+def test_sent_film_position_never_goes_back(
+    stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
+) -> None:
+    positions = asyncio.run(
+        _cover_scenario(stop_after, draw_seconds, closing, second_stop, _CapturingSynchronizer())
+    )
+    back = [
+        (index, positions[index - 3 : index + 3])
+        for index in range(1, len(positions))
+        if positions[index] < positions[index - 1]
+    ]
+    assert not back, (
+        f"film went back at (presented index, positions around): {back}; "
+        f"presented={positions}"
+    )
+
+
+@pytest.mark.parametrize("second_stop", [0, None])
+def test_sent_film_never_goes_back_with_slow_pushes(second_stop: int | None) -> None:
+    """Same scenario with a synchronizer whose pushes take 50 ms, so
+    the runner lags the generator the way a slow shared host does:
+    presented tracking trails yielded frames by several pictures for
+    sustained stretches, and no repeat or late picture may send the
+    presented film backwards from there."""
+    positions = asyncio.run(
+        _cover_scenario(29, 0.1, 5, second_stop, _SlowPushSynchronizer())
+    )
+    back = [
+        (index, positions[index - 3 : index + 3])
+        for index in range(1, len(positions))
+        if positions[index] < positions[index - 1]
+    ]
+    assert not back, (
+        f"film went back at (presented index, positions around): {back}; "
+        f"presented={positions}"
+    )
 
 
 def test_second_stop_drops_the_closing_pictures_it_supersedes() -> None:
