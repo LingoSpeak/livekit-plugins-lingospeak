@@ -17,6 +17,11 @@
 # The daily workflow (.github/workflows/daily.yml) covers the newest
 # framework releases and the published packages, so a break upstream
 # shows up there within a day instead of on a pull request.
+#
+# The two macOS legs (Python 3.13 and Node 22) run on a pull request
+# only when files they exercise changed. They always run on pushes to
+# main, on manual runs, and in the daily workflow, so a change that
+# skips them here still gets the full macOS coverage within a day.
 
 name: CI
 
@@ -34,6 +39,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.detect.outputs.python }}
+      node: ${{ steps.detect.outputs.node }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: detect
+        name: Work out which macOS legs this change needs
+        run: |
+          python="true"
+          node="true"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            files=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" 2>/dev/null || true)
+            python="false"
+            node="false"
+            case "$files" in
+              *"python/livekit-plugins-lingospeak/"*|*"scripts/"*|*".github/workflows/ci.yml"*) python="true" ;;
+            esac
+            case "$files" in
+              *"nodejs/"*|*".github/workflows/ci.yml"*) node="true" ;;
+            esac
+            if [ -z "$files" ]; then
+              python="true"
+              node="true"
+            fi
+          fi
+          echo "python=$python" >> "$GITHUB_OUTPUT"
+          echo "node=$node" >> "$GITHUB_OUTPUT"
+
   metadata:
     name: Metadata and version surfaces
     runs-on: ubuntu-latest
@@ -64,13 +103,38 @@ jobs:
             python: "3.13"
           - os: ubuntu-latest
             python: "3.14"
-          - os: macos-latest
-            python: "3.13"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+      - name: Version surfaces agree
+        run: python scripts/sync_version.py --check
+      - name: Install against the newest published framework releases in range
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install -r python/livekit-plugins-lingospeak/requirements-dev.txt livekit-plugins-openai
+      - name: Import smoke test
+        run: python -c "import livekit.plugins.lingospeak; print(livekit.plugins.lingospeak.__version__)"
+      - name: Lint
+        run: python -m ruff check python/livekit-plugins-lingospeak
+      - name: Type check
+        run: pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
+      - name: Python test suite
+        run: python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+
+  python-macos:
+    name: Python 3.13 (macos-latest)
+    if: github.event_name != 'pull_request' || needs.changes.outputs.python == 'true'
+    needs: [changes]
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
       - name: Version surfaces agree
         run: python scripts/sync_version.py --check
       - name: Install against the newest published framework releases in range
@@ -127,8 +191,6 @@ jobs:
             node: "22"
           - os: ubuntu-latest
             node: "24"
-          - os: macos-latest
-            node: "22"
     defaults:
       run:
         working-directory: nodejs/livekit-plugins-lingospeak
@@ -137,6 +199,35 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
+      - name: Install (exact development tree from the lockfile)
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Format check
+        run: npm run format:check
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Node test suite
+        run: npm test
+      - name: Build
+        run: npm run build
+
+  node-macos:
+    name: Node 22 (macos-latest)
+    if: github.event_name != 'pull_request' || needs.changes.outputs.node == 'true'
+    needs: [changes]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: nodejs/livekit-plugins-lingospeak
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
           cache: npm
           cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
       - name: Install (exact development tree from the lockfile)

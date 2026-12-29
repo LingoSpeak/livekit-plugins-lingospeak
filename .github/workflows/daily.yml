@@ -12,6 +12,11 @@
 #   tested, so an upstream break shows up here within a day instead
 #   of in a user's install.
 #
+# The macOS legs at the end run the same Python and Node suites as
+# the macOS legs of CI every day, unfiltered, so a pull request that
+# skips its macOS legs for unrelated files still gets that coverage
+# here within a day.
+#
 # Nothing here publishes, and no job needs a secret.
 
 name: Daily
@@ -107,3 +112,51 @@ jobs:
           python -m ruff check python/pipecat-lingospeak
           pyright --pythonpath "$(command -v python)" -p python/pipecat-lingospeak
           python -m pytest python/pipecat-lingospeak/tests/ -q
+
+  newest-livekit-agents-macos:
+    name: Daily newest LiveKit Agents (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install against the newest LiveKit Agents in range
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e python/livekit-plugins-lingospeak
+          python -m pip install -r python/livekit-plugins-lingospeak/requirements-dev.txt livekit-plugins-openai
+          python -m pip show livekit-agents | head -n 2
+      - name: Lint, type check and test
+        run: |
+          python -m ruff check python/livekit-plugins-lingospeak
+          pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
+          python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+
+  node-macos:
+    name: Daily Node 22 (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: nodejs/livekit-plugins-lingospeak
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
+      - name: Install (exact development tree from the lockfile)
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Format check
+        run: npm run format:check
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Node test suite
+        run: npm test
+      - name: Build
+        run: npm run build
