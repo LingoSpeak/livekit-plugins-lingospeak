@@ -105,10 +105,15 @@ class _YieldRecorder:
         if isinstance(item, rtc.VideoFrame):
             tag = item.data[0] if item.data else -1
             serial = getattr(item, "_lingospeak_serial", None)
+            queue_tags = ",".join(
+                str(frame.bgra[0] if frame.bgra else -1) for frame in list(self._gen._queue)[:4]
+            )
+            behind = self._gen._behind[1] if self._gen._behind else None
+            behind_tag = behind.bgra[0] if behind is not None and behind.bgra else -1
             self._records.append(
                 f"{tag}/s{serial}/p{self._gen._last_presented_serial}"
                 f"/y{self._gen._last_yielded_serial}/e{self._gen._last_yielded_epoch}"
-                f"!{self._gen._epoch}"
+                f"!{self._gen._epoch}/q[{queue_tags}]/b{behind_tag}"
             )
         elif isinstance(item, AudioSegmentEnd):
             self._records.append(f"END({item.interrupted})")
@@ -219,9 +224,26 @@ def test_sent_film_position_never_goes_back(
         for index in range(1, len(positions))
         if positions[index] < positions[index - 1]
     ]
+
+    def _tag_of(record: str) -> int:
+        return int(record.split("/", 1)[0]) if record[0].isdigit() else -1
+
+    regressed_at = next(
+        (
+            i
+            for i in range(1, len(yield_records))
+            if 0 <= _tag_of(yield_records[i]) < _tag_of(yield_records[i - 1])
+        ),
+        None,
+    )
+    window = (
+        yield_records[max(0, regressed_at - 6) : regressed_at + 8]
+        if regressed_at is not None
+        else yield_records[-8:]
+    )
     assert not back, (
         f"film went back at (presented index, positions around): {back}; "
-        f"presented={positions}; yields={yield_records}"
+        f"presented={positions}; yields around regression: {window}"
     )
 
 
