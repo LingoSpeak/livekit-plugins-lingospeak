@@ -55,8 +55,8 @@ in the Python README, and the
 [platforms guide](https://docs.lingospeak.ai/platforms/livekit) for
 supported platforms. The renderer tarballs are on this repository's
 [releases page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases)
-(today attached to release v0.3.0 as helper 0.2.73, verified to run with
-plugin 0.3.15).
+(the helper tarballs attached to the matching plugin release are
+verified to run with it).
 
 The renderer program is tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and
 newer) and on Macs with Apple silicon. On Intel Macs it is built but not
