@@ -4024,7 +4024,7 @@ class _CodecAvatarRunner(AvatarRunner):
         if qd is None:
             return None
         try:
-            value = qd() if callable(qd) else qd
+            value: Any = qd() if callable(qd) else qd
         except Exception:
             return None
         try:
