@@ -88,6 +88,27 @@ def _positions(frames) -> list[int]:
     ]
 
 
+class _YieldRecorder:
+    """Records the tag of every video frame the generator yields."""
+
+    def __init__(self, gen, tags: list[int]) -> None:
+        self._gen = gen
+        self._tags = tags
+        self._iter = gen.__aiter__()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        item = await self._iter.__anext__()
+        if isinstance(item, rtc.VideoFrame):
+            self._tags.append(item.data[0] if item.data else -1)
+        return item
+
+    def __getattr__(self, name):
+        return getattr(self._gen, name)
+
+
 class _SlowPushSynchronizer(_CapturingSynchronizer):
     """Pushes take 50 ms, so the runner lags the generator by design."""
 
@@ -102,10 +123,13 @@ async def _cover_scenario(
     closing: int,
     second_stop: int | None,
     sync: _CapturingSynchronizer,
+    yield_tags: list[int] | None = None,
 ) -> list[int]:
     async def scenario() -> None:
         engine = FilmEngine(draw_seconds=draw_seconds, closing=closing)
         gen = make_generator(engine, fps=100.0)
+        if yield_tags is not None:
+            gen = _YieldRecorder(gen, yield_tags)
         runner = _presented_runner(gen, sync)
         forward = asyncio.create_task(runner._forward_video())
         producers = []
@@ -170,8 +194,16 @@ async def _cover_scenario(
 def test_sent_film_position_never_goes_back(
     stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
 ) -> None:
+    yield_tags: list[int] = []
     positions = asyncio.run(
-        _cover_scenario(stop_after, draw_seconds, closing, second_stop, _CapturingSynchronizer())
+        _cover_scenario(
+            stop_after,
+            draw_seconds,
+            closing,
+            second_stop,
+            _CapturingSynchronizer(),
+            yield_tags,
+        )
     )
     back = [
         (index, positions[index - 3 : index + 3])
@@ -180,7 +212,7 @@ def test_sent_film_position_never_goes_back(
     ]
     assert not back, (
         f"film went back at (presented index, positions around): {back}; "
-        f"presented={positions}"
+        f"presented={positions}; yielded={yield_tags}"
     )
 
 
