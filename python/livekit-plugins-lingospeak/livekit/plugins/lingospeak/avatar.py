@@ -3268,6 +3268,15 @@ class LingospeakVideoGenerator(
                 if not _superseded():
                     self._closing_drain_pending = False
                 continue
+            if closing:
+                # Progress: the next closing batch gets the same poke
+                # bound from now, like the presenting deadline. Without
+                # this, a slow runner spends the whole bound on the
+                # first batches and the drain gives up mid-set,
+                # presenting rest before the last closing pictures.
+                poke_deadline = max(
+                    poke_deadline, time.monotonic() + CLOSING_POKE_MAX_SECONDS
+                )
             if closing and closing[-1].ends_reply and not tail_batch:
                 # Batch complete: the closing set is fully presented,
                 # so the normal path (and its loop-top reorder) may
