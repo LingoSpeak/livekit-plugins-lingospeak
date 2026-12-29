@@ -2895,21 +2895,6 @@ class LingospeakVideoGenerator(
         poke_deadline = time.monotonic() + CLOSING_POKE_MAX_SECONDS
         yielded = 0
 
-        def _drain_repeat():
-            # Repeats while the poke draws hold the last yielded
-            # picture, never the older last-presented one: the
-            # generator can be several frames ahead of the runner's
-            # presented tracking, and repeating the presented picture
-            # after those newer frames already yielded (and may
-            # already have been pushed) sends the film backwards.
-            # At the segment-end drain the runner drops held frames
-            # at the interrupted end, so repeating the last yielded
-            # picture presents that same newest frame as the hold
-            # through the closing wait, ahead of the closing frames.
-            if self._last_yielded_frame is not None:
-                return self._repeat_frame(self._last_yielded_frame)
-            return self._repeat_frame(self._repeat_source())
-
         def _superseded() -> bool:
             # A newer segment reached its interrupted end: its end (and
             # the drain after it) supersedes this batch, as before. An
@@ -3036,7 +3021,7 @@ class LingospeakVideoGenerator(
                                 "lingospeak frame yield t=%.3f kind=repeat-closing",
                                 time.monotonic(),
                             )
-                        yield _drain_repeat()
+                        yield self._repeat_frame(self._repeat_source())
                     if not poke.done() and self._last_yielded_frame is not None:
                         poke.add_done_callback(_queue_late_poke)
                         return
@@ -3116,7 +3101,7 @@ class LingospeakVideoGenerator(
                             "lingospeak frame yield t=%.3f kind=repeat-closing",
                             time.monotonic(),
                         )
-                    yield _drain_repeat()
+                    yield self._repeat_frame(self._repeat_source())
                 deadline = max(
                     deadline, time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
                 )

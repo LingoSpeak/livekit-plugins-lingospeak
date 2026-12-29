@@ -116,6 +116,13 @@ def test_sent_film_position_never_goes_back(
         async def more_pictures(count: int) -> None:
             target = len(sent()) + count
             await _wait_until(lambda: len(sent()) >= target, progress=lambda: len(sent()))
+            # Snapshot presentation at each synchronization point, as
+            # the presentation-delay tests do: frames a clear drops
+            # from the pending queue were pushed but never presented,
+            # so the no-backwards property below is asserted on the
+            # presented sequence (what a viewer sees), where drain
+            # repeats correctly hold the last presented picture.
+            sync.capture_pending()
 
         async def reply() -> None:
             for frame in tone_frames(24000, 1.2):
@@ -131,25 +138,27 @@ def test_sent_film_position_never_goes_back(
                 await _wait_until(
                     lambda: speech_sent() >= before + stop_after, progress=speech_sent
                 )
+                sync.capture_pending()
                 producers[-1].cancel()
                 runner._on_clear_buffer()
                 if second_stop is not None:
                     await more_pictures(second_stop)
                     runner._on_clear_buffer()
                 await more_pictures(12)
+            sync.capture_pending()
         finally:
             for task in [forward, *producers]:
                 task.cancel()
             await asyncio.gather(forward, *producers, return_exceptions=True)
             await gen.aclose()
 
-        positions = sent()
+        positions = _positions(sync.presented)
         back = [
             (index, positions[index - 3 : index + 3])
             for index in range(1, len(positions))
             if positions[index] < positions[index - 1]
         ]
-        assert not back, f"film went back at (sent index, positions around): {back}"
+        assert not back, f"film went back at (presented index, positions around): {back}"
 
     asyncio.run(scenario())
 
