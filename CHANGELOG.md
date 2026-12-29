@@ -21,9 +21,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The release runbook no longer names the renderer program's repository,
   source layout, or build toolchain.
-- The companion renderer instructions no longer name a single helper
-  version; they point at the helper tarballs paired with the matching
-  plugin release.
+- The companion renderer instructions name the helper tarballs on
+  release v0.3.0 (with SHA256SUMS) verified with plugin 0.3.16,
+  instead of a pairing that goes stale with every release.
 - `AvatarWorker.start` now renews the hosted lease while it is still joining
   the room, so a slow join no longer lets the lease run out. A first room
   join that fails or has not finished after 2.5 seconds is given up, and
