@@ -194,9 +194,9 @@ def test_constraints_pin_the_full_transitive_tree() -> None:
         "attrs": "26.1.0",
         "av": "19.1.0",
         "grpcio": "1.86.1",
-        "livekit-api": "2.0.1",
+        "livekit-api": "2.1.0",
         "numpy": "2.5.5",
-        "protobuf": "7.37.0",
+        "protobuf": "7.37.1",
         "pydantic": "2.14.4",
     }
     for name, version in spot_transitive_pins.items():
