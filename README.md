@@ -6,13 +6,18 @@ tracks. The plugin is avatar-only. It includes no speech-to-text, language
 model, text-to-speech or voice activity detection, so bring your own
 providers, or push speech audio directly.
 
-This repository holds two packages on one shared version:
+This repository holds three packages on one shared version:
 
 - **Python** ([`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak)),
   published to PyPI as `livekit-plugins-lingospeak`. It carries both the
   sender side and the avatar worker. Requires Python 3.11 to 3.14. Its
   [README](python/livekit-plugins-lingospeak/README.md) covers install,
   the full quickstart, usage, and the credential rules.
+- **Pipecat** ([`python/pipecat-lingospeak`](python/pipecat-lingospeak)),
+  published to PyPI as `pipecat-lingospeak`. It builds on the LiveKit
+  plugin package above and carries the same version. Requires Python
+  3.11 to 3.14. Its [README](python/pipecat-lingospeak/README.md) covers
+  install, usage in a Pipecat pipeline, and how to run its example.
 - **Node** ([`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak)),
   published to npm as
   [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak).
