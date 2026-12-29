@@ -253,6 +253,13 @@ class SubprocessEngine:
 
     _broken: bool = False
     _io_timeout: float = DEFAULT_IO_TIMEOUT
+    # Restart counters as class defaults so an engine assembled
+    # without __init__ (test doubles) reads sane zeros; a real
+    # instance shadows them in __init__ and _restart_locked.
+    _restarts = 0
+    _consecutive_deaths = 0
+    _generation_base = 0
+    _frames_handed_out = 0
 
     def __init__(
         self,
@@ -388,7 +395,11 @@ class SubprocessEngine:
             raise EngineError(f"the helper sent an unexpected first message (kind {kind})")
         self.helper_version, self._state_supported = _parse_ready_capability(payload)
 
-    def _drain_stderr(self, proc: subprocess.Popen) -> None:
+    def _drain_stderr(self, proc: subprocess.Popen | None = None) -> None:
+        if proc is None:
+            proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
         assert proc.stderr is not None
         try:
             for line in proc.stderr:
@@ -516,13 +527,24 @@ class SubprocessEngine:
         """
         while True:
             try:
-                if not self._closed and self._death_like():
+                if (
+                    not self._closed
+                    and hasattr(self, "_spawn_args")
+                    and self._death_like()
+                ):
                     raise EngineError("the helper is not running")
                 result = op()
                 self._consecutive_deaths = 0
                 return result
             except EngineError as exc:
-                if self._closed or not self._death_like():
+                # Engines assembled without __init__ (test doubles over
+                # stub pipes) have no spawn arguments to restart from;
+                # their errors propagate exactly as before.
+                if (
+                    self._closed
+                    or not self._death_like()
+                    or not hasattr(self, "_spawn_args")
+                ):
                     raise
                 if self._consecutive_deaths >= MAX_HELPER_RESTARTS:
                     raise EngineError(
