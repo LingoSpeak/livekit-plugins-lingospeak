@@ -720,6 +720,41 @@ def test_runner_clear_names_last_pushed_serial_not_last_yielded() -> None:
     asyncio.run(scenario())
 
 
+def test_runner_clear_marks_the_segment_interrupted_synchronously() -> None:
+    """The runner clear marks the segment interrupted before it returns.
+
+    The framework step defers the generator clear to a task; if the
+    marking waited for that task, the generator loop could process
+    the segment's queued normal end first (under load, repeatedly)
+    and present an idle rest frame before the closing pictures.
+    Marking at callback entry makes the interruption atomic with
+    respect to the generator loop: no await runs between the runner
+    clear returning and the marking being visible.
+    """
+
+    async def scenario() -> None:
+        fake = FakeEngine()
+        gen = make_generator(fake)
+        sync = _CapturingSynchronizer()
+        runner = _presented_runner(gen, sync)
+        try:
+            for frame in tone_frames(24000, 0.2):
+                await gen.push_audio(frame)
+            segment = gen._yield_segment()
+            assert segment is not None
+            assert not segment.end_interrupted
+            epoch_before = gen._epoch
+            runner._on_clear_buffer()
+            # No await since the call: the marking must already hold.
+            assert gen._epoch != epoch_before
+            assert segment.end_pending
+            assert segment.end_interrupted
+        finally:
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_presented_serial_wins_over_last_yielded_when_runner_noted_it() -> None:
     """`note_presented_frame` (the runner push note) is what an anchored
     interrupt and idle draw name, ahead of the last yielded serial."""

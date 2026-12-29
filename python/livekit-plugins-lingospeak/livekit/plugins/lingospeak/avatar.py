@@ -2091,6 +2091,22 @@ class LingospeakVideoGenerator(
                 if self._closing_lease_stopped:
                     return
                 continue
+            if self._closing_drain_pending and not self._fatal:
+                # An interrupt landed after the interrupted segment's
+                # end was already processed — its end yielded as a
+                # normal end before the clear marked it (the clear
+                # callback races the generator loop; under load the
+                # loop can finish the segment first), or a second
+                # signal aborted an earlier drain. Present the
+                # closing pictures now, before any further queued or
+                # idle frame, so rest never cuts in ahead of them.
+                async for closing_frame in self._drain_closing_frames():
+                    if self._tap is not None:
+                        self._tap.video(closing_frame, idle=False, segment_seq=None)
+                    yield closing_frame
+                if self._closing_lease_stopped:
+                    return
+                continue
             if (
                 self._queue
                 and len(self._queue) + len(self._pending) < self._topup_target()
@@ -3901,7 +3917,25 @@ class _CodecAvatarRunner(AvatarRunner):
             await clear_queue()
 
     def _on_clear_buffer(self) -> None:
-        """Drops held video, clears synchronizer queues, then the framework step."""
+        """Drops held video, clears synchronizer queues, then the framework step.
+
+        The framework step is inlined here with the generator clear
+        synchronous, instead of delegating to
+        `AvatarRunner._on_clear_buffer`, which defers the generator
+        clear to a task. Deferral races the generator loop: on a
+        loaded host the loop can process the segment's queued normal
+        end before the deferred task marks the segment interrupted,
+        so the reply ends as a normal end (no closing drain), an idle
+        rest frame presents, and only then do the closing pictures
+        drawn after the engine interrupt present — the mouth snaps
+        shut through rest instead of closing. Marking synchronously
+        at callback entry makes the interruption atomic with respect
+        to the generator loop, as the generator's own clear requires.
+        The notify step replicates the pinned framework's
+        `_handle_clear_buffer` (see the class docstring pin note): it
+        runs synchronously here except for awaiting coroutine results,
+        which are tracked as tasks like elsewhere in this runner.
+        """
         self._stash_cleared_tail_frames()
         self._debug_count("video_dropped_held", len(self._held_video_frames))
         self._held_video_frames.clear()
@@ -3910,7 +3944,26 @@ class _CodecAvatarRunner(AvatarRunner):
         self._sync_clear_task = clear_task
         self._tasks.add(clear_task)
         clear_task.add_done_callback(self._tasks.discard)
-        super()._on_clear_buffer()
+        audio_playing = self._audio_playing
+        self._audio_playing = False
+        try:
+            clear_result = self._video_gen.clear_buffer()
+            if asyncio.iscoroutine(clear_result):
+                task = asyncio.create_task(clear_result)
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            if audio_playing:
+                notify_result = self._audio_recv.notify_playback_finished(
+                    playback_position=self._playback_position,
+                    interrupted=True,
+                )
+                self._playback_position = 0.0
+                if asyncio.iscoroutine(notify_result):
+                    task = asyncio.create_task(notify_result)
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
+        except Exception:
+            log.exception("clear_buffer handling failed")
 
     async def start(self) -> None:
         """Framework start, with track publication begun eagerly.
