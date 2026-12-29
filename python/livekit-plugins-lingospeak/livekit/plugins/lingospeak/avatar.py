@@ -2036,6 +2036,7 @@ class LingospeakVideoGenerator(
                 if frames and epoch == self._epoch:
                     self._queue_pumped(frames)
         idle_failures = 0
+        closing_pending_since = None
         while not self._closed:
             self._top_up_queue()
             if self._fatal and not self._queue and not self._pending:
@@ -2091,6 +2092,54 @@ class LingospeakVideoGenerator(
                 if self._closing_lease_stopped:
                     return
                 continue
+            if not self._closing_drain_pending:
+                closing_pending_since = None
+            elif (
+                not self._fatal
+                and self._yield_segment() is None
+            ):
+                # An interrupt landed after the interrupted segment's
+                # end was already processed — its end yielded as a
+                # normal end before the clear marked it (the clear
+                # callback races the generator loop; under load the
+                # loop can finish the segment first), or a second
+                # signal aborted an earlier drain. No poke is issued
+                # here: the top-up poke queued after the interrupt
+                # draws the closing pictures into the queues, and they
+                # must present before any idle frame already queued
+                # ahead of them. Move queued closing frames ahead of
+                # the rest; until they arrive, hold idle yields
+                # (paced, bounded by the poke deadline) rather than
+                # presenting rest first. With a reply presenting, its
+                # own segment-end drain follows in due course.
+                queued = [*self._queue, *self._pending]
+                closing = [
+                    frame for frame in queued if not frame.idle and not frame.is_speech
+                ]
+                if closing:
+                    rest = [
+                        frame for frame in queued if frame.idle or frame.is_speech
+                    ]
+                    ordered = closing + rest
+                    cap = max(1, self._config.max_queued_frames)
+                    self._queue = deque(ordered[:cap])
+                    self._pending = deque(ordered[cap:])
+                    self._closing_drain_pending = False
+                    closing_pending_since = None
+                else:
+                    now = time.monotonic()
+                    if closing_pending_since is None:
+                        closing_pending_since = now
+                    if now - closing_pending_since > CLOSING_POKE_MAX_SECONDS:
+                        self._closing_drain_pending = False
+                        closing_pending_since = None
+                    else:
+                        # No top-up poke runs on this path (no reply is
+                        # presenting): start one so the closing batch
+                        # is drawn into the queues.
+                        self._start_topup_poke()
+                        await self._pace()
+                        continue
             if (
                 self._queue
                 and len(self._queue) + len(self._pending) < self._topup_target()
@@ -2135,6 +2184,19 @@ class LingospeakVideoGenerator(
                                     self._tap.audio(tail, segment_seq=segment.seq)
                                 yield tail
                             self._note_ends_reply(segment)
+                    continue
+                # A held-back picture requeued behind newer frames
+                # (closing pictures queued ahead of the interrupted
+                # segment's rest) must not yield after them: its serial
+                # already passed, and showing it now sends the film
+                # backwards. Frames requeued before ever yielding carry
+                # newer serials and pass.
+                frame_serial = getattr(frame, "_lingospeak_serial", None)
+                if (
+                    frame_serial is not None
+                    and self._last_yielded_serial is not None
+                    and frame_serial <= self._last_yielded_serial
+                ):
                     continue
                 if not frame.idle:
                     self._behind = self._previewed = None
@@ -2695,12 +2757,23 @@ class LingospeakVideoGenerator(
         an interrupt. The serial is what an anchored interrupt closes
         from; repeat frames carry none and leave it unchanged.
         """
+        serial = getattr(video_frame, "_lingospeak_serial", None)
+        if (
+            serial is not None
+            and self._last_presented_serial is not None
+            and serial < self._last_presented_serial
+        ):
+            # A late (behind) picture the runner pushes after newer
+            # frames must not regress presented tracking: repeats and
+            # the anchored interrupt both read it as the last picture
+            # the viewer saw, and a regressed value sends the film
+            # backwards from there. Presented tracking only advances.
+            return
         self._last_presented_frame = (
             video_frame.data,
             video_frame.width,
             video_frame.height,
         )
-        serial = getattr(video_frame, "_lingospeak_serial", None)
         if serial is not None:
             self._last_presented_serial = serial
 
@@ -2850,7 +2923,9 @@ class LingospeakVideoGenerator(
 
         self._topup_task = asyncio.ensure_future(_topup())
 
-    async def _drain_closing_frames(self) -> AsyncIterator[rtc.VideoFrame]:
+    async def _drain_closing_frames(
+        self, *, suppress_repeats: bool = False
+    ) -> AsyncIterator[rtc.VideoFrame]:
         """Yields the engine's post-interrupt closing frames as video-only frames.
 
         The helper answers an interrupt with closing frames: the model's
@@ -2878,6 +2953,39 @@ class LingospeakVideoGenerator(
         deadline = time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
         poke_deadline = time.monotonic() + CLOSING_POKE_MAX_SECONDS
         yielded = 0
+
+        def _drain_repeat():
+            # Repeats while the poke draws hold the last presented
+            # picture (the anchored closing continues the film from
+            # just after it). While presented tracking lags the last
+            # yielded serial, repeating that older picture would send
+            # the film backwards once the newer yielded frames
+            # present, and repeating the last yielded picture would
+            # jump the film ahead of the anchored closing. Yield
+            # nothing then: the synchronizer holds the last presented
+            # frame on screen through the wait either way.
+            if suppress_repeats:
+                return None
+            if (
+                self._last_presented_frame is not None
+                and self._last_yielded_serial != self._last_presented_serial
+            ):
+                return None
+            return self._repeat_frame(self._repeat_source())
+
+        def _superseded() -> bool:
+            # A newer segment reached its interrupted end: its end (and
+            # the drain after it) supersedes this batch, as before. An
+            # epoch bump with no such segment is the same interruption
+            # signalled twice -- the hosted path delivers both the
+            # clear_buffer RPC and the interrupted datastream segment
+            # end -- and the helper keeps the one close across the
+            # second stop, so this drain adopts the new epoch while
+            # its poke is still in flight instead of aborting to rest
+            # (dev barge captures, 2026-12-29).
+            seg = self._yield_segment()
+            return seg is not None and seg.end_pending and seg.end_interrupted
+
         while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
             if segment is not None and segment.end_pending and segment.end_interrupted:
@@ -2927,8 +3035,10 @@ class LingospeakVideoGenerator(
                             self._queue_pumped(held_rest)
                         return
                     if epoch != self._epoch:
-                        frames = []
-                        break
+                        if _superseded():
+                            frames = []
+                            break
+                        epoch = self._epoch
                     poke = asyncio.ensure_future(
                         self._run_engine(self._engine.pump_frames)
                     )
@@ -2948,7 +3058,9 @@ class LingospeakVideoGenerator(
                             return
                         self._note_engine_success()
                         self._tag_received(late)
-                        if _epoch != self._epoch or self._closed:
+                        if self._closed or (
+                            _epoch != self._epoch and _superseded()
+                        ):
                             return
                         for late_frame in late:
                             if not late_frame.is_speech:
@@ -2966,11 +3078,17 @@ class LingospeakVideoGenerator(
                     ):
                         if (
                             self._closed
-                            or epoch != self._epoch
                             or time.monotonic() >= poke_deadline
                         ):
                             break
+                        if epoch != self._epoch:
+                            if _superseded():
+                                break
+                            epoch = self._epoch
                         await self._pace()
+                        repeat = _drain_repeat()
+                        if repeat is None:
+                            continue
                         self.stats["idle_frames"] += 1
                         if self.metering is not None:
                             ok = self.metering.record_frame(speech=False, idle=True)
@@ -2984,7 +3102,7 @@ class LingospeakVideoGenerator(
                                 "lingospeak frame yield t=%.3f kind=repeat-closing",
                                 time.monotonic(),
                             )
-                        yield self._repeat_frame(self._repeat_source())
+                        yield repeat
                     if not poke.done() and self._last_yielded_frame is not None:
                         poke.add_done_callback(_queue_late_poke)
                         return
@@ -2998,8 +3116,10 @@ class LingospeakVideoGenerator(
                     self._note_engine_success()
                     self._tag_received(batch)
                     if epoch != self._epoch:
-                        frames = []
-                        break
+                        if _superseded():
+                            frames = []
+                            break
+                        epoch = self._epoch
                     if not batch:
                         # The helper handed out nothing: no closing
                         # pictures are coming from it right now, so the
@@ -3049,6 +3169,9 @@ class LingospeakVideoGenerator(
                     await self._pace()
                     if self._last_yielded_frame is None:
                         continue
+                    repeat = _drain_repeat()
+                    if repeat is None:
+                        continue
                     self.stats["idle_frames"] += 1
                     if self.metering is not None:
                         ok = self.metering.record_frame(speech=False, idle=True)
@@ -3062,7 +3185,7 @@ class LingospeakVideoGenerator(
                             "lingospeak frame yield t=%.3f kind=repeat-closing",
                             time.monotonic(),
                         )
-                    yield self._repeat_frame(self._repeat_source())
+                    yield repeat
                 deadline = max(
                     deadline, time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
                 )
@@ -3111,19 +3234,26 @@ class LingospeakVideoGenerator(
             if epoch != self._epoch:
                 # A newer stop supersedes this batch, as it does the queue:
                 # its own closing frames come from the engine next. The
-                # dropped frames keep their serials.
+                # dropped frames keep their serials. Unless no newer
+                # segment superseded: this abort already consumed the
+                # pending drain, so a later drain for the same epoch must
+                # not poke a second closing batch (the mouth would
+                # reopen through the anticipation frames again).
+                if not _superseded():
+                    self._closing_drain_pending = False
                 continue
             if held_rest or deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
                 # mark them idle so the normal yield path presents them
                 # video-only, with no playback start and no heard count
-                # charged to whatever segment yields them next. Rest
-                # frames held back while waiting for the closing pictures
-                # queue ahead of them, in the order the helper handed
-                # them out, so they still present after the closing.
+                # charged to whatever segment yields them next. They
+                # queue ahead of the rest frames held back while
+                # waiting for the closing pictures, so the closing run
+                # completes before rest presents; the batch remainder
+                # (a new reply fed during the drain) follows both.
                 for frame in deferred:
                     frame.idle = True
-                self._queue_pumped(held_rest + deferred + remainder)
+                self._queue_pumped(deferred + held_rest + remainder)
             if not closing:
                 return
 
@@ -3298,6 +3428,36 @@ class LingospeakVideoGenerator(
         serial = None
         if drawn is not None:
             behind, serial = drawn
+        if behind is not None:
+            # A late picture older than the last yielded frame must
+            # not show now: it would present after those newer frames
+            # and send the film backwards. Only a behind picture at
+            # or ahead of the last yielded serial (the newest drawn,
+            # or the last yielded itself held back as late) may show.
+            # Anything older is treated as no behind picture and the
+            # repeat decision below handles the slot.
+            behind_serial = serial
+            if behind_serial is None:
+                behind_serial = getattr(behind, "_lingospeak_serial", None)
+            if (
+                behind_serial is not None
+                and self._last_yielded_serial is not None
+                and behind_serial < self._last_yielded_serial
+            ):
+                behind = None
+                serial = None
+        if (
+            behind is None
+            and self._last_presented_frame is not None
+            and self._last_yielded_epoch != self._epoch
+            and self._last_presented_serial != self._last_yielded_serial
+        ):
+            # The repeat would hold the last presented picture while
+            # newer yielded frames are still to present: sending it
+            # now goes backwards once those present. Yield nothing
+            # this slot (the caller moves on; the synchronizer holds
+            # the last presented frame meanwhile).
+            return False, None
         self.stats["idle_frames"] += 1
         if self.metering is not None:
             ok = self.metering.record_frame(speech=segment is not None, idle=segment is None)
@@ -3878,7 +4038,25 @@ class _CodecAvatarRunner(AvatarRunner):
             await clear_queue()
 
     def _on_clear_buffer(self) -> None:
-        """Drops held video, clears synchronizer queues, then the framework step."""
+        """Drops held video, clears synchronizer queues, then the framework step.
+
+        The framework step is inlined here with the generator clear
+        synchronous, instead of delegating to
+        `AvatarRunner._on_clear_buffer`, which defers the generator
+        clear to a task. Deferral races the generator loop: on a
+        loaded host the loop can process the segment's queued normal
+        end before the deferred task marks the segment interrupted,
+        so the reply ends as a normal end (no closing drain), an idle
+        rest frame presents, and only then do the closing pictures
+        drawn after the engine interrupt present — the mouth snaps
+        shut through rest instead of closing. Marking synchronously
+        at callback entry makes the interruption atomic with respect
+        to the generator loop, as the generator's own clear requires.
+        The notify step replicates the pinned framework's
+        `_handle_clear_buffer` (see the class docstring pin note): it
+        runs synchronously here except for awaiting coroutine results,
+        which are tracked as tasks like elsewhere in this runner.
+        """
         self._stash_cleared_tail_frames()
         self._debug_count("video_dropped_held", len(self._held_video_frames))
         self._held_video_frames.clear()
@@ -3887,7 +4065,26 @@ class _CodecAvatarRunner(AvatarRunner):
         self._sync_clear_task = clear_task
         self._tasks.add(clear_task)
         clear_task.add_done_callback(self._tasks.discard)
-        super()._on_clear_buffer()
+        audio_playing = self._audio_playing
+        self._audio_playing = False
+        try:
+            clear_result = self._video_gen.clear_buffer()
+            if asyncio.iscoroutine(clear_result):
+                task = asyncio.create_task(clear_result)
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            if audio_playing:
+                notify_result = self._audio_recv.notify_playback_finished(
+                    playback_position=self._playback_position,
+                    interrupted=True,
+                )
+                self._playback_position = 0.0
+                if asyncio.iscoroutine(notify_result):
+                    task = asyncio.create_task(notify_result)
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
+        except Exception:
+            log.exception("clear_buffer handling failed")
 
     async def start(self) -> None:
         """Framework start, with track publication begun eagerly.

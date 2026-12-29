@@ -898,3 +898,53 @@ def test_idle_only_closing_pokes_keep_pacing_and_a_bounded_queue():
         t for t, tag in zip(video_times, video_tags) if t >= start and tag == 255
     )
     assert first_rest >= start + 1.8, first_rest - start
+
+def test_second_interrupt_during_closing_poke_still_presents_closing_first():
+    # The hosted sequence: the agent's clear_buffer RPC interrupts the
+    # generator, and the interrupted datastream segment end interrupts
+    # it again moments later (push_audio), while the closing poke is
+    # still drawing in the helper (the slow first closing poke here).
+    # The second interrupt must not abort the drain: the closing
+    # pictures still present before any rest picture, or the mouth
+    # snaps shut (dev barge captures, 2026-12-29).
+    async def scenario():
+        engine = SlowTransitionEngine()
+        config = LingospeakAvatarConfig(
+            avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT
+        )
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        video_tags = []
+
+        async def consume():
+            async for item in gen:
+                if isinstance(item, rtc.VideoFrame):
+                    video_tags.append(item.data[0] if item.data else -1)
+
+        consumer = asyncio.create_task(consume())
+        try:
+            await asyncio.sleep(0.3)
+            await gen.push_pcm(_tone(1.0), RATE)
+            await gen.flush_segment()
+            await asyncio.sleep(0.8)
+            mark = len(video_tags)
+            gen.clear_buffer()
+            await asyncio.sleep(0.05)
+            await gen.push_audio(AudioSegmentEnd(interrupted=True))
+            await asyncio.sleep(2.5)
+        finally:
+            await gen.aclose()
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+        return video_tags[mark:]
+
+    after = asyncio.run(scenario())
+    first_closing = next(
+        (i for i, tag in enumerate(after) if 200 <= tag <= 204), None
+    )
+    assert first_closing is not None, (
+        f"no closing picture presented after double interrupt: {after}"
+    )
+    rest_before_closing = [tag for tag in after[:first_closing] if tag in (254, 255)]
+    assert not rest_before_closing, (
+        f"rest picture presented before closing pictures: {rest_before_closing} in {after}"
+    )

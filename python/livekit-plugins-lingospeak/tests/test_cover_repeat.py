@@ -88,21 +88,62 @@ def _positions(frames) -> list[int]:
     ]
 
 
-# Speech pictures of a 30-picture reply sent before the stop: before the
-# first one, start, middle, end.
-@pytest.mark.parametrize("stop_after", [0, 1, 12, 29])
-# Slow draws outlast a frame period, so paced cover repeats fill the wait.
-@pytest.mark.parametrize("draw_seconds", [0.0, 0.1])
-@pytest.mark.parametrize("closing", [0, 5])
-# Pictures sent between the two stops of a double interruption.
-@pytest.mark.parametrize("second_stop", [None, 0, 2])
-def test_sent_film_position_never_goes_back(
-    stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
-) -> None:
+class _YieldRecorder:
+    """Records every video frame the generator yields, with the
+    presented/yielded serials the generator had at that moment."""
+
+    def __init__(self, gen, records: list[str]) -> None:
+        self._gen = gen
+        self._records = records
+        self._iter = gen.__aiter__()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        item = await self._iter.__anext__()
+        if isinstance(item, rtc.VideoFrame):
+            tag = item.data[0] if item.data else -1
+            serial = getattr(item, "_lingospeak_serial", None)
+            queue_tags = ",".join(
+                str(frame.bgra[0] if frame.bgra else -1) for frame in list(self._gen._queue)[:4]
+            )
+            behind = self._gen._behind[1] if self._gen._behind else None
+            behind_tag = behind.bgra[0] if behind is not None and behind.bgra else -1
+            self._records.append(
+                f"{tag}/s{serial}/p{self._gen._last_presented_serial}"
+                f"/y{self._gen._last_yielded_serial}/e{self._gen._last_yielded_epoch}"
+                f"!{self._gen._epoch}/q[{queue_tags}]/b{behind_tag}"
+            )
+        elif isinstance(item, AudioSegmentEnd):
+            self._records.append(f"END({item.interrupted})")
+        return item
+
+    def __getattr__(self, name):
+        return getattr(self._gen, name)
+
+
+class _SlowPushSynchronizer(_CapturingSynchronizer):
+    """Pushes take 50 ms, so the runner lags the generator by design."""
+
+    async def push(self, frame, timestamp=None) -> None:
+        await asyncio.sleep(0.05)
+        await super().push(frame, timestamp)
+
+
+async def _cover_scenario(
+    stop_after: int,
+    draw_seconds: float,
+    closing: int,
+    second_stop: int | None,
+    sync: _CapturingSynchronizer,
+    yield_records: list[str] | None = None,
+) -> list[int]:
     async def scenario() -> None:
         engine = FilmEngine(draw_seconds=draw_seconds, closing=closing)
         gen = make_generator(engine, fps=100.0)
-        sync = _CapturingSynchronizer()
+        if yield_records is not None:
+            gen = _YieldRecorder(gen, yield_records)
         runner = _presented_runner(gen, sync)
         forward = asyncio.create_task(runner._forward_video())
         producers = []
@@ -116,6 +157,13 @@ def test_sent_film_position_never_goes_back(
         async def more_pictures(count: int) -> None:
             target = len(sent()) + count
             await _wait_until(lambda: len(sent()) >= target, progress=lambda: len(sent()))
+            # Snapshot presentation at each synchronization point, as
+            # the presentation-delay tests do: frames a clear drops
+            # from the pending queue were pushed but never presented,
+            # so the no-backwards property below is asserted on the
+            # presented sequence (what a viewer sees), where drain
+            # repeats correctly hold the last presented picture.
+            sync.capture_pending()
 
         async def reply() -> None:
             for frame in tone_frames(24000, 1.2):
@@ -148,21 +196,87 @@ def test_sent_film_position_never_goes_back(
                     await more_pictures(second_stop)
                     runner._on_clear_buffer()
                 await more_pictures(12)
+            sync.capture_pending()
         finally:
             for task in [forward, *producers]:
                 task.cancel()
             await asyncio.gather(forward, *producers, return_exceptions=True)
             await gen.aclose()
 
-        positions = sent()
-        back = [
-            (index, positions[index - 3 : index + 3])
-            for index in range(1, len(positions))
-            if positions[index] < positions[index - 1]
-        ]
-        assert not back, f"film went back at (sent index, positions around): {back}"
+        return _positions(sync.presented)
 
-    asyncio.run(scenario())
+    return await scenario()
+
+
+# Speech pictures of a 30-picture reply sent before the stop: before the
+# first one, start, middle, end.
+@pytest.mark.parametrize("stop_after", [0, 1, 12, 29])
+# Slow draws outlast a frame period, so paced cover repeats fill the wait.
+@pytest.mark.parametrize("draw_seconds", [0.0, 0.1])
+@pytest.mark.parametrize("closing", [0, 5])
+# Pictures sent between the two stops of a double interruption.
+@pytest.mark.parametrize("second_stop", [None, 0, 2])
+def test_sent_film_position_never_goes_back(
+    stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
+) -> None:
+    yield_records: list[str] = []
+    positions = asyncio.run(
+        _cover_scenario(
+            stop_after,
+            draw_seconds,
+            closing,
+            second_stop,
+            _CapturingSynchronizer(),
+            yield_records,
+        )
+    )
+    back = [
+        (index, positions[index - 3 : index + 3])
+        for index in range(1, len(positions))
+        if positions[index] < positions[index - 1]
+    ]
+
+    def _tag_of(record: str) -> int:
+        return int(record.split("/", 1)[0]) if record[0].isdigit() else -1
+
+    regressed_at = next(
+        (
+            i
+            for i in range(1, len(yield_records))
+            if 0 <= _tag_of(yield_records[i]) < _tag_of(yield_records[i - 1])
+        ),
+        None,
+    )
+    window = (
+        yield_records[max(0, regressed_at - 6) : regressed_at + 8]
+        if regressed_at is not None
+        else yield_records[-8:]
+    )
+    assert not back, (
+        f"film went back at (presented index, positions around): {back}; "
+        f"presented={positions}; yields around regression: {window}"
+    )
+
+
+@pytest.mark.parametrize("second_stop", [0, None])
+def test_sent_film_never_goes_back_with_slow_pushes(second_stop: int | None) -> None:
+    """Same scenario with a synchronizer whose pushes take 50 ms, so
+    the runner lags the generator the way a slow shared host does:
+    presented tracking trails yielded frames by several pictures for
+    sustained stretches, and no repeat or late picture may send the
+    presented film backwards from there."""
+    positions = asyncio.run(
+        _cover_scenario(29, 0.1, 5, second_stop, _SlowPushSynchronizer())
+    )
+    back = [
+        (index, positions[index - 3 : index + 3])
+        for index in range(1, len(positions))
+        if positions[index] < positions[index - 1]
+    ]
+    assert not back, (
+        f"film went back at (presented index, positions around): {back}; "
+        f"presented={positions}"
+    )
 
 
 def test_second_stop_drops_the_closing_pictures_it_supersedes() -> None:
