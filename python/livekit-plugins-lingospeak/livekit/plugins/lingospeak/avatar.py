@@ -2094,10 +2094,15 @@ class LingospeakVideoGenerator(
                 continue
             if not self._closing_drain_pending:
                 closing_pending_since = None
-            elif (
-                not self._fatal
-                and self._yield_segment() is None
+            elif not self._fatal and (
+                (seg := self._yield_segment()) is None
+                or (not seg.started and not seg.end_pending)
             ):
+                # No reply is presenting: the yield segment is absent or
+                # an implicit idle-only one (created by the pop path for
+                # idle attribution, never started). Gating on plain
+                # absence would let that implicit segment disable this
+                # hold for the whole idle period after a reply.
                 # An interrupt landed after the interrupted segment's
                 # end was already processed — its end yielded as a
                 # normal end before the clear marked it (the clear
@@ -2995,7 +3000,12 @@ class LingospeakVideoGenerator(
                 # A newer stop: its segment end goes first, as that end drops
                 # the video the runner holds. The loop head drains after it.
                 return
-            self._closing_drain_pending = False
+            # The pending flag stays set across poke batches: the drain
+            # keeps poking until a batch completes the closing set
+            # (its last picture ends the reply) or a bound below gives
+            # up. Stopping after the first batch let idle frames pumped
+            # meanwhile pop between this batch's closing pictures and
+            # the next batch's, presenting rest mid-descent.
             epoch = self._epoch
             held_rest: list = []
 
@@ -3036,6 +3046,7 @@ class LingospeakVideoGenerator(
                     if self._closed or time.monotonic() >= poke_deadline:
                         if held_rest:
                             self._queue_pumped(held_rest)
+                        self._closing_drain_pending = False
                         return
                     if epoch != self._epoch:
                         if _superseded():
@@ -3099,6 +3110,7 @@ class LingospeakVideoGenerator(
                                 self._closing_lease_stopped = True
                                 self.stats["lease_stops"] += 1
                                 poke.add_done_callback(_queue_late_poke)
+                                self._closing_drain_pending = False
                                 return
                         if self._debug_frames:
                             log.debug(
@@ -3108,6 +3120,7 @@ class LingospeakVideoGenerator(
                         yield repeat
                     if not poke.done() and self._last_yielded_frame is not None:
                         poke.add_done_callback(_queue_late_poke)
+                        self._closing_drain_pending = False
                         return
                     try:
                         batch = await poke
@@ -3115,6 +3128,7 @@ class LingospeakVideoGenerator(
                         self._note_engine_error(exc, "closing pump")
                         if held_rest:
                             self._queue_pumped(held_rest)
+                        self._closing_drain_pending = False
                         return
                     self._note_engine_success()
                     self._tag_received(batch)
@@ -3168,6 +3182,7 @@ class LingospeakVideoGenerator(
                     _hold_rest(batch)
                     if time.monotonic() >= poke_deadline:
                         self._queue_pumped(held_rest)
+                        self._closing_drain_pending = False
                         return
                     await self._pace()
                     if self._last_yielded_frame is None:
@@ -3182,6 +3197,7 @@ class LingospeakVideoGenerator(
                             self._closing_lease_stopped = True
                             self.stats["lease_stops"] += 1
                             self._queue_pumped(held_rest)
+                            self._closing_drain_pending = False
                             return
                     if self._debug_frames:
                         log.debug(
@@ -3223,6 +3239,7 @@ class LingospeakVideoGenerator(
                     if not ok:
                         self._closing_lease_stopped = True
                         self.stats["lease_stops"] += 1
+                        self._closing_drain_pending = False
                         return
                 if self._debug_frames:
                     log.debug(
@@ -3245,6 +3262,11 @@ class LingospeakVideoGenerator(
                 if not _superseded():
                     self._closing_drain_pending = False
                 continue
+            if closing and closing[-1].ends_reply:
+                # Batch complete: the closing set is fully presented,
+                # so the normal path (and its loop-top reorder) may
+                # resume with what queues behind it.
+                self._closing_drain_pending = False
             if held_rest or deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
                 # mark them idle so the normal yield path presents them
