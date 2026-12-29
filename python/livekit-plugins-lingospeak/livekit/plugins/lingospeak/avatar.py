@@ -2992,7 +2992,12 @@ class LingospeakVideoGenerator(
             # its poke is still in flight instead of aborting to rest
             # (dev barge captures, 2026-12-29).
             seg = self._yield_segment()
-            return seg is not None and seg.end_pending and seg.end_interrupted
+            return (
+                seg is not None
+                and seg.started
+                and seg.end_pending
+                and seg.end_interrupted
+            )
 
         while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
@@ -3284,6 +3289,13 @@ class LingospeakVideoGenerator(
                     frame.idle = True
                 self._queue_pumped(deferred + held_rest + remainder)
             if not closing:
+                # No closing pictures in this batch (a new reply's
+                # frames reached the drain first): the drain is done
+                # for this interrupt and the queued frames present via
+                # the normal path, so the pending flag clears here too —
+                # leaving it set would hold those queued speech frames
+                # at the loop top until the poke bound expires.
+                self._closing_drain_pending = False
                 return
 
     async def _pump_pending(
