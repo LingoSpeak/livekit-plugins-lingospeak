@@ -276,39 +276,29 @@ def test_interrupted_segment_end_flushes_held_speech_before_rest() -> None:
     assert sync.pending == sync.pushed
 
 
-def test_interrupted_segment_end_cuts_queued_audio_at_the_frontier(monkeypatch) -> None:
-    """At an interrupted end the sound already queued in the audio
-    source is cut at the handed-over frontier, so the voice stops
-    there instead of playing out its queue behind the closing
-    pictures; a normal end never cuts."""
-    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+def test_interrupted_end_drops_held_idle_frames_but_flushes_speech() -> None:
+    """At an interrupted end, held rest frames drop instead of flushing
+    ahead of the closing pictures; held speech pictures still flush in
+    order (they belong to sound already handed over)."""
 
-    class _FakeAudioSource:
-        def __init__(self):
-            self.clears = 0
+    async def main() -> None:
+        rests = [_video_frame(255), _video_frame(255)]
+        frames = [
+            AudioSegmentEnd(interrupted=True),
+            *rests,
+            AudioSegmentEnd(interrupted=False),
+        ]
+        runner, sync, _receiver = _make_runner(frames)
+        speech_first, speech_second = _video_frame(1), _video_frame(2)
+        idle_held = _video_frame(255)
+        setattr(idle_held, "_lingospeak_idle", True)
+        runner._held_video_frames.extend([speech_first, idle_held, speech_second])
 
-        def clear_queue(self):
-            self.clears += 1
+        await runner._forward_video()
 
-        def queued_duration(self):
-            return 0.1
+        assert sync.pushed == [speech_first, speech_second, *rests]
 
-    videos = [_video_frame() for _ in range(2)]
-    audios = [_audio_frame() for _ in range(2)]
-    frames = [
-        videos[0], audios[0],
-        videos[1], audios[1],
-        AudioSegmentEnd(interrupted=True),
-        videos[0], audios[0],
-        AudioSegmentEnd(interrupted=False),
-    ]
-    runner, _sync, _receiver = _make_runner(frames)
-    source = _FakeAudioSource()
-    runner._audio_source = source
-
-    asyncio.run(runner._forward_video())
-
-    assert source.clears == 1
+    asyncio.run(main())
 
 
 def test_clear_buffer_keeps_queues_and_held() -> None:
@@ -920,6 +910,124 @@ def test_forward_debug_counts_only_when_debug_enabled() -> None:
         "video_pushed": 2,
         "video_flushed": 1,
     }
+
+
+def test_interrupted_segment_end_cuts_queued_audio_at_the_frontier(monkeypatch) -> None:
+    """At an interrupted end the sound already queued in the audio
+    source is cut at the handed-over frontier, so the voice stops
+    there instead of playing out its queue behind the closing
+    pictures; a normal end never cuts."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    class _FakeAudioSource:
+        def __init__(self):
+            self.clears = 0
+            self.captured = []
+
+        def clear_queue(self):
+            self.clears += 1
+
+        def capture_frame(self, frame):
+            self.captured.append(frame)
+
+        def queued_duration(self):
+            return 0.08
+
+    # Loud constant audio so the fade tail is measurable sample-wise.
+    loud = rtc.AudioFrame(b"\x00\x40" * 1600, 16000, 1, 1600)
+    videos = [_video_frame() for _ in range(2)]
+    audios = [loud, loud]
+    frames = [
+        videos[0], audios[0],
+        videos[1], audios[1],
+        AudioSegmentEnd(interrupted=True),
+        videos[0], audios[0],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, _sync, _receiver = _make_runner(frames)
+    source = _FakeAudioSource()
+    runner._audio_source = source
+
+    asyncio.run(runner._forward_video())
+
+    assert source.clears == 1
+    # Soft end instead of a hard cut: a faded tail is captured after
+    # the clear, ramping down to (near) silence.
+    assert source.captured, "no faded tail captured"
+    tail = source.captured[-1]
+    import struct as _struct
+
+    samples = _struct.unpack("<%dh" % tail.samples_per_channel, bytes(tail.data))
+    assert abs(samples[0]) > 8000
+    assert abs(samples[-1]) < 200
+
+
+def test_normal_segment_end_never_cuts_queued_audio(monkeypatch) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    class _FakeAudioSource:
+        def __init__(self):
+            self.clears = 0
+
+        def clear_queue(self):
+            self.clears += 1
+
+        def queued_duration(self):
+            return 0.08
+
+    videos = [_video_frame() for _ in range(2)]
+    audios = [_audio_frame() for _ in range(2)]
+    frames = [
+        videos[0], audios[0],
+        videos[1], audios[1],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, _sync, _receiver = _make_runner(frames)
+    source = _FakeAudioSource()
+    runner._audio_source = source
+
+    asyncio.run(runner._forward_video())
+
+    assert source.clears == 0
+
+
+def test_answer_after_cut_plays_uncut(monkeypatch) -> None:
+    """An interruption followed at once by the next answer: the cut
+    happens once at the interrupted end and the next answer's sound
+    reaches the synchronizer complete (no word lost to the cut)."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    class _FakeAudioSource:
+        def __init__(self):
+            self.clears = 0
+            self.captured = []
+
+        def clear_queue(self):
+            self.clears += 1
+
+        def capture_frame(self, frame):
+            self.captured.append(frame)
+
+        def queued_duration(self):
+            return 0.08
+
+    videos = [_video_frame() for _ in range(3)]
+    audios = [_audio_frame() for _ in range(3)]
+    frames = [
+        videos[0], audios[0],
+        videos[1], audios[1],
+        AudioSegmentEnd(interrupted=True),
+        videos[2], audios[2],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, sync, _receiver = _make_runner(frames)
+    source = _FakeAudioSource()
+    runner._audio_source = source
+
+    asyncio.run(runner._forward_video())
+
+    assert source.clears == 1
+    assert audios[2] in sync.pushed
 
 
 def test_audio_hold_is_zero_ms_so_it_does_not_stack_with_runtime_compensation() -> None:

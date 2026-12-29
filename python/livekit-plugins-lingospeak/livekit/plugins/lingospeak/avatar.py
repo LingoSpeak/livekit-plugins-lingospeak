@@ -3698,6 +3698,11 @@ class LingospeakVideoGenerator(
 
     def _to_video_frame(self, frame) -> rtc.VideoFrame:
         video = rtc.VideoFrame(frame.width, frame.height, rtc.VideoBufferType.BGRA, frame.bgra)
+        if frame.idle:
+            # Tagging idle yields lets the runner drop held rest frames
+            # at an interrupted end instead of flushing them ahead of
+            # the closing pictures (see `_flush_held_video`).
+            setattr(video, "_lingospeak_idle", True)
         if not frame.idle and not frame.is_speech:
             # A rest-drawn reply frame: a closing tail frame past the
             # last audible chunk, or a closing frame. Tagging it lets the
@@ -3790,6 +3795,11 @@ class _CodecAvatarRunner(AvatarRunner):
         self._publish_task: asyncio.Task | None = None
         self._held_video_frames: deque = deque()
         self._held_audio = bytearray()
+        # Last ~100 ms of pushed (non-synthesized) audio samples, kept
+        # so an interrupt cut can end the sound with a short faded
+        # tail instead of a hard step (see `_cut_audio_queue`).
+        self._recent_audio: deque = deque()
+        self._recent_audio_samples = 0
         self._held_audio_rate = 0
         self._held_audio_channels = 0
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
@@ -3836,29 +3846,11 @@ class _CodecAvatarRunner(AvatarRunner):
                     # queues are not cleared out from under the sound
                     # still playing. Sound and pictures behind the cut
                     # were already dropped at the generator.
-                    await self._flush_held_video()
+                    await self._flush_held_video(drop_idle=True)
                     self._drop_held_audio()
-                    # Cut the sound at the same frontier: audio already
-                    # queued in the source stops here instead of playing
-                    # out behind the closing pictures. The measure
-                    # (log line) is signal-to-last-sound lag per cut.
-                    _src = getattr(self, "_audio_source", None)
-                    _clear = getattr(_src, "clear_queue", None)
-                    if callable(_clear):
-                        _queued = None
-                        _qd = getattr(_src, "queued_duration", None)
-                        if callable(_qd):
-                            try:
-                                _queued = _qd()
-                            except Exception:
-                                _queued = None
-                        _clear()
-                        log.info(
-                            "audiocut t=%.3f frontier=%.3f queued_before=%s",
-                            time.monotonic(),
-                            self._playback_position,
-                            _queued,
-                        )
+                    # Cut the sound at the same frontier (softly: a
+                    # faded tail replaces the hard step).
+                    self._cut_audio_queue()
                 else:
                     await self._flush_held_audio()
                     await self._flush_held_video()
@@ -3965,6 +3957,26 @@ class _CodecAvatarRunner(AvatarRunner):
         # silence inside merged chunks; the hold is zero in supported
         # configurations, where frames reach here as yielded.)
         synthesized = bool(getattr(frame, "_lingospeak_silence", False))
+        if not synthesized:
+            # Keep the last ~100 ms of real pushed samples for the
+            # faded tail at an interrupt cut (see `_cut_audio_queue`).
+            _ch = frame.num_channels or 1
+            _data = bytes(frame.data)
+            _n = len(_data) // (2 * _ch)
+            if _n > 0 and frame.sample_rate > 0:
+                ring = getattr(self, "_recent_audio", None)
+                if ring is None:
+                    ring = deque()
+                    self._recent_audio = ring
+                    self._recent_audio_samples = 0
+                ring.append((_data, frame.sample_rate, _ch, _n))
+                self._recent_audio_samples = (
+                    getattr(self, "_recent_audio_samples", 0) + _n
+                )
+                _keep = frame.sample_rate // 10
+                while self._recent_audio_samples > _keep and len(ring) > 1:
+                    _old = ring.popleft()
+                    self._recent_audio_samples -= _old[3]
         if not synthesized and self._playback_position == 0.0 and frame.duration > 0.0:
             notify_task = self._audio_recv.notify_playback_started()
             if asyncio.iscoroutine(notify_task):
@@ -4001,6 +4013,86 @@ class _CodecAvatarRunner(AvatarRunner):
         if frames and rate > 0:
             await self._push_audio_frame(rtc.AudioFrame(chunk, rate, channels, frames))
 
+    @staticmethod
+    def _queued_seconds(src) -> float | None:
+        """Queued playback seconds from the source, or None if unknown.
+
+        `queued_duration` is a property (float seconds) in the pinned
+        binding, not a method; tolerate either shape across versions.
+        """
+        qd = getattr(src, "queued_duration", None)
+        if qd is None:
+            return None
+        try:
+            value = qd() if callable(qd) else qd
+        except Exception:
+            return None
+        try:
+            return float(value.total_seconds())  # timedelta-shaped
+        except Exception:
+            pass
+        try:
+            return float(value)
+        except Exception:
+            return None
+
+    def _cut_audio_queue(self) -> None:
+        """Cuts queued sound at the handed-over frontier, softly.
+
+        Clearing the source queue alone ends the heard stream at a
+        hard sample step (mid-word amplitude to silence). Instead,
+        after clearing, capture a short faded tail from the ring of
+        recently pushed samples, aligned to the played position
+        (frontier minus what was queued): the last ~50 ms of sound
+        ramps to silence. Logs the cut measure for the proof.
+        """
+        src = getattr(self, "_audio_source", None)
+        clear = getattr(src, "clear_queue", None)
+        if not callable(clear):
+            return
+        queued = self._queued_seconds(src) or 0.0
+        clear()
+        tail_len = 0
+        try:
+            ring = getattr(self, "_recent_audio", None)
+            if ring:
+                _data, rate, channels, _n = ring[-1]
+                total = getattr(self, "_recent_audio_samples", 0)
+                start = total - int(queued * rate)
+                fade = min(int(rate * 0.05), total - max(0, start))
+                if fade > 0 and start >= 0:
+                    flat = array("h")
+                    for chunk_data, _r, _c, _cn in ring:
+                        flat.frombytes(chunk_data)
+                    seg = flat[start * channels : (start + fade) * channels]
+                    if len(seg) == fade * channels:
+                        import math
+
+                        for i in range(fade):
+                            gain = 0.5 * (
+                                1.0 + math.cos(math.pi * i / max(1, fade - 1))
+                            )
+                            for c in range(channels):
+                                idx = i * channels + c
+                                seg[idx] = int(seg[idx] * gain)
+                        capture = getattr(src, "capture_frame", None)
+                        if callable(capture):
+                            capture(
+                                rtc.AudioFrame(
+                                    seg.tobytes(), rate, channels, fade
+                                )
+                            )
+                            tail_len = fade
+        except Exception:
+            tail_len = 0
+        log.info(
+            "audiocut t=%.3f frontier=%.3f queued_before=%s tail_samples=%d",
+            time.monotonic(),
+            self._playback_position,
+            queued,
+            tail_len,
+        )
+
     def _drop_held_audio(self) -> None:
         """Drops held audio samples so stale speech never presents late."""
         buffer = getattr(self, "_held_audio", None)
@@ -4022,10 +4114,21 @@ class _CodecAvatarRunner(AvatarRunner):
         if callable(note):
             note(frame)
 
-    async def _flush_held_video(self) -> None:
-        """Pushes every held video frame to the synchronizer, in order."""
+    async def _flush_held_video(self, *, drop_idle: bool = False) -> None:
+        """Pushes every held video frame to the synchronizer, in order.
+
+        With `drop_idle`, held rest frames are dropped instead of
+        pushed: at an interrupted end the closing pictures supersede
+        rest, and a held idle frame flushed ahead of them would
+        present rest first — the mouth snapping shut before the
+        close. Held speech pictures still flush: they belong to sound
+        already handed over.
+        """
         while self._held_video_frames:
-            await self._push_video_frame(self._held_video_frames.popleft())
+            frame = self._held_video_frames.popleft()
+            if drop_idle and getattr(frame, "_lingospeak_idle", False):
+                continue
+            await self._push_video_frame(frame)
             self._debug_count("video_flushed")
 
     def _debug_count(self, key: str, delta: int = 1) -> None:
@@ -4068,13 +4171,7 @@ class _CodecAvatarRunner(AvatarRunner):
         # queues likewise stay: clearing them would cut the pictures
         # while their sound plays on.
         _src = getattr(self, "_audio_source", None)
-        _qd = getattr(_src, "queued_duration", None)
-        _queued = None
-        if callable(_qd):
-            try:
-                _queued = _qd()
-            except Exception:
-                _queued = None
+        _queued = self._queued_seconds(_src)
         log.info(
             "audiocut-signal t=%.3f frontier=%.3f queued=%s",
             time.monotonic(),
