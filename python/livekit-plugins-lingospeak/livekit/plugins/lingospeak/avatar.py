@@ -2830,21 +2830,24 @@ class LingospeakVideoGenerator(
         return version is not None and version >= min_version
 
     def _interrupt_serial(self) -> int | None:
-        """The presented serial an interrupt sends, or None when unanchored.
+        """The serial an interrupt sends, or None when unanchored.
 
-        Anchored helpers close from the last picture the runner actually
-        presented (its synchronizer push), or the last picture this
-        generator yielded when no runner has presented yet, instead of
-        the newest handed out, which presentation lags by the whole
-        queue depth; that lag is what turned a clear into a pose jump in
-        the diag52 captures. Older helpers get the legacy empty payload
-        and keep the preserved-tail behaviour.
+        Anchored helpers close from the cut point: the last speech
+        picture this generator yielded, whose sound was already handed
+        over. The runner flushes its held speech pictures at the
+        interrupted end, so by the time closing pictures present, the
+        viewer has seen exactly up to this serial and the closing
+        morph continues from it — sound and pictures end together.
+        Anchoring at the last presented instead let the flushed held
+        pictures step past the closing base and back. Older helpers
+        get the legacy empty payload and keep the preserved-tail
+        behaviour.
         """
         if not self._helper_anchored():
             return None
-        if self._last_presented_serial is not None:
-            return self._last_presented_serial
-        return self._last_yielded_serial
+        if self._last_yielded_serial is not None:
+            return self._last_yielded_serial
+        return self._last_presented_serial
 
     def _idle_serial(self) -> int | None:
         """The presented serial an idle draw sends, or None when unanchored.
@@ -3731,14 +3734,11 @@ class _CodecAvatarRunner(AvatarRunner):
         self._held_audio = bytearray()
         self._held_audio_rate = 0
         self._held_audio_channels = 0
-        self._cleared_tail_frames: deque = deque()
-        self._sync_clear_task = None
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
         self._debug_forward_counts: dict[str, int] = {
             "video_received": 0,
             "video_pushed": 0,
             "video_flushed": 0,
-            "video_dropped_held": 0,
         }
 
     async def _forward_video(self) -> None:
@@ -3748,12 +3748,12 @@ class _CodecAvatarRunner(AvatarRunner):
         frames wait in a small hold queue and are pushed to the
         synchronizer only once more than the delay count is buffered, so
         each frame is presented that many frame periods after the audio
-        it was paired with by the generator. A normally ended segment
-        flushes the held frames before the playback-finished
-        notification; an interrupted segment drops them and clears the
-        synchronizer queues, so no stale speech frame presents after the
-        interrupt and the next presented frame is the generator's next
-        idle rest frame. In customer playback (`publish_audio=False`)
+        it was paired with by the generator. Both segment ends flush
+        the held frames before the playback-finished notification: at
+        an interrupt they belong to sound already handed over, so they
+        present ahead of the closing pictures at the same cut point,
+        and the synchronizer queues are not cleared out from under
+        that sound. In customer playback (`publish_audio=False`)
         audio frames are counted for playback position but never pushed
         to the synchronizer, and the segment-end notify forwards
         `frame.interrupted` instead of the hard-coded `False`; held
@@ -3771,12 +3771,15 @@ class _CodecAvatarRunner(AvatarRunner):
         async for frame in self._video_gen:
             if isinstance(frame, AudioSegmentEnd):
                 if frame.interrupted:
-                    self._stash_cleared_tail_frames()
-                    await self._clear_synchronizer_queues()
-                    self._debug_count("video_dropped_held", len(self._held_video_frames))
-                    self._held_video_frames.clear()
+                    # One cut point: speech pictures already held were
+                    # drawn for sound already handed to the synchronizer,
+                    # so they present (flushed, in order) before the
+                    # closing pictures that follow; the synchronizer
+                    # queues are not cleared out from under the sound
+                    # still playing. Sound and pictures behind the cut
+                    # were already dropped at the generator.
+                    await self._flush_held_video()
                     self._drop_held_audio()
-                    await self._flush_cleared_tail_frames()
                 else:
                     await self._flush_held_audio()
                     await self._flush_held_video()
@@ -3800,12 +3803,6 @@ class _CodecAvatarRunner(AvatarRunner):
                         self._tasks.add(task)
                         task.add_done_callback(self._tasks.discard)
                 continue
-
-            if self._cleared_tail_frames_stash():
-                # A clear landed after the segment end was already
-                # processed: present the preserved closing tail before this
-                # frame, so rest does not cut in ahead of it.
-                await self._flush_cleared_tail_frames()
 
             if not self._video_publication:
                 await self._publish_track()
@@ -3952,65 +3949,6 @@ class _CodecAvatarRunner(AvatarRunner):
             await self._push_video_frame(self._held_video_frames.popleft())
             self._debug_count("video_flushed")
 
-    def _cleared_tail_frames_stash(self) -> deque:
-        stash = getattr(self, "_cleared_tail_frames", None)
-        if stash is None:
-            stash = deque()
-            self._cleared_tail_frames = stash
-        return stash
-
-    def _stash_cleared_tail_frames(self) -> None:
-        """Keeps yielded closing-tail frames that a clear is about to drop.
-
-        A flushed reply's rest-drawn tail frames are not stale speech:
-        they are the closing tail to the rest picture, already yielded by
-        the generator into this runner's hold queue or the
-        synchronizer's queue, so the generator-side preservation in
-        `_interrupt_local` cannot see them. Stale speech frames are
-        still dropped; only frames the generator tagged as closing tail
-        are kept, in presentation order (synchronizer queue first,
-        then the hold queue), to be pushed back after the clear.
-        """
-        # An anchored helper (0.2.18+) closes from the last yielded picture
-        # itself, so the preserved tail would only reintroduce the
-        # queue-lag jump it was kept to avoid; drop it with the rest.
-        anchored = getattr(self._video_gen, "_helper_anchored", None)
-        if callable(anchored) and anchored():
-            return
-        stash = self._cleared_tail_frames_stash()
-        seen = {id(frame) for frame in stash}
-        queue = getattr(self._av_sync, "_video_queue", None)
-        pending = getattr(queue, "_queue", None)
-        if pending is not None:
-            for item in list(pending):
-                frame = item[0] if isinstance(item, tuple) else item
-                if getattr(frame, "_lingospeak_closing_tail", False) and id(frame) not in seen:
-                    stash.append(frame)
-                    seen.add(id(frame))
-        for frame in list(self._held_video_frames):
-            if getattr(frame, "_lingospeak_closing_tail", False) and id(frame) not in seen:
-                stash.append(frame)
-                seen.add(id(frame))
-
-    async def _flush_cleared_tail_frames(self) -> None:
-        """Pushes the preserved closing tail to the synchronizer, in order.
-
-        Waits for a pending synchronizer clear first: that clear drains
-        the synchronizer queue, so pushing ahead of it would drop the
-        tail it is meant to present.
-        """
-        stash = self._cleared_tail_frames_stash()
-        if not stash:
-            return
-        clear_task = getattr(self, "_sync_clear_task", None)
-        if clear_task is not None and not clear_task.done():
-            await clear_task
-        frames = list(stash)
-        stash.clear()
-        for frame in frames:
-            await self._push_video_frame(frame)
-            self._debug_count("video_pushed")
-
     def _debug_count(self, key: str, delta: int = 1) -> None:
         """Counts forwarded frames for debug diagnostics; no-op when off."""
         if not self._debug_frames:
@@ -4021,24 +3959,11 @@ class _CodecAvatarRunner(AvatarRunner):
                 "video_received": 0,
                 "video_pushed": 0,
                 "video_flushed": 0,
-                "video_dropped_held": 0,
             }
         counts[key] = counts.get(key, 0) + delta
 
-    async def _clear_synchronizer_queues(self) -> None:
-        """Clears queued synchronizer frames so stale speech never presents after an interrupt.
-
-        The framework clear drops generator frames only; frames already
-        pushed to the synchronizer would otherwise present after the
-        clear. Clearing here makes the next presented frame the
-        generator's next idle rest frame.
-        """
-        clear_queue = getattr(self._av_sync, "clear_queue", None)
-        if clear_queue is not None:
-            await clear_queue()
-
     def _on_clear_buffer(self) -> None:
-        """Drops held video, clears synchronizer queues, then the framework step.
+        """Marks the generator interrupted inline; held pictures stay.
 
         The framework step is inlined here with the generator clear
         synchronous, instead of delegating to
@@ -4057,14 +3982,13 @@ class _CodecAvatarRunner(AvatarRunner):
         runs synchronously here except for awaiting coroutine results,
         which are tracked as tasks like elsewhere in this runner.
         """
-        self._stash_cleared_tail_frames()
-        self._debug_count("video_dropped_held", len(self._held_video_frames))
-        self._held_video_frames.clear()
+        # Held speech pictures are kept: they were drawn for sound
+        # already handed over, and the first signal must not throw
+        # them away ahead of that sound. They flush at the interrupted
+        # segment end, before the closing pictures. The synchronizer
+        # queues likewise stay: clearing them would cut the pictures
+        # while their sound plays on.
         self._drop_held_audio()
-        clear_task = asyncio.create_task(self._clear_synchronizer_queues())
-        self._sync_clear_task = clear_task
-        self._tasks.add(clear_task)
-        clear_task.add_done_callback(self._tasks.discard)
         audio_playing = self._audio_playing
         self._audio_playing = False
         try:
