@@ -89,11 +89,12 @@ def _positions(frames) -> list[int]:
 
 
 class _YieldRecorder:
-    """Records the tag of every video frame the generator yields."""
+    """Records every video frame the generator yields, with the
+    presented/yielded serials the generator had at that moment."""
 
-    def __init__(self, gen, tags: list[int]) -> None:
+    def __init__(self, gen, records: list[str]) -> None:
         self._gen = gen
-        self._tags = tags
+        self._records = records
         self._iter = gen.__aiter__()
 
     def __aiter__(self):
@@ -102,7 +103,15 @@ class _YieldRecorder:
     async def __anext__(self):
         item = await self._iter.__anext__()
         if isinstance(item, rtc.VideoFrame):
-            self._tags.append(item.data[0] if item.data else -1)
+            tag = item.data[0] if item.data else -1
+            serial = getattr(item, "_lingospeak_serial", None)
+            self._records.append(
+                f"{tag}/s{serial}/p{self._gen._last_presented_serial}"
+                f"/y{self._gen._last_yielded_serial}/e{self._gen._last_yielded_epoch}"
+                f"!{self._gen._epoch}"
+            )
+        elif isinstance(item, AudioSegmentEnd):
+            self._records.append(f"END({item.interrupted})")
         return item
 
     def __getattr__(self, name):
@@ -123,13 +132,13 @@ async def _cover_scenario(
     closing: int,
     second_stop: int | None,
     sync: _CapturingSynchronizer,
-    yield_tags: list[int] | None = None,
+    yield_records: list[str] | None = None,
 ) -> list[int]:
     async def scenario() -> None:
         engine = FilmEngine(draw_seconds=draw_seconds, closing=closing)
         gen = make_generator(engine, fps=100.0)
-        if yield_tags is not None:
-            gen = _YieldRecorder(gen, yield_tags)
+        if yield_records is not None:
+            gen = _YieldRecorder(gen, yield_records)
         runner = _presented_runner(gen, sync)
         forward = asyncio.create_task(runner._forward_video())
         producers = []
@@ -194,7 +203,7 @@ async def _cover_scenario(
 def test_sent_film_position_never_goes_back(
     stop_after: int, draw_seconds: float, closing: int, second_stop: int | None
 ) -> None:
-    yield_tags: list[int] = []
+    yield_records: list[str] = []
     positions = asyncio.run(
         _cover_scenario(
             stop_after,
@@ -202,7 +211,7 @@ def test_sent_film_position_never_goes_back(
             closing,
             second_stop,
             _CapturingSynchronizer(),
-            yield_tags,
+            yield_records,
         )
     )
     back = [
@@ -212,7 +221,7 @@ def test_sent_film_position_never_goes_back(
     ]
     assert not back, (
         f"film went back at (presented index, positions around): {back}; "
-        f"presented={positions}; yielded={yield_tags}"
+        f"presented={positions}; yields={yield_records}"
     )
 
 
