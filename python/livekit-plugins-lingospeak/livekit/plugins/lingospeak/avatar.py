@@ -338,6 +338,13 @@ _PLAYBACK_POSITION_TOLERANCE_S = 1e-6
 # that contract, whatever a misbehaving helper sends.
 CLOSING_DRAIN_MAX_FRAMES = 5
 CLOSING_DRAIN_MAX_SECONDS = 0.2
+# Upper bound on waiting for the closing pictures after an interrupt,
+# presenting the last yielded picture paced meanwhile: fifty frame
+# periods, the same span after which held sound gives up on a stuck
+# helper (HELD_SOUND_MAX_FRAMES). Past this bound the drain ends and
+# the frames it held back queue for the normal path, as before, so a
+# misbehaving helper still cannot delay the aftermath without limit.
+CLOSING_POKE_MAX_SECONDS = 2.0
 
 AUDIO_STREAM_TOPIC: str = "lk.audio_stream"
 AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE: str = "sample_rate"
@@ -2856,16 +2863,22 @@ class LingospeakVideoGenerator(
         here, paced like idle frames and with no audio (their silence
         is no segment audio), after the interrupted segment end (the
         runner clears its queues at that end, which would truncate a
-        closing yielded before it). The drain is bounded by
-        `CLOSING_DRAIN_MAX_FRAMES` frames and `CLOSING_DRAIN_MAX_SECONDS`
-        seconds, whichever comes first, so a misbehaving helper cannot
-        delay the aftermath; anything beyond the bound, and anything
-        else in a pumped batch (a reply fed during the drain), is
-        queued back for the normal yield path.
+        closing yielded before it). The drain presents at most
+        `CLOSING_DRAIN_MAX_FRAMES` closing frames within
+        `CLOSING_DRAIN_MAX_SECONDS` of the closing pictures landing.
+        Waiting for those pictures is bounded separately by
+        `CLOSING_POKE_MAX_SECONDS`: while it waits, the drain presents
+        the last yielded picture paced, and rest frames a poke hands
+        out before the closing pictures are held back, so a slow helper
+        can delay the closing pictures but never cut straight to rest.
+        Past that bound the drain ends and the held frames queue for
+        the normal yield path, as before; anything else in a pumped
+        batch (a reply fed during the drain) queues back too.
         """
         deadline = time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
+        poke_deadline = time.monotonic() + CLOSING_POKE_MAX_SECONDS
         yielded = 0
-        while self._closing_drain_pending and time.monotonic() < deadline:
+        while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
             if segment is not None and segment.end_pending and segment.end_interrupted:
                 # A newer stop: its segment end goes first, as that end drops
@@ -2873,6 +2886,17 @@ class LingospeakVideoGenerator(
                 return
             self._closing_drain_pending = False
             epoch = self._epoch
+            held_rest: list = []
+
+            def _hold_rest(frames_to_hold) -> None:
+                # Keep only the last idle-ahead number of held rest
+                # pictures: a helper answering every poke with rest
+                # frames must not flood the queue when the bound ends
+                # the drain. The held pictures are interchangeable rest
+                # pictures; the newest ones are the ones that queue.
+                held_rest.extend(frames_to_hold)
+                del held_rest[: -self._idle_frames_ahead]
+
             if self._closing_tail:
                 # Closing-tail frames pumped before the interrupt (see
                 # _interrupt_local): present them first, in order, ahead
@@ -2883,47 +2907,155 @@ class LingospeakVideoGenerator(
                 # Awaited inline, this poke would starve capture behind
                 # every executor item already queued ahead of it (the
                 # anchored interrupt, an in-flight top-up draw) plus its
-                # own pulls. Run it
-                # as a task and present the last yielded picture paced while
-                # it draws, bounded by the same drain deadline; a poke the
-                # deadline beats queues its frames when it lands (tagged,
-                # marked idle like deferred frames) so the closing tail is kept.
-                poke = asyncio.ensure_future(self._run_engine(self._engine.pump_frames))
-                self._closing_poke_task = poke
+                # own pulls. Run it as a task and present the last yielded
+                # picture paced while it draws, bounded by
+                # CLOSING_POKE_MAX_SECONDS rather than the presenting
+                # deadline: giving up at the presenting deadline queues
+                # the poke's frames when they land, behind whatever rest
+                # picture the normal path draws meanwhile, and the mouth
+                # cuts straight from the last speech picture to rest. A
+                # poke can also land with rest frames only, while the
+                # closing pictures are still being drawn inside the
+                # helper: those rest frames are held back and the drain
+                # pokes again, so rest is never presented before the
+                # closing pictures. Past the poke bound the held frames
+                # queue for the normal path and the drain ends, as before.
+                frames = None
+                while frames is None:
+                    if self._closed or time.monotonic() >= poke_deadline:
+                        if held_rest:
+                            self._queue_pumped(held_rest)
+                        return
+                    if epoch != self._epoch:
+                        frames = []
+                        break
+                    poke = asyncio.ensure_future(
+                        self._run_engine(self._engine.pump_frames)
+                    )
+                    self._closing_poke_task = poke
 
-                def _queue_late_poke(done, _epoch=epoch) -> None:
-                    if self._closing_poke_task is done:
-                        self._closing_poke_task = None
-                    if done.cancelled():
+                    def _queue_late_poke(
+                        done, _epoch=epoch, _held=tuple(held_rest)
+                    ) -> None:
+                        if self._closing_poke_task is done:
+                            self._closing_poke_task = None
+                        if done.cancelled():
+                            return
+                        try:
+                            late = done.result()
+                        except EngineError as exc:
+                            self._note_engine_error(exc, "closing pump")
+                            return
+                        self._note_engine_success()
+                        self._tag_received(late)
+                        if _epoch != self._epoch or self._closed:
+                            return
+                        for late_frame in late:
+                            if not late_frame.is_speech:
+                                late_frame.idle = True
+                        self._queue_pumped([*_held, *late])
+
+                    poke_landed = poke.done() or (
+                        self._last_yielded_frame is not None
+                        and await self._wait_poke_lands(poke)
+                    )
+                    while (
+                        not poke_landed
+                        and not poke.done()
+                        and self._last_yielded_frame is not None
+                    ):
+                        if (
+                            self._closed
+                            or epoch != self._epoch
+                            or time.monotonic() >= poke_deadline
+                        ):
+                            break
+                        await self._pace()
+                        self.stats["idle_frames"] += 1
+                        if self.metering is not None:
+                            ok = self.metering.record_frame(speech=False, idle=True)
+                            if not ok:
+                                self._closing_lease_stopped = True
+                                self.stats["lease_stops"] += 1
+                                poke.add_done_callback(_queue_late_poke)
+                                return
+                        if self._debug_frames:
+                            log.debug(
+                                "lingospeak frame yield t=%.3f kind=repeat-closing",
+                                time.monotonic(),
+                            )
+                        yield self._repeat_frame(self._repeat_source())
+                    if not poke.done() and self._last_yielded_frame is not None:
+                        poke.add_done_callback(_queue_late_poke)
                         return
                     try:
-                        late = done.result()
+                        batch = await poke
                     except EngineError as exc:
                         self._note_engine_error(exc, "closing pump")
+                        if held_rest:
+                            self._queue_pumped(held_rest)
                         return
                     self._note_engine_success()
-                    self._tag_received(late)
-                    if _epoch != self._epoch or self._closed:
-                        return
-                    for late_frame in late:
-                        if not late_frame.is_speech:
-                            late_frame.idle = True
-                    self._queue_pumped(late)
-
-                poke_landed = poke.done() or (
-                    self._last_yielded_frame is not None and await self._wait_poke_lands(poke)
-                )
-                while not poke_landed and not poke.done() and self._last_yielded_frame is not None:
-                    if self._closed or epoch != self._epoch or time.monotonic() >= deadline:
+                    self._tag_received(batch)
+                    if epoch != self._epoch:
+                        frames = []
                         break
+                    if not batch:
+                        # The helper handed out nothing: no closing
+                        # pictures are coming from it right now, so the
+                        # drain ends here as it did before rest frames
+                        # were held back. Any rest frames already held
+                        # queue below, ahead of the batch remainder.
+                        frames = []
+                        break
+                    first_closing = next(
+                        (
+                            index
+                            for index, frame in enumerate(batch)
+                            if not frame.is_speech and not frame.idle
+                        ),
+                        None,
+                    )
+                    first_speech = next(
+                        (index for index, frame in enumerate(batch) if frame.is_speech),
+                        None,
+                    )
+                    if first_closing is not None and (
+                        first_speech is None or first_closing < first_speech
+                    ):
+                        _hold_rest(batch[:first_closing])
+                        frames = batch[first_closing:]
+                        break
+                    if first_speech is not None:
+                        # A new reply's frames reached the drain before
+                        # any closing pictures: keep the previous
+                        # behaviour and queue the batch for the normal
+                        # yield path (behind the rest frames held back so
+                        # far, in handout order) instead of holding
+                        # speech back.
+                        _hold_rest(batch[:first_speech])
+                        frames = batch[first_speech:]
+                        break
+                    # Rest frames only: the closing pictures may still
+                    # be drawing inside the helper. Hold the rest frames
+                    # back and poke again, presenting the last yielded
+                    # picture paced meanwhile, one repeat per re-poke,
+                    # so capture keeps its cadence and the re-poke rate
+                    # stays at the frame rate.
+                    _hold_rest(batch)
+                    if time.monotonic() >= poke_deadline:
+                        self._queue_pumped(held_rest)
+                        return
                     await self._pace()
+                    if self._last_yielded_frame is None:
+                        continue
                     self.stats["idle_frames"] += 1
                     if self.metering is not None:
                         ok = self.metering.record_frame(speech=False, idle=True)
                         if not ok:
                             self._closing_lease_stopped = True
                             self.stats["lease_stops"] += 1
-                            poke.add_done_callback(_queue_late_poke)
+                            self._queue_pumped(held_rest)
                             return
                     if self._debug_frames:
                         log.debug(
@@ -2931,16 +3063,9 @@ class LingospeakVideoGenerator(
                             time.monotonic(),
                         )
                     yield self._repeat_frame(self._repeat_source())
-                if not poke.done() and self._last_yielded_frame is not None:
-                    poke.add_done_callback(_queue_late_poke)
-                    return
-                try:
-                    frames = await poke
-                except EngineError as exc:
-                    self._note_engine_error(exc, "closing pump")
-                    return
-                self._note_engine_success()
-                self._tag_received(frames)
+                deadline = max(
+                    deadline, time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
+                )
             if epoch != self._epoch:
                 continue
             closing = []
@@ -2988,14 +3113,17 @@ class LingospeakVideoGenerator(
                 # its own closing frames come from the engine next. The
                 # dropped frames keep their serials.
                 continue
-            if deferred or remainder:
+            if held_rest or deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
                 # mark them idle so the normal yield path presents them
                 # video-only, with no playback start and no heard count
-                # charged to whatever segment yields them next.
+                # charged to whatever segment yields them next. Rest
+                # frames held back while waiting for the closing pictures
+                # queue ahead of them, in the order the helper handed
+                # them out, so they still present after the closing.
                 for frame in deferred:
                     frame.idle = True
-                self._queue_pumped(deferred + remainder)
+                self._queue_pumped(held_rest + deferred + remainder)
             if not closing:
                 return
 
