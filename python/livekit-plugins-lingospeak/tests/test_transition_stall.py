@@ -229,11 +229,18 @@ def _assert_gap_is_cadence(gap, loop_delay, drawing_seconds):
 
 
 def test_first_speech_frames_do_not_stall_capture():
-    video_times, _, audio_count, marks = asyncio.run(_run_scenario())
+    delays = []
+    video_times, _, audio_count, marks = asyncio.run(_run_scenario(delays=delays))
     # From the first push to just after the first reply presents, yields must
-    # stay on the 25 fps cadence (a blocked poke would leave a ~0.7 s hole).
+    # stay on the 25 fps cadence (a blocked poke would leave a ~0.7 s hole). A
+    # yield gap fully explained by the loop's own delay in the same window
+    # (a stuttering runner stalls the recording consumer equally) is not a
+    # capture stall; a blocked poke leaves the loop free, so its gap shows
+    # past the loop delay.
     gap = _max_gap(video_times, marks["push1"], marks["push1"] + 3.0)
-    assert gap < 0.2, f"first-speech transition gap {gap:.3f}s"
+    _assert_gap_is_cadence(
+        gap, _max_loop_delay(delays, marks["push1"], marks["push1"] + 3.0), SLOW_DRAW
+    )
     assert audio_count > 0
 
 
