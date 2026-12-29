@@ -514,27 +514,43 @@ async def _wait_until(predicate, timeout: float = 5.0, progress=None) -> None:
     """Waits until `predicate` holds.
 
     Without `progress`, the whole wait must finish within `timeout`
-    wall seconds. With `progress` (a callable returning the measured
-    quantity the predicate is about), `timeout` bounds only the loop
-    turns without progress: each poll is one turn (a nominal 1 ms
-    sleep), so the allowance is `timeout` thousand turns, and each
-    change to the measured quantity resets it. Turns, not wall
-    seconds, because a loaded runner deschedules the whole process —
-    loop and engine-executor thread together — and wall time spent
-    descheduled is not evidence of a standstill: when the process
-    resumes, the next piece of progress may still be one draw away,
-    past a wall deadline that expired during the stall. No turns run
-    while the process is stalled, so the allowance survives it; a
-    loop that keeps turning with the measured quantity stopped still
-    exhausts the allowance and fails.
+    wall seconds. With `progress` (a callable returning a producer
+    liveness quantity: a count that changes whenever the producer
+    makes any forward motion, not only motion toward the predicate),
+    `timeout` bounds only the loop turns without progress: each poll
+    is one turn (a nominal 1 ms sleep), so the allowance is `timeout`
+    thousand turns, and each change to the measured quantity resets
+    it. Turns, not wall seconds, because a loaded runner deschedules
+    the whole process — loop and engine-executor thread together —
+    and wall time spent descheduled is not evidence of a standstill:
+    when the process resumes, the next piece of progress may still be
+    one draw away, past a wall deadline that expired during the
+    stall. No turns run while the process is stalled, so the
+    allowance survives it; a loop that keeps turning with the
+    measured quantity stopped still exhausts the allowance and fails.
+
+    Liveness must be the broad measure, not the predicate's own
+    quantity: healthy stretches where the producer sends only other
+    frames (an earlier reply's draws draining after a stop, closing
+    or rest frames between replies) freeze the narrow count for
+    wall durations that scale with machine speed — backlog length
+    times draw time, on a runner whose executor thread is slow to
+    be scheduled while the loop keeps polling — and the poll-rate
+    allowance burns out during the drain although the producer is
+    alive throughout. A total cap of fifty budgets bounds the other
+    side: progress that flows without the predicate ever arriving
+    still fails, just later than a standstill.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     last = progress() if progress is not None else None
     turns_without_progress = 0
+    total_turns = 0
     turn_budget = max(1, round(timeout * 1000))
     while not predicate():
         if progress is not None:
+            total_turns += 1
+            assert total_turns <= turn_budget * 50, "condition never became true"
             value = progress()
             if value != last:
                 last = value
@@ -600,6 +616,30 @@ def test_wait_until_with_progress_still_fails_on_a_standstill() -> None:
         with pytest.raises(AssertionError, match="condition never became true"):
             await _wait_until(lambda: value >= 10, timeout=0.05, progress=lambda: value)
         await task
+
+    asyncio.run(scenario())
+
+
+def test_wait_until_with_progress_fails_when_progress_never_reaches_the_predicate() -> None:
+    async def scenario() -> None:
+        value = 0
+
+        async def advance_forever() -> None:
+            nonlocal value
+            while True:
+                await asyncio.sleep(0.001)
+                value += 1
+
+        task = asyncio.create_task(advance_forever())
+        try:
+            # Liveness flows the whole time, so the no-progress
+            # allowance never exhausts; the total cap is what fails
+            # this wait (fifty budgets of fifty turns at timeout=0.05).
+            with pytest.raises(AssertionError, match="condition never became true"):
+                await _wait_until(lambda: value >= 10**9, timeout=0.05, progress=lambda: value)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(scenario())
 

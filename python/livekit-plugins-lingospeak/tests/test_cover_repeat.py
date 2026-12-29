@@ -128,8 +128,19 @@ def test_sent_film_position_never_goes_back(
             for _ in range(2):
                 before = speech_sent()
                 producers.append(asyncio.create_task(reply()))
+                # Liveness is every picture sent, not the speech count:
+                # between replies the producer spends stretches sending
+                # only closing or rest pictures (and draining draws
+                # queued before the stop), during which the speech
+                # count is frozen for durations that scale with draw
+                # backlog and runner speed. The predicate still waits
+                # for the speech frames; a standstill (nothing sent at
+                # all) still exhausts the turn allowance, and the
+                # helper's total cap bounds a speech stall with other
+                # frames flowing.
                 await _wait_until(
-                    lambda: speech_sent() >= before + stop_after, progress=speech_sent
+                    lambda: speech_sent() >= before + stop_after,
+                    progress=lambda: len(sent()),
                 )
                 producers[-1].cancel()
                 runner._on_clear_buffer()
