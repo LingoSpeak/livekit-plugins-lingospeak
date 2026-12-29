@@ -2931,7 +2931,12 @@ class LingospeakVideoGenerator(
             # its poke is still in flight instead of aborting to rest
             # (dev barge captures, 2026-12-29).
             seg = self._yield_segment()
-            return seg is not None and seg.end_pending and seg.end_interrupted
+            return (
+                seg is not None
+                and seg.started
+                and seg.end_pending
+                and seg.end_interrupted
+            )
 
         while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
@@ -3178,22 +3183,30 @@ class LingospeakVideoGenerator(
                 self._note_yielded(frame)
                 self._log_frame_yield("closing", frame)
                 yield self._to_video_frame(frame)
-            if epoch != self._epoch:
+            if epoch != self._epoch and _superseded():
                 # A newer stop supersedes this batch, as it does the queue:
                 # its own closing frames come from the engine next. The
                 # dropped frames keep their serials.
                 continue
+            if epoch != self._epoch:
+                # The same interruption signalled again while this batch
+                # was presenting: adopt the new epoch and queue the
+                # deferred closing frames below instead of dropping
+                # them (the drain is already consumed; no second batch
+                # follows).
+                epoch = self._epoch
             if held_rest or deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
                 # mark them idle so the normal yield path presents them
                 # video-only, with no playback start and no heard count
-                # charged to whatever segment yields them next. Rest
-                # frames held back while waiting for the closing pictures
-                # queue ahead of them, in the order the helper handed
-                # them out, so they still present after the closing.
+                # charged to whatever segment yields them next. They
+                # queue ahead of the rest frames held back while
+                # waiting for the closing pictures, so the closing run
+                # completes before rest presents; the batch remainder
+                # (a new reply fed during the drain) follows both.
                 for frame in deferred:
                     frame.idle = True
-                self._queue_pumped(held_rest + deferred + remainder)
+                self._queue_pumped(deferred + held_rest + remainder)
             if not closing:
                 return
 
