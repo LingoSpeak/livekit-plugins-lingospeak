@@ -2719,12 +2719,23 @@ class LingospeakVideoGenerator(
         an interrupt. The serial is what an anchored interrupt closes
         from; repeat frames carry none and leave it unchanged.
         """
+        serial = getattr(video_frame, "_lingospeak_serial", None)
+        if (
+            serial is not None
+            and self._last_presented_serial is not None
+            and serial < self._last_presented_serial
+        ):
+            # A late (behind) picture the runner pushes after newer
+            # frames must not regress presented tracking: repeats and
+            # the anchored interrupt both read it as the last picture
+            # the viewer saw, and a regressed value sends the film
+            # backwards from there. Presented tracking only advances.
+            return
         self._last_presented_frame = (
             video_frame.data,
             video_frame.width,
             video_frame.height,
         )
-        serial = getattr(video_frame, "_lingospeak_serial", None)
         if serial is not None:
             self._last_presented_serial = serial
 
