@@ -493,24 +493,37 @@ def _video_tags(frames) -> list[int]:
 async def _wait_until(predicate, timeout: float = 5.0, progress=None) -> None:
     """Waits until `predicate` holds.
 
-    Without `progress`, the whole wait must finish within `timeout`.
-    With `progress` (a callable returning the measured quantity the
-    predicate is about), `timeout` bounds only the time without
-    progress: each change to the measured quantity extends the
-    deadline by `timeout`, so a slow machine that keeps moving still
-    passes, while a standstill — the measured quantity stops changing
-    — fails once the extension runs out.
+    Without `progress`, the whole wait must finish within `timeout`
+    wall seconds. With `progress` (a callable returning the measured
+    quantity the predicate is about), `timeout` bounds only the loop
+    turns without progress: each poll is one turn (a nominal 1 ms
+    sleep), so the allowance is `timeout` thousand turns, and each
+    change to the measured quantity resets it. Turns, not wall
+    seconds, because a loaded runner deschedules the whole process —
+    loop and engine-executor thread together — and wall time spent
+    descheduled is not evidence of a standstill: when the process
+    resumes, the next piece of progress may still be one draw away,
+    past a wall deadline that expired during the stall. No turns run
+    while the process is stalled, so the allowance survives it; a
+    loop that keeps turning with the measured quantity stopped still
+    exhausts the allowance and fails.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     last = progress() if progress is not None else None
+    turns_without_progress = 0
+    turn_budget = max(1, round(timeout * 1000))
     while not predicate():
         if progress is not None:
             value = progress()
             if value != last:
                 last = value
-                deadline = loop.time() + timeout
-        assert loop.time() < deadline, "condition never became true"
+                turns_without_progress = 0
+            else:
+                turns_without_progress += 1
+                assert turns_without_progress <= turn_budget, "condition never became true"
+        else:
+            assert loop.time() < deadline, "condition never became true"
         await asyncio.sleep(0.001)
 
 
@@ -526,8 +539,29 @@ def test_wait_until_with_progress_outlasts_the_timeout_while_moving() -> None:
 
         task = asyncio.create_task(advance())
         # 0.2 s of progress in 0.02 s steps: past a 0.05 s fixed deadline,
-        # inside a 0.05 s no-progress window.
+        # inside a 50-turn no-progress allowance (about 20 polls per step).
         await _wait_until(lambda: value >= 10, timeout=0.05, progress=lambda: value)
+        await task
+
+    asyncio.run(scenario())
+
+
+def test_wait_until_with_progress_survives_a_loop_stall() -> None:
+    async def scenario() -> None:
+        value = 0
+
+        async def advance_after_stall() -> None:
+            nonlocal value
+            # Blocking sleep stands in for a runner that deschedules the
+            # whole process: wall time passes with no loop turns at all,
+            # and the progress lands only after the loop resumes.
+            time.sleep(0.2)
+            await asyncio.sleep(0.01)
+            value += 1
+
+        task = asyncio.create_task(advance_after_stall())
+        # Past the 0.05 s timeout in wall time, inside a few turns.
+        await _wait_until(lambda: value >= 1, timeout=0.05, progress=lambda: value)
         await task
 
     asyncio.run(scenario())
