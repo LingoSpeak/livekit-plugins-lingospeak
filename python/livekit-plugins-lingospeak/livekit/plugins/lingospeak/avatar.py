@@ -2100,9 +2100,7 @@ class LingospeakVideoGenerator(
                 # signal aborted an earlier drain. Present the
                 # closing pictures now, before any further queued or
                 # idle frame, so rest never cuts in ahead of them.
-                async for closing_frame in self._drain_closing_frames(
-                    repeat_last_yielded=True
-                ):
+                async for closing_frame in self._drain_closing_frames():
                     if self._tap is not None:
                         self._tap.video(closing_frame, idle=False, segment_seq=None)
                     yield closing_frame
@@ -2868,9 +2866,7 @@ class LingospeakVideoGenerator(
 
         self._topup_task = asyncio.ensure_future(_topup())
 
-    async def _drain_closing_frames(
-        self, *, repeat_last_yielded: bool = False
-    ) -> AsyncIterator[rtc.VideoFrame]:
+    async def _drain_closing_frames(self) -> AsyncIterator[rtc.VideoFrame]:
         """Yields the engine's post-interrupt closing frames as video-only frames.
 
         The helper answers an interrupt with closing frames: the model's
@@ -2900,15 +2896,17 @@ class LingospeakVideoGenerator(
         yielded = 0
 
         def _drain_repeat():
-            # Repeats while the poke draws hold the last picture. After
-            # a normal segment end (the caller that sets
-            # repeat_last_yielded), the runner has already flushed the
-            # held speech frames, so the last yielded picture is the
-            # last presented one; repeating the older last-presented
-            # picture there would send the film backwards. At the
-            # segment-end drain the runner drops held frames at the
-            # interrupted end, so the presented picture is correct.
-            if repeat_last_yielded and self._last_yielded_frame is not None:
+            # Repeats while the poke draws hold the last yielded
+            # picture, never the older last-presented one: the
+            # generator can be several frames ahead of the runner's
+            # presented tracking, and repeating the presented picture
+            # after those newer frames already yielded (and may
+            # already have been pushed) sends the film backwards.
+            # At the segment-end drain the runner drops held frames
+            # at the interrupted end, so repeating the last yielded
+            # picture presents that same newest frame as the hold
+            # through the closing wait, ahead of the closing frames.
+            if self._last_yielded_frame is not None:
                 return self._repeat_frame(self._last_yielded_frame)
             return self._repeat_frame(self._repeat_source())
 
