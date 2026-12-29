@@ -2878,6 +2878,20 @@ class LingospeakVideoGenerator(
         deadline = time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
         poke_deadline = time.monotonic() + CLOSING_POKE_MAX_SECONDS
         yielded = 0
+
+        def _superseded() -> bool:
+            # A newer segment reached its interrupted end: its end (and
+            # the drain after it) supersedes this batch, as before. An
+            # epoch bump with no such segment is the same interruption
+            # signalled twice -- the hosted path delivers both the
+            # clear_buffer RPC and the interrupted datastream segment
+            # end -- and the helper keeps the one close across the
+            # second stop, so this drain adopts the new epoch while
+            # its poke is still in flight instead of aborting to rest
+            # (dev barge captures, 2026-12-29).
+            seg = self._yield_segment()
+            return seg is not None and seg.end_pending and seg.end_interrupted
+
         while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
             if segment is not None and segment.end_pending and segment.end_interrupted:
@@ -2927,8 +2941,10 @@ class LingospeakVideoGenerator(
                             self._queue_pumped(held_rest)
                         return
                     if epoch != self._epoch:
-                        frames = []
-                        break
+                        if _superseded():
+                            frames = []
+                            break
+                        epoch = self._epoch
                     poke = asyncio.ensure_future(
                         self._run_engine(self._engine.pump_frames)
                     )
@@ -2948,7 +2964,9 @@ class LingospeakVideoGenerator(
                             return
                         self._note_engine_success()
                         self._tag_received(late)
-                        if _epoch != self._epoch or self._closed:
+                        if self._closed or (
+                            _epoch != self._epoch and _superseded()
+                        ):
                             return
                         for late_frame in late:
                             if not late_frame.is_speech:
@@ -2966,10 +2984,13 @@ class LingospeakVideoGenerator(
                     ):
                         if (
                             self._closed
-                            or epoch != self._epoch
                             or time.monotonic() >= poke_deadline
                         ):
                             break
+                        if epoch != self._epoch:
+                            if _superseded():
+                                break
+                            epoch = self._epoch
                         await self._pace()
                         self.stats["idle_frames"] += 1
                         if self.metering is not None:
@@ -2998,8 +3019,10 @@ class LingospeakVideoGenerator(
                     self._note_engine_success()
                     self._tag_received(batch)
                     if epoch != self._epoch:
-                        frames = []
-                        break
+                        if _superseded():
+                            frames = []
+                            break
+                        epoch = self._epoch
                     if not batch:
                         # The helper handed out nothing: no closing
                         # pictures are coming from it right now, so the
