@@ -763,3 +763,138 @@ def test_interrupt_closing_frames_do_not_stall_capture():
         if marks["interrupt"] <= t <= marks["interrupt"] + 2.0 and 200 <= tag <= 204
     }
     assert len(presented_closing) >= 3, presented_closing
+
+
+class RestFirstClosingEngine(SlowTransitionEngine):
+    """Helper shape where the first poke after an interrupt answers a
+    rest picture while the closing pictures are still being drawn
+    inside the helper; a later poke hands the closing pictures out."""
+
+    def __init__(self):
+        super().__init__()
+        self._rest_first = False
+
+    def interrupt(self, presented=None):
+        super().interrupt(presented)
+        self._rest_first = True
+
+    def pump_frames(self, presented=None):
+        if self._rest_first and self._closing:
+            self._rest_first = False
+            return [_frame(255, idle=True)]
+        return super().pump_frames(presented)
+
+
+def _rest_tags_before_first_closing(engine):
+    video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine))
+    after = [
+        (t, tag)
+        for t, tag in zip(video_times, video_tags)
+        if t >= marks["interrupt"] - 0.05
+    ]
+    first_closing = next(
+        (i for i, (_, tag) in enumerate(after) if 200 <= tag <= 204), None
+    )
+    assert first_closing is not None, "no closing picture presented after the interrupt"
+    return [tag for _, tag in after[:first_closing] if tag in (254, 255)]
+
+
+def test_closing_pictures_present_before_rest_after_interrupt():
+    # Property: after an interrupt, no rest picture (tags 254/255 here)
+    # is presented before the closing pictures. The first closing poke
+    # answers a rest picture while the close is still drawing inside
+    # the helper, so the drain must hold the rest picture back and poke
+    # again: presenting it first cuts straight from the last speech
+    # picture to rest and the mouth snaps shut.
+    rest_before = _rest_tags_before_first_closing(RestFirstClosingEngine())
+    assert not rest_before, f"rest picture presented before closing pictures: {rest_before}"
+
+
+def test_slow_closing_draw_presents_closing_before_rest():
+    # The same property when the first closing poke is simply slow
+    # (SlowTransitionEngine draws it over 2 * SLOW_DRAW): the drain
+    # presents the last yielded picture paced while the poke draws,
+    # instead of giving up waiting and letting the normal path present
+    # a rest picture while the closing pictures land late behind it.
+    rest_before = _rest_tags_before_first_closing(SlowTransitionEngine())
+    assert not rest_before, f"rest picture presented before closing pictures: {rest_before}"
+
+
+class NeverClosingEngine(SlowTransitionEngine):
+    """Helper shape that answers every poke after an interrupt with a
+    rest picture and never hands out closing pictures."""
+
+    def __init__(self):
+        super().__init__()
+        self._never_closing = False
+
+    def interrupt(self, presented=None):
+        super().interrupt(presented)
+        self._closing = []
+        self._never_closing = True
+
+    def pump_frames(self, presented=None):
+        if self._never_closing:
+            return [_frame(255, idle=True)]
+        return super().pump_frames(presented)
+
+
+def test_idle_only_closing_pokes_keep_pacing_and_a_bounded_queue():
+    # The drain waits for closing pictures that never come: every poke
+    # answers a rest picture. It must present paced repeats meanwhile
+    # (capture never starves), hold back only a bounded number of rest
+    # pictures (the queue never floods), and end at its poke bound with
+    # the rest pictures presenting only then.
+    async def scenario():
+        engine = NeverClosingEngine()
+        config = LingospeakAvatarConfig(avatar_package="unused", fps=25.0, width=WIDTH, height=HEIGHT)
+        gen = LingospeakVideoGenerator(config, engine=engine)
+        video_times = []
+        video_tags = []
+        marks = {}
+        queue_peak = 0
+        delays = []
+        probe_stop = asyncio.Event()
+        probe_task = asyncio.create_task(_record_loop_delays(delays, probe_stop))
+
+        async def consume():
+            nonlocal queue_peak
+            async for item in gen:
+                if isinstance(item, rtc.VideoFrame):
+                    video_times.append(time.monotonic())
+                    video_tags.append(item.data[0] if item.data else -1)
+                    if "interrupt" in marks:
+                        queue_peak = max(
+                            queue_peak, len(gen._queue) + len(gen._pending)
+                        )
+
+        async def produce():
+            await asyncio.sleep(0.3)
+            await gen.push_pcm(_tone(1.0), RATE)
+            await gen.flush_segment()
+            await asyncio.sleep(0.8)
+            marks["interrupt"] = time.monotonic()
+            gen.clear_buffer()
+            await asyncio.sleep(3.4)
+
+        consumer = asyncio.create_task(consume())
+        producer = asyncio.create_task(produce())
+        try:
+            await asyncio.wait_for(producer, timeout=20)
+        finally:
+            probe_stop.set()
+            await gen.aclose()
+            consumer.cancel()
+            await asyncio.gather(consumer, producer, return_exceptions=True)
+            await asyncio.gather(probe_task, return_exceptions=True)
+        return video_times, video_tags, marks, queue_peak, delays
+
+    video_times, video_tags, marks, queue_peak, delays = asyncio.run(scenario())
+    start = marks["interrupt"]
+    gap = _max_gap(video_times, start, start + 2.6)
+    _assert_gap_is_cadence(gap, _max_loop_delay(delays, start, start + 2.6), 2.0)
+    assert queue_peak <= 25, queue_peak
+    first_rest = min(
+        t for t, tag in zip(video_times, video_tags) if t >= start and tag == 255
+    )
+    assert first_rest >= start + 1.8, first_rest - start
