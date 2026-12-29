@@ -817,6 +817,29 @@ def test_closing_pictures_present_before_rest_after_interrupt():
     assert not rest_before, f"rest picture presented before closing pictures: {rest_before}"
 
 
+def test_all_closing_pictures_present_before_rest_after_interrupt():
+    # The engine hands closing pictures out one per poke (slow first
+    # poke). The drain must keep poking until the closing batch is
+    # complete (ends_reply) before the normal path resumes: stopping
+    # after the first batch lets idle frames pumped meanwhile pop
+    # between closing pictures (200, rest, 201...), which presents as
+    # the mouth snapping shut mid-descent.
+    video_times, video_tags, _, marks = asyncio.run(_run_scenario())
+    after = [
+        tag
+        for t, tag in zip(video_times, video_tags)
+        if t >= marks["interrupt"] - 0.05
+    ]
+    closings = [i for i, tag in enumerate(after) if 200 <= tag <= 204]
+    assert len(closings) >= 5, f"closing pictures missing after interrupt: {after}"
+    first_rest = next(
+        (i for i, tag in enumerate(after) if tag in (254, 255)), None
+    )
+    assert first_rest is None or first_rest > closings[-1], (
+        f"rest picture interleaved with closing pictures: {after}"
+    )
+
+
 def test_slow_closing_draw_presents_closing_before_rest():
     # The same property when the first closing poke is simply slow
     # (SlowTransitionEngine draws it over 2 * SLOW_DRAW): the drain

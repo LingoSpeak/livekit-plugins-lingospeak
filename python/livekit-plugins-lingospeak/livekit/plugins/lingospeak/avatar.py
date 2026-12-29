@@ -2094,10 +2094,15 @@ class LingospeakVideoGenerator(
                 continue
             if not self._closing_drain_pending:
                 closing_pending_since = None
-            elif (
-                not self._fatal
-                and self._yield_segment() is None
+            elif not self._fatal and (
+                (seg := self._yield_segment()) is None
+                or (not seg.started and not seg.end_pending)
             ):
+                # No reply is presenting: the yield segment is absent or
+                # an implicit idle-only one (created by the pop path for
+                # idle attribution, never started). Gating on plain
+                # absence would let that implicit segment disable this
+                # hold for the whole idle period after a reply.
                 # An interrupt landed after the interrupted segment's
                 # end was already processed — its end yielded as a
                 # normal end before the clear marked it (the clear
@@ -2830,21 +2835,24 @@ class LingospeakVideoGenerator(
         return version is not None and version >= min_version
 
     def _interrupt_serial(self) -> int | None:
-        """The presented serial an interrupt sends, or None when unanchored.
+        """The serial an interrupt sends, or None when unanchored.
 
-        Anchored helpers close from the last picture the runner actually
-        presented (its synchronizer push), or the last picture this
-        generator yielded when no runner has presented yet, instead of
-        the newest handed out, which presentation lags by the whole
-        queue depth; that lag is what turned a clear into a pose jump in
-        the diag52 captures. Older helpers get the legacy empty payload
-        and keep the preserved-tail behaviour.
+        Anchored helpers close from the cut point: the last speech
+        picture this generator yielded, whose sound was already handed
+        over. The runner flushes its held speech pictures at the
+        interrupted end, so by the time closing pictures present, the
+        viewer has seen exactly up to this serial and the closing
+        morph continues from it — sound and pictures end together.
+        Anchoring at the last presented instead let the flushed held
+        pictures step past the closing base and back. Older helpers
+        get the legacy empty payload and keep the preserved-tail
+        behaviour.
         """
         if not self._helper_anchored():
             return None
-        if self._last_presented_serial is not None:
-            return self._last_presented_serial
-        return self._last_yielded_serial
+        if self._last_yielded_serial is not None:
+            return self._last_yielded_serial
+        return self._last_presented_serial
 
     def _idle_serial(self) -> int | None:
         """The presented serial an idle draw sends, or None when unanchored.
@@ -2984,7 +2992,12 @@ class LingospeakVideoGenerator(
             # its poke is still in flight instead of aborting to rest
             # (dev barge captures, 2026-12-29).
             seg = self._yield_segment()
-            return seg is not None and seg.end_pending and seg.end_interrupted
+            return (
+                seg is not None
+                and seg.started
+                and seg.end_pending
+                and seg.end_interrupted
+            )
 
         while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
@@ -2992,7 +3005,12 @@ class LingospeakVideoGenerator(
                 # A newer stop: its segment end goes first, as that end drops
                 # the video the runner holds. The loop head drains after it.
                 return
-            self._closing_drain_pending = False
+            # The pending flag stays set across poke batches: the drain
+            # keeps poking until a batch completes the closing set
+            # (its last picture ends the reply) or a bound below gives
+            # up. Stopping after the first batch let idle frames pumped
+            # meanwhile pop between this batch's closing pictures and
+            # the next batch's, presenting rest mid-descent.
             epoch = self._epoch
             held_rest: list = []
 
@@ -3005,6 +3023,7 @@ class LingospeakVideoGenerator(
                 held_rest.extend(frames_to_hold)
                 del held_rest[: -self._idle_frames_ahead]
 
+            tail_batch = bool(self._closing_tail)
             if self._closing_tail:
                 # Closing-tail frames pumped before the interrupt (see
                 # _interrupt_local): present them first, in order, ahead
@@ -3033,6 +3052,7 @@ class LingospeakVideoGenerator(
                     if self._closed or time.monotonic() >= poke_deadline:
                         if held_rest:
                             self._queue_pumped(held_rest)
+                        self._closing_drain_pending = False
                         return
                     if epoch != self._epoch:
                         if _superseded():
@@ -3096,6 +3116,7 @@ class LingospeakVideoGenerator(
                                 self._closing_lease_stopped = True
                                 self.stats["lease_stops"] += 1
                                 poke.add_done_callback(_queue_late_poke)
+                                self._closing_drain_pending = False
                                 return
                         if self._debug_frames:
                             log.debug(
@@ -3105,6 +3126,7 @@ class LingospeakVideoGenerator(
                         yield repeat
                     if not poke.done() and self._last_yielded_frame is not None:
                         poke.add_done_callback(_queue_late_poke)
+                        self._closing_drain_pending = False
                         return
                     try:
                         batch = await poke
@@ -3112,6 +3134,7 @@ class LingospeakVideoGenerator(
                         self._note_engine_error(exc, "closing pump")
                         if held_rest:
                             self._queue_pumped(held_rest)
+                        self._closing_drain_pending = False
                         return
                     self._note_engine_success()
                     self._tag_received(batch)
@@ -3165,6 +3188,7 @@ class LingospeakVideoGenerator(
                     _hold_rest(batch)
                     if time.monotonic() >= poke_deadline:
                         self._queue_pumped(held_rest)
+                        self._closing_drain_pending = False
                         return
                     await self._pace()
                     if self._last_yielded_frame is None:
@@ -3179,6 +3203,7 @@ class LingospeakVideoGenerator(
                             self._closing_lease_stopped = True
                             self.stats["lease_stops"] += 1
                             self._queue_pumped(held_rest)
+                            self._closing_drain_pending = False
                             return
                     if self._debug_frames:
                         log.debug(
@@ -3220,6 +3245,7 @@ class LingospeakVideoGenerator(
                     if not ok:
                         self._closing_lease_stopped = True
                         self.stats["lease_stops"] += 1
+                        self._closing_drain_pending = False
                         return
                 if self._debug_frames:
                     log.debug(
@@ -3242,6 +3268,14 @@ class LingospeakVideoGenerator(
                 if not _superseded():
                     self._closing_drain_pending = False
                 continue
+            if closing and closing[-1].ends_reply and not tail_batch:
+                # Batch complete: the closing set is fully presented,
+                # so the normal path (and its loop-top reorder) may
+                # resume with what queues behind it. A pre-pumped
+                # closing-tail batch does not complete the set: its
+                # last picture ends the reply by construction, and the
+                # engine closing pictures still follow.
+                self._closing_drain_pending = False
             if held_rest or deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
                 # mark them idle so the normal yield path presents them
@@ -3255,6 +3289,13 @@ class LingospeakVideoGenerator(
                     frame.idle = True
                 self._queue_pumped(deferred + held_rest + remainder)
             if not closing:
+                # No closing pictures in this batch (a new reply's
+                # frames reached the drain first): the drain is done
+                # for this interrupt and the queued frames present via
+                # the normal path, so the pending flag clears here too —
+                # leaving it set would hold those queued speech frames
+                # at the loop top until the poke bound expires.
+                self._closing_drain_pending = False
                 return
 
     async def _pump_pending(
@@ -3450,14 +3491,34 @@ class LingospeakVideoGenerator(
             behind is None
             and self._last_presented_frame is not None
             and self._last_yielded_epoch != self._epoch
-            and self._last_presented_serial != self._last_yielded_serial
+            and self._last_presented_serial is not None
+            and self._last_yielded_serial is not None
+            and self._last_presented_serial < self._last_yielded_serial
+            and self._last_yielded_frame is not None
         ):
-            # The repeat would hold the last presented picture while
-            # newer yielded frames are still to present: sending it
-            # now goes backwards once those present. Yield nothing
-            # this slot (the caller moves on; the synchronizer holds
-            # the last presented frame meanwhile).
-            return False, None
+            if segment is not None:
+                # A reply is presenting: yield nothing this slot (the
+                # caller moves on; the synchronizer holds the last
+                # presented frame meanwhile). Holding the last yielded
+                # picture here would repeat its sound pairing out of
+                # step with the presenting segment.
+                return False, None
+            # No presenting segment: the repeat source would be the
+            # stale presented picture while newer yielded frames are
+            # still to present: sending it now goes backwards once
+            # those present, and yielding nothing leaves a presented
+            # gap for the whole wait. Hold the last yielded picture
+            # instead: forward, filled, and the next real frame
+            # continues from it. The closing pictures anchor at that
+            # same last yielded picture (the cut point), so the film
+            # continues forward into them.
+            repeat = self._repeat_frame(self._last_yielded_frame)
+            if pair_silence:
+                silence = self._silence_frame()
+                self.stats["audio_frames_yielded"] += 1
+                self.stats["audio_samples_yielded"] += silence.samples_per_channel
+                return False, (silence, repeat)
+            return False, repeat
         self.stats["idle_frames"] += 1
         if self.metering is not None:
             ok = self.metering.record_frame(speech=segment is not None, idle=segment is None)
@@ -3637,6 +3698,11 @@ class LingospeakVideoGenerator(
 
     def _to_video_frame(self, frame) -> rtc.VideoFrame:
         video = rtc.VideoFrame(frame.width, frame.height, rtc.VideoBufferType.BGRA, frame.bgra)
+        if frame.idle:
+            # Tagging idle yields lets the runner drop held rest frames
+            # at an interrupted end instead of flushing them ahead of
+            # the closing pictures (see `_flush_held_video`).
+            setattr(video, "_lingospeak_idle", True)
         if not frame.idle and not frame.is_speech:
             # A rest-drawn reply frame: a closing tail frame past the
             # last audible chunk, or a closing frame. Tagging it lets the
@@ -3729,16 +3795,18 @@ class _CodecAvatarRunner(AvatarRunner):
         self._publish_task: asyncio.Task | None = None
         self._held_video_frames: deque = deque()
         self._held_audio = bytearray()
+        # Last ~100 ms of pushed (non-synthesized) audio samples, kept
+        # so an interrupt cut can end the sound with a short faded
+        # tail instead of a hard step (see `_cut_audio_queue`).
+        self._recent_audio: deque = deque()
+        self._recent_audio_samples = 0
         self._held_audio_rate = 0
         self._held_audio_channels = 0
-        self._cleared_tail_frames: deque = deque()
-        self._sync_clear_task = None
         self._debug_frames = log.isEnabledFor(logging.DEBUG)
         self._debug_forward_counts: dict[str, int] = {
             "video_received": 0,
             "video_pushed": 0,
             "video_flushed": 0,
-            "video_dropped_held": 0,
         }
 
     async def _forward_video(self) -> None:
@@ -3748,12 +3816,12 @@ class _CodecAvatarRunner(AvatarRunner):
         frames wait in a small hold queue and are pushed to the
         synchronizer only once more than the delay count is buffered, so
         each frame is presented that many frame periods after the audio
-        it was paired with by the generator. A normally ended segment
-        flushes the held frames before the playback-finished
-        notification; an interrupted segment drops them and clears the
-        synchronizer queues, so no stale speech frame presents after the
-        interrupt and the next presented frame is the generator's next
-        idle rest frame. In customer playback (`publish_audio=False`)
+        it was paired with by the generator. Both segment ends flush
+        the held frames before the playback-finished notification: at
+        an interrupt they belong to sound already handed over, so they
+        present ahead of the closing pictures at the same cut point,
+        and the synchronizer queues are not cleared out from under
+        that sound. In customer playback (`publish_audio=False`)
         audio frames are counted for playback position but never pushed
         to the synchronizer, and the segment-end notify forwards
         `frame.interrupted` instead of the hard-coded `False`; held
@@ -3771,12 +3839,18 @@ class _CodecAvatarRunner(AvatarRunner):
         async for frame in self._video_gen:
             if isinstance(frame, AudioSegmentEnd):
                 if frame.interrupted:
-                    self._stash_cleared_tail_frames()
-                    await self._clear_synchronizer_queues()
-                    self._debug_count("video_dropped_held", len(self._held_video_frames))
-                    self._held_video_frames.clear()
+                    # One cut point: speech pictures already held were
+                    # drawn for sound already handed to the synchronizer,
+                    # so they present (flushed, in order) before the
+                    # closing pictures that follow; the synchronizer
+                    # queues are not cleared out from under the sound
+                    # still playing. Sound and pictures behind the cut
+                    # were already dropped at the generator.
+                    await self._flush_held_video(drop_idle=True)
                     self._drop_held_audio()
-                    await self._flush_cleared_tail_frames()
+                    # Cut the sound at the same frontier (softly: a
+                    # faded tail replaces the hard step).
+                    self._cut_audio_queue()
                 else:
                     await self._flush_held_audio()
                     await self._flush_held_video()
@@ -3800,12 +3874,6 @@ class _CodecAvatarRunner(AvatarRunner):
                         self._tasks.add(task)
                         task.add_done_callback(self._tasks.discard)
                 continue
-
-            if self._cleared_tail_frames_stash():
-                # A clear landed after the segment end was already
-                # processed: present the preserved closing tail before this
-                # frame, so rest does not cut in ahead of it.
-                await self._flush_cleared_tail_frames()
 
             if not self._video_publication:
                 await self._publish_track()
@@ -3889,6 +3957,26 @@ class _CodecAvatarRunner(AvatarRunner):
         # silence inside merged chunks; the hold is zero in supported
         # configurations, where frames reach here as yielded.)
         synthesized = bool(getattr(frame, "_lingospeak_silence", False))
+        if not synthesized:
+            # Keep the last ~100 ms of real pushed samples for the
+            # faded tail at an interrupt cut (see `_cut_audio_queue`).
+            _ch = frame.num_channels or 1
+            _data = bytes(frame.data)
+            _n = len(_data) // (2 * _ch)
+            if _n > 0 and frame.sample_rate > 0:
+                ring = getattr(self, "_recent_audio", None)
+                if ring is None:
+                    ring = deque()
+                    self._recent_audio = ring
+                    self._recent_audio_samples = 0
+                ring.append((_data, frame.sample_rate, _ch, _n))
+                self._recent_audio_samples = (
+                    getattr(self, "_recent_audio_samples", 0) + _n
+                )
+                _keep = frame.sample_rate // 10
+                while self._recent_audio_samples > _keep and len(ring) > 1:
+                    _old = ring.popleft()
+                    self._recent_audio_samples -= _old[3]
         if not synthesized and self._playback_position == 0.0 and frame.duration > 0.0:
             notify_task = self._audio_recv.notify_playback_started()
             if asyncio.iscoroutine(notify_task):
@@ -3925,6 +4013,86 @@ class _CodecAvatarRunner(AvatarRunner):
         if frames and rate > 0:
             await self._push_audio_frame(rtc.AudioFrame(chunk, rate, channels, frames))
 
+    @staticmethod
+    def _queued_seconds(src) -> float | None:
+        """Queued playback seconds from the source, or None if unknown.
+
+        `queued_duration` is a property (float seconds) in the pinned
+        binding, not a method; tolerate either shape across versions.
+        """
+        qd = getattr(src, "queued_duration", None)
+        if qd is None:
+            return None
+        try:
+            value: Any = qd() if callable(qd) else qd
+        except Exception:
+            return None
+        try:
+            return float(value.total_seconds())  # timedelta-shaped
+        except Exception:
+            pass
+        try:
+            return float(value)
+        except Exception:
+            return None
+
+    def _cut_audio_queue(self) -> None:
+        """Cuts queued sound at the handed-over frontier, softly.
+
+        Clearing the source queue alone ends the heard stream at a
+        hard sample step (mid-word amplitude to silence). Instead,
+        after clearing, capture a short faded tail from the ring of
+        recently pushed samples, aligned to the played position
+        (frontier minus what was queued): the last ~50 ms of sound
+        ramps to silence. Logs the cut measure for the proof.
+        """
+        src = getattr(self, "_audio_source", None)
+        clear = getattr(src, "clear_queue", None)
+        if not callable(clear):
+            return
+        queued = self._queued_seconds(src) or 0.0
+        clear()
+        tail_len = 0
+        try:
+            ring = getattr(self, "_recent_audio", None)
+            if ring:
+                _data, rate, channels, _n = ring[-1]
+                total = getattr(self, "_recent_audio_samples", 0)
+                start = total - int(queued * rate)
+                fade = min(int(rate * 0.05), total - max(0, start))
+                if fade > 0 and start >= 0:
+                    flat = array("h")
+                    for chunk_data, _r, _c, _cn in ring:
+                        flat.frombytes(chunk_data)
+                    seg = flat[start * channels : (start + fade) * channels]
+                    if len(seg) == fade * channels:
+                        import math
+
+                        for i in range(fade):
+                            gain = 0.5 * (
+                                1.0 + math.cos(math.pi * i / max(1, fade - 1))
+                            )
+                            for c in range(channels):
+                                idx = i * channels + c
+                                seg[idx] = int(seg[idx] * gain)
+                        capture = getattr(src, "capture_frame", None)
+                        if callable(capture):
+                            capture(
+                                rtc.AudioFrame(
+                                    seg.tobytes(), rate, channels, fade
+                                )
+                            )
+                            tail_len = fade
+        except Exception:
+            tail_len = 0
+        log.info(
+            "audiocut t=%.3f frontier=%.3f queued_before=%s tail_samples=%d",
+            time.monotonic(),
+            self._playback_position,
+            queued,
+            tail_len,
+        )
+
     def _drop_held_audio(self) -> None:
         """Drops held audio samples so stale speech never presents late."""
         buffer = getattr(self, "_held_audio", None)
@@ -3946,70 +4114,22 @@ class _CodecAvatarRunner(AvatarRunner):
         if callable(note):
             note(frame)
 
-    async def _flush_held_video(self) -> None:
-        """Pushes every held video frame to the synchronizer, in order."""
+    async def _flush_held_video(self, *, drop_idle: bool = False) -> None:
+        """Pushes every held video frame to the synchronizer, in order.
+
+        With `drop_idle`, held rest frames are dropped instead of
+        pushed: at an interrupted end the closing pictures supersede
+        rest, and a held idle frame flushed ahead of them would
+        present rest first — the mouth snapping shut before the
+        close. Held speech pictures still flush: they belong to sound
+        already handed over.
+        """
         while self._held_video_frames:
-            await self._push_video_frame(self._held_video_frames.popleft())
-            self._debug_count("video_flushed")
-
-    def _cleared_tail_frames_stash(self) -> deque:
-        stash = getattr(self, "_cleared_tail_frames", None)
-        if stash is None:
-            stash = deque()
-            self._cleared_tail_frames = stash
-        return stash
-
-    def _stash_cleared_tail_frames(self) -> None:
-        """Keeps yielded closing-tail frames that a clear is about to drop.
-
-        A flushed reply's rest-drawn tail frames are not stale speech:
-        they are the closing tail to the rest picture, already yielded by
-        the generator into this runner's hold queue or the
-        synchronizer's queue, so the generator-side preservation in
-        `_interrupt_local` cannot see them. Stale speech frames are
-        still dropped; only frames the generator tagged as closing tail
-        are kept, in presentation order (synchronizer queue first,
-        then the hold queue), to be pushed back after the clear.
-        """
-        # An anchored helper (0.2.18+) closes from the last yielded picture
-        # itself, so the preserved tail would only reintroduce the
-        # queue-lag jump it was kept to avoid; drop it with the rest.
-        anchored = getattr(self._video_gen, "_helper_anchored", None)
-        if callable(anchored) and anchored():
-            return
-        stash = self._cleared_tail_frames_stash()
-        seen = {id(frame) for frame in stash}
-        queue = getattr(self._av_sync, "_video_queue", None)
-        pending = getattr(queue, "_queue", None)
-        if pending is not None:
-            for item in list(pending):
-                frame = item[0] if isinstance(item, tuple) else item
-                if getattr(frame, "_lingospeak_closing_tail", False) and id(frame) not in seen:
-                    stash.append(frame)
-                    seen.add(id(frame))
-        for frame in list(self._held_video_frames):
-            if getattr(frame, "_lingospeak_closing_tail", False) and id(frame) not in seen:
-                stash.append(frame)
-                seen.add(id(frame))
-
-    async def _flush_cleared_tail_frames(self) -> None:
-        """Pushes the preserved closing tail to the synchronizer, in order.
-
-        Waits for a pending synchronizer clear first: that clear drains
-        the synchronizer queue, so pushing ahead of it would drop the
-        tail it is meant to present.
-        """
-        stash = self._cleared_tail_frames_stash()
-        if not stash:
-            return
-        clear_task = getattr(self, "_sync_clear_task", None)
-        if clear_task is not None and not clear_task.done():
-            await clear_task
-        frames = list(stash)
-        stash.clear()
-        for frame in frames:
+            frame = self._held_video_frames.popleft()
+            if drop_idle and getattr(frame, "_lingospeak_idle", False):
+                continue
             await self._push_video_frame(frame)
-            self._debug_count("video_pushed")
+            self._debug_count("video_flushed")
 
     def _debug_count(self, key: str, delta: int = 1) -> None:
         """Counts forwarded frames for debug diagnostics; no-op when off."""
@@ -4021,24 +4141,11 @@ class _CodecAvatarRunner(AvatarRunner):
                 "video_received": 0,
                 "video_pushed": 0,
                 "video_flushed": 0,
-                "video_dropped_held": 0,
             }
         counts[key] = counts.get(key, 0) + delta
 
-    async def _clear_synchronizer_queues(self) -> None:
-        """Clears queued synchronizer frames so stale speech never presents after an interrupt.
-
-        The framework clear drops generator frames only; frames already
-        pushed to the synchronizer would otherwise present after the
-        clear. Clearing here makes the next presented frame the
-        generator's next idle rest frame.
-        """
-        clear_queue = getattr(self._av_sync, "clear_queue", None)
-        if clear_queue is not None:
-            await clear_queue()
-
     def _on_clear_buffer(self) -> None:
-        """Drops held video, clears synchronizer queues, then the framework step.
+        """Marks the generator interrupted inline; held pictures stay.
 
         The framework step is inlined here with the generator clear
         synchronous, instead of delegating to
@@ -4057,14 +4164,21 @@ class _CodecAvatarRunner(AvatarRunner):
         runs synchronously here except for awaiting coroutine results,
         which are tracked as tasks like elsewhere in this runner.
         """
-        self._stash_cleared_tail_frames()
-        self._debug_count("video_dropped_held", len(self._held_video_frames))
-        self._held_video_frames.clear()
+        # Held speech pictures are kept: they were drawn for sound
+        # already handed over, and the first signal must not throw
+        # them away ahead of that sound. They flush at the interrupted
+        # segment end, before the closing pictures. The synchronizer
+        # queues likewise stay: clearing them would cut the pictures
+        # while their sound plays on.
+        _src = getattr(self, "_audio_source", None)
+        _queued = self._queued_seconds(_src)
+        log.info(
+            "audiocut-signal t=%.3f frontier=%.3f queued=%s",
+            time.monotonic(),
+            self._playback_position,
+            _queued,
+        )
         self._drop_held_audio()
-        clear_task = asyncio.create_task(self._clear_synchronizer_queues())
-        self._sync_clear_task = clear_task
-        self._tasks.add(clear_task)
-        clear_task.add_done_callback(self._tasks.discard)
         audio_playing = self._audio_playing
         self._audio_playing = False
         try:

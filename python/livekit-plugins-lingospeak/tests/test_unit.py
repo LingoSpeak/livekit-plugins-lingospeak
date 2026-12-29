@@ -2350,8 +2350,7 @@ def test_debug_instrumentation_survives_all_counter_paths(caplog) -> None:
     assert counts == {
         "video_received": 4,
         "video_pushed": 2,
-        "video_flushed": 1,
-        "video_dropped_held": 1,
+        "video_flushed": 2,
     }
     messages = [record.getMessage() for record in caplog.records]
     assert any("kind=speech" in message for message in messages)

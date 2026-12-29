@@ -2,8 +2,9 @@
 
 The runner override in `avatar.py` holds video frames back
 `PRESENTATION_VIDEO_DELAY_FRAMES` behind the audio they were paired
-with, flushes them at a normal segment end, and drops them at an
-interrupt or clear. These tests drive `_forward_video` with a fake
+with, and flushes them at both segment ends: at an interrupt they
+belong to sound already handed over, so they present ahead of the
+closing pictures at the one cut point. These tests drive `_forward_video` with a fake
 generator and a recording synchronizer; the runner is built without
 `__init__` so no LiveKit FFI room or sources are needed.
 """
@@ -169,7 +170,7 @@ def test_synthesized_silence_never_counts_toward_playback_position(monkeypatch) 
         assert receiver.finished_notifications == [(pytest.approx(0.2), False)]
 
 
-def test_interrupted_segment_end_drops_held_video(monkeypatch) -> None:
+def test_interrupted_segment_end_flushes_held_video(monkeypatch) -> None:
     monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     videos = [_video_frame() for _ in range(3)]
     audios = [_audio_frame() for _ in range(3)]
@@ -187,29 +188,36 @@ def test_interrupted_segment_end_drops_held_video(monkeypatch) -> None:
 
     asyncio.run(runner._forward_video())
 
-    # The still-held second video frame is dropped at the interrupt
-    # (the first already pushed); the next segment's frame is flushed
-    # at its normal end.
-    assert sync.pushed == [audios[0], videos[0], audios[1], audios[2], videos[2]]
+    # One cut point: the held second video frame belongs to audio
+    # already handed over, so it is flushed at the interrupted end
+    # (in order, before the next segment) and the synchronizer queues
+    # are not cleared out from under the audio still playing.
+    assert sync.pushed == [
+        audios[0], videos[0], audios[1], videos[1], audios[2], videos[2]
+    ]
+    assert ("clear", None) not in sync.events
 
 
-def test_clear_buffer_drops_held_video() -> None:
+def test_clear_buffer_keeps_held_video() -> None:
     async def main() -> None:
-        runner, _sync, _receiver = _make_runner([])
+        runner, sync, _receiver = _make_runner([])
         held = _video_frame()
         runner._held_video_frames.append(held)
         runner._on_clear_buffer()
-        assert runner._held_video_frames == deque()
+        # The first signal must not throw away a drawn picture whose
+        # sound was already handed over; it flushes at the segment end.
+        assert runner._held_video_frames == deque([held])
+        assert ("clear", None) not in sync.events
         for task in list(runner._tasks):
             await task
 
     asyncio.run(main())
 
 
-def test_stop_never_presents_the_held_picture(monkeypatch) -> None:
+def test_stop_presents_the_held_picture_before_closing(monkeypatch) -> None:
     """A stop lands as the clear and then the interrupted segment end while
-    one speech picture is held: that picture is never pushed, not at the
-    stop and not by the next normal segment end."""
+    one speech picture is held: the picture is flushed at the end, ahead
+    of the closing/rest frames, exactly once."""
     monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
     shown, held = _video_frame(1), _video_frame(2)
     rests = [_video_frame(255), _video_frame(255)]
@@ -234,11 +242,12 @@ def test_stop_never_presents_the_held_picture(monkeypatch) -> None:
 
     asyncio.run(main())
 
-    assert held not in sync.pushed
+    assert sync.pushed.count(held) == 1
+    assert sync.pushed.index(held) < sync.pushed.index(rests[0])
     assert sync.pushed[-2:] == rests
 
 
-def test_interrupted_segment_end_clears_synchronizer_so_rest_frame_presents_next() -> None:
+def test_interrupted_segment_end_flushes_held_speech_before_rest() -> None:
     speech_videos = [_video_frame(1), _video_frame(2), _video_frame(3)]
     audios = [_audio_frame() for _ in range(3)]
     # The generator yields idle rest frames after an interrupted end;
@@ -257,42 +266,70 @@ def test_interrupted_segment_end_clears_synchronizer_so_rest_frame_presents_next
 
     asyncio.run(runner._forward_video())
 
-    clear_at = [i for i, (kind, _frame) in enumerate(sync.events) if kind == "clear"]
-    assert len(clear_at) == 1
-    first_rest_push = next(
-        i for i, (kind, frame) in enumerate(sync.events) if kind == "push" and frame is rests[0]
-    )
-    assert clear_at[0] < first_rest_push
-    # Stale speech pushed before the interrupt never presents: only the
-    # rest frames pushed after the clear remain pending in the sync queue.
-    assert sync.pending == rests
+    # One cut point: no synchronizer clear; the held speech picture
+    # flushes at the interrupted end, ahead of the rest frames, and
+    # everything pushed stays queued for its sound.
+    assert ("clear", None) not in sync.events
+    assert sync.pushed == [
+        audios[0], speech_videos[0], audios[1], speech_videos[1], *rests
+    ]
+    assert sync.pending == sync.pushed
 
 
-def test_clear_buffer_clears_synchronizer_queues() -> None:
+def test_interrupted_end_drops_held_idle_frames_but_flushes_speech() -> None:
+    """At an interrupted end, held rest frames drop instead of flushing
+    ahead of the closing pictures; held speech pictures still flush in
+    order (they belong to sound already handed over)."""
+
     async def main() -> None:
-        runner, sync, _receiver = _make_runner([])
-        await sync.push(_video_frame(1))
-        await sync.push(_audio_frame())
-        runner._held_video_frames.append(_video_frame(2))
-        runner._on_clear_buffer()
-        assert runner._held_video_frames == deque()
-        for task in list(runner._tasks):
-            await task
-        assert sync.pending == []
-        assert ("clear", None) in sync.events
+        rests = [_video_frame(255), _video_frame(255)]
+        frames = [
+            AudioSegmentEnd(interrupted=True),
+            *rests,
+            AudioSegmentEnd(interrupted=False),
+        ]
+        runner, sync, _receiver = _make_runner(frames)
+        speech_first, speech_second = _video_frame(1), _video_frame(2)
+        idle_held = _video_frame(255)
+        setattr(idle_held, "_lingospeak_idle", True)
+        runner._held_video_frames.extend([speech_first, idle_held, speech_second])
+
+        await runner._forward_video()
+
+        assert sync.pushed == [speech_first, speech_second, *rests]
 
     asyncio.run(main())
 
 
-def test_clear_buffer_preserves_yielded_closing_tail_frames() -> None:
+def test_clear_buffer_keeps_queues_and_held() -> None:
+    async def main() -> None:
+        runner, sync, _receiver = _make_runner([])
+        pushed_video, pushed_audio = _video_frame(1), _audio_frame()
+        await sync.push(pushed_video)
+        await sync.push(pushed_audio)
+        held = _video_frame(2)
+        runner._held_video_frames.append(held)
+        runner._on_clear_buffer()
+        # The first signal throws nothing away: held pictures and the
+        # synchronizer queues (sound already handed over) stay put.
+        assert runner._held_video_frames == deque([held])
+        for task in list(runner._tasks):
+            await task
+        assert sync.pending == [pushed_video, pushed_audio]
+        assert ("clear", None) not in sync.events
+
+    asyncio.run(main())
+
+
+def test_clear_keeps_yielded_closing_tail_in_place() -> None:
     """A clear that lands while a flushed reply's closing tail sits in the
     runner queues must not cut speech straight to rest.
 
-    The generator already yielded the tail frames, so its queue-side
-    preservation cannot see them; the runner drops stale speech and
-    queue-clears the synchronizer, but the tagged tail frames pushed
-    to the synchronizer queue and held behind their audio present
-    after the interrupted segment end, in order, before rest.
+    Nothing is thrown away at the first signal and the synchronizer
+    queue is not cleared, so the tagged tail frames already queued
+    in the synchronizer stay queued there, and the held frames —
+    speech ahead of the tail, then the held tail — flush at the
+    interrupted segment end, in order, before rest.
     """
 
     async def main() -> None:
@@ -312,19 +349,20 @@ def test_clear_buffer_preserves_yielded_closing_tail_frames() -> None:
         runner._held_video_frames.append(stale_speech)
         runner._held_video_frames.append(tail_held)
         runner._on_clear_buffer()
-        assert runner._held_video_frames == deque()
+        assert runner._held_video_frames == deque([stale_speech, tail_held])
 
         await runner._forward_video()
 
-        assert stale_speech not in sync.pushed
-        assert sync.pushed == [tail_queued, tail_held, *rests]
+        assert sync.pushed == [stale_speech, tail_held, *rests]
+        assert queue.get_nowait()[0] is tail_queued
 
     asyncio.run(main())
 
 
 def test_clear_after_segment_end_preserves_yielded_closing_tail() -> None:
     """Same preservation when the segment end was already processed:
-    the stashed tail presents before the next frame, not after rest."""
+    the held tail stays held at the clear and presents before the
+    next frame, not after rest."""
 
     async def main() -> None:
         rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
@@ -333,7 +371,7 @@ def test_clear_after_segment_end_preserves_yielded_closing_tail() -> None:
         tail = _closing_tail_frame(207)
         runner._held_video_frames.append(tail)
         runner._on_clear_buffer()
-        assert runner._held_video_frames == deque()
+        assert runner._held_video_frames == deque([tail])
 
         await runner._forward_video()
 
@@ -342,11 +380,11 @@ def test_clear_after_segment_end_preserves_yielded_closing_tail() -> None:
     asyncio.run(main())
 
 
-def test_clear_with_anchored_helper_drops_the_closing_tail() -> None:
-    """With an anchored helper (0.2.18+) the runner does not stash the
-    yielded closing tail around a clear: the engine closing frames anchor
-    at the last yielded picture, and presenting the kept tail instead
-    would reintroduce the queue-lag pose jump (diag52)."""
+def test_clear_with_anchored_helper_keeps_held_tail_for_flush() -> None:
+    """With an anchored helper the held closing tail is kept like any
+    held speech picture and flushes at the interrupted end, ahead of
+    the closing pictures anchored at the last yielded (cut) picture;
+    the tail already queued in the synchronizer is never re-pushed."""
 
     async def main() -> None:
         rests = [_video_frame(255), _video_frame(255), _video_frame(255)]
@@ -371,13 +409,12 @@ def test_clear_with_anchored_helper_drops_the_closing_tail() -> None:
         runner._held_video_frames.append(stale_speech)
         runner._held_video_frames.append(tail_held)
         runner._on_clear_buffer()
-        assert runner._held_video_frames == deque()
+        assert runner._held_video_frames == deque([stale_speech, tail_held])
 
         await runner._forward_video()
 
         assert tail_queued not in sync.pushed
-        assert tail_held not in sync.pushed
-        assert sync.pushed == [*rests]
+        assert sync.pushed == [stale_speech, tail_held, *rests]
 
     asyncio.run(main())
 
@@ -501,7 +538,6 @@ def _presented_runner(gen, sync: _CapturingSynchronizer):
         "video_received": 0,
         "video_pushed": 0,
         "video_flushed": 0,
-        "video_dropped_held": 0,
     }
     return runner
 
@@ -715,14 +751,14 @@ def test_presented_closing_completes_before_rest_after_interrupt() -> None:
     asyncio.run(scenario())
 
 
-def test_runner_clear_names_last_pushed_serial_not_last_yielded() -> None:
-    """A runner clear names the last serial pushed to the synchronizer.
+def test_runner_clear_names_last_yielded_serial_at_the_cut() -> None:
+    """A runner clear names the last yielded serial (the cut point).
 
     The generator has already yielded frames the runner still holds (and
     one more is blocked inside its synchronizer push) when the clear
-    lands: the held and blocked frames are dropped unseen, so the
-    anchored interrupt must close from the last pushed picture — what
-    the viewer last saw — not the last yielded one.
+    lands: their sound was already handed over, so the held frames
+    flush at the interrupted end and the anchored interrupt closes
+    from the last yielded picture — ahead of the last pushed one.
     """
 
     async def scenario() -> None:
@@ -746,12 +782,13 @@ def test_runner_clear_names_last_pushed_serial_not_last_yielded() -> None:
                 if isinstance(frame, rtc.VideoFrame)
             ]
             runner._on_clear_buffer()
+            yielded_at_clear = gen._last_yielded_serial
             await _wait_for_engine_interrupt(fake)
             sync.release_push_gate()
             assert pushed_serials[-1] is not None, "pushed frames carry serials"
-            assert fake.interrupt_presented[-1] == pushed_serials[-1]
-            assert gen._last_yielded_serial is not None
-            assert fake.interrupt_presented[-1] < gen._last_yielded_serial
+            assert yielded_at_clear is not None
+            assert fake.interrupt_presented[-1] == yielded_at_clear
+            assert fake.interrupt_presented[-1] > pushed_serials[-1]
         finally:
             sync.release_push_gate()
             forward.cancel()
@@ -795,9 +832,9 @@ def test_runner_clear_marks_the_segment_interrupted_synchronously() -> None:
     asyncio.run(scenario())
 
 
-def test_presented_serial_wins_over_last_yielded_when_runner_noted_it() -> None:
-    """`note_presented_frame` (the runner push note) is what an anchored
-    interrupt and idle draw name, ahead of the last yielded serial."""
+def test_yielded_serial_wins_for_interrupt_presented_for_idle() -> None:
+    """An anchored interrupt names the cut point (last yielded serial);
+    an idle draw still names the last presented serial."""
 
     async def scenario() -> None:
         fake = FakeEngine()
@@ -808,7 +845,7 @@ def test_presented_serial_wins_over_last_yielded_when_runner_noted_it() -> None:
             presented = rtc.VideoFrame(2, 2, rtc.VideoBufferType.BGRA, bytes(16))
             presented._lingospeak_serial = 37
             gen.note_presented_frame(presented)
-            assert gen._interrupt_serial() == 37
+            assert gen._interrupt_serial() == 41
             assert gen._idle_serial() == 37
             assert gen._last_presented_frame is not None
             assert bytes(gen._last_presented_frame[0]) == bytes(16)
@@ -872,8 +909,125 @@ def test_forward_debug_counts_only_when_debug_enabled() -> None:
         "video_received": 3,
         "video_pushed": 2,
         "video_flushed": 1,
-        "video_dropped_held": 0,
     }
+
+
+def test_interrupted_segment_end_cuts_queued_audio_at_the_frontier(monkeypatch) -> None:
+    """At an interrupted end the sound already queued in the audio
+    source is cut at the handed-over frontier, so the voice stops
+    there instead of playing out its queue behind the closing
+    pictures; a normal end never cuts."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    class _FakeAudioSource:
+        def __init__(self):
+            self.clears = 0
+            self.captured = []
+
+        def clear_queue(self):
+            self.clears += 1
+
+        def capture_frame(self, frame):
+            self.captured.append(frame)
+
+        def queued_duration(self):
+            return 0.08
+
+    # Loud constant audio so the fade tail is measurable sample-wise.
+    loud = rtc.AudioFrame(b"\x00\x40" * 1600, 16000, 1, 1600)
+    videos = [_video_frame() for _ in range(2)]
+    audios = [loud, loud]
+    frames = [
+        videos[0], audios[0],
+        videos[1], audios[1],
+        AudioSegmentEnd(interrupted=True),
+        videos[0], audios[0],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, _sync, _receiver = _make_runner(frames)
+    source = _FakeAudioSource()
+    runner._audio_source = source
+
+    asyncio.run(runner._forward_video())
+
+    assert source.clears == 1
+    # Soft end instead of a hard cut: a faded tail is captured after
+    # the clear, ramping down to (near) silence.
+    assert source.captured, "no faded tail captured"
+    tail = source.captured[-1]
+    import struct as _struct
+
+    samples = _struct.unpack("<%dh" % tail.samples_per_channel, bytes(tail.data))
+    assert abs(samples[0]) > 8000
+    assert abs(samples[-1]) < 200
+
+
+def test_normal_segment_end_never_cuts_queued_audio(monkeypatch) -> None:
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    class _FakeAudioSource:
+        def __init__(self):
+            self.clears = 0
+
+        def clear_queue(self):
+            self.clears += 1
+
+        def queued_duration(self):
+            return 0.08
+
+    videos = [_video_frame() for _ in range(2)]
+    audios = [_audio_frame() for _ in range(2)]
+    frames = [
+        videos[0], audios[0],
+        videos[1], audios[1],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, _sync, _receiver = _make_runner(frames)
+    source = _FakeAudioSource()
+    runner._audio_source = source
+
+    asyncio.run(runner._forward_video())
+
+    assert source.clears == 0
+
+
+def test_answer_after_cut_plays_uncut(monkeypatch) -> None:
+    """An interruption followed at once by the next answer: the cut
+    happens once at the interrupted end and the next answer's sound
+    reaches the synchronizer complete (no word lost to the cut)."""
+    monkeypatch.setattr(avatar_module, "PRESENTATION_AUDIO_HOLD_MS", 0)
+
+    class _FakeAudioSource:
+        def __init__(self):
+            self.clears = 0
+            self.captured = []
+
+        def clear_queue(self):
+            self.clears += 1
+
+        def capture_frame(self, frame):
+            self.captured.append(frame)
+
+        def queued_duration(self):
+            return 0.08
+
+    videos = [_video_frame() for _ in range(3)]
+    audios = [_audio_frame() for _ in range(3)]
+    frames = [
+        videos[0], audios[0],
+        videos[1], audios[1],
+        AudioSegmentEnd(interrupted=True),
+        videos[2], audios[2],
+        AudioSegmentEnd(interrupted=False),
+    ]
+    runner, sync, _receiver = _make_runner(frames)
+    source = _FakeAudioSource()
+    runner._audio_source = source
+
+    asyncio.run(runner._forward_video())
+
+    assert source.clears == 1
+    assert audios[2] in sync.pushed
 
 
 def test_audio_hold_is_zero_ms_so_it_does_not_stack_with_runtime_compensation() -> None:
@@ -1214,7 +1368,9 @@ def test_film_goes_forward_one_picture_at_a_time_after_a_stop(
     poke_delay, second_stop_after
 ) -> None:
     """A stop landing in any pace wait never sends a picture ahead of the
-    closing: the film repeats or advances by one, never skips or goes back."""
+    closing: the film never goes back. Places dropped with the
+    generator queue at the cut (their sound was never handed over
+    either) may skip by the queue depth, so steps are >= 0, not <= 1."""
 
     async def scenario(stop_at: int) -> list[int]:
         fake = _FilmEngine(poke_delay)
@@ -1254,7 +1410,7 @@ def test_film_goes_forward_one_picture_at_a_time_after_a_stop(
     for stop_at in range(3, 23):
         film = asyncio.run(scenario(stop_at))
         steps = [b - a for a, b in zip(film, film[1:])]
-        assert set(steps) <= {0, 1}, f"stop in pace wait {stop_at}: {film}"
+        assert all(step >= 0 for step in steps), f"stop in pace wait {stop_at}: {film}"
 
 
 def test_film_goes_on_until_a_late_first_speech_picture() -> None:
