@@ -219,6 +219,45 @@ _REPORTER_NOT_CONFIGURED = (
     "variables. Refusing to discard usage reports."
 )
 
+# What to check for each hosted metering stop reason. The fallback entry
+# covers any reason without its own line.
+_METERING_STOP_CHECKS = {
+    "expired": (
+        "check the hosted lease expiry (and this machine's clock), "
+        "then claim a fresh lease"
+    ),
+    "revoked": "check why the billing service revoked this lease before claiming another",
+    "stale_fence": (
+        "check that exactly one worker runs this lease; "
+        "a newer worker has taken it over"
+    ),
+    "terminal": "check this lease's state with the billing service, then claim a new lease",
+    "insufficient_balance": (
+        "check the billing account balance for this lease and top it up, "
+        "then claim a new lease"
+    ),
+    "forbidden": (
+        "check that LINGOSPEAK_SERVICE_TOKEN may report for this lease "
+        "with the billing service at LINGOSPEAK_BILLING_SERVICE_URL"
+    ),
+    "unauthenticated": (
+        "check that LINGOSPEAK_SERVICE_TOKEN is set and valid for the "
+        "billing service at LINGOSPEAK_BILLING_SERVICE_URL"
+    ),
+    "no_lease": (
+        "check that a hosted lease was provided (the hosted_lease config "
+        "value or LINGOSPEAK_HOSTED_LEASE_JSON)"
+    ),
+    "caller_disconnected_timeout": (
+        "check the caller connection; the caller stayed disconnected "
+        "past the grace period"
+    ),
+    "stopped": (
+        "check the billing service for this lease and that "
+        "LINGOSPEAK_BILLING_SERVICE_URL and LINGOSPEAK_SERVICE_TOKEN are set"
+    ),
+}
+
 FRAME_SECONDS = 0.04
 # Video frames are held back this many frames behind their paired audio in
 # the runner. Presented-output measurement showed the mouth sitting
@@ -837,7 +876,16 @@ class LingospeakAvatarConfig:
             reason = getattr(candidate, "stop_reason", candidate)
             reason = getattr(reason, "value", reason)
             lease_id = getattr(lease, "lease_id", None) if lease is not None else None
-            log.warning("hosted metering stopped: reason=%s lease_id=%s", reason, lease_id)
+            # The guard fires this once per session (see LeaseGuard.stop
+            # and check), so this stays one error per call, never a loop:
+            # metering has stopped and the avatar session ends with it.
+            log.error(
+                "hosted metering stopped: reason=%s lease_id=%s; "
+                "the avatar session ends here. Check: %s",
+                reason,
+                lease_id,
+                _METERING_STOP_CHECKS.get(str(reason), _METERING_STOP_CHECKS["stopped"]),
+            )
 
         guard = LeaseGuard(lease, enabled=True)
         return MeteringSession(

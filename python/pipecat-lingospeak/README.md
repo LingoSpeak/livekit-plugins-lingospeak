@@ -11,9 +11,10 @@ This package is the Pipecat counterpart of
 [`livekit-plugins-lingospeak`](../livekit-plugins-lingospeak). Both render
 through the same companion renderer program, installed separately for your
 platform and pointed to by config, the `LINGOSPEAK_HELPER_BIN` environment
-variable, or `PATH`. The packages never download or embed it. It carries the
-same version as the LiveKit plugin it builds on, and the two are tested
-against each other. This integration is built and maintained by LingoSpeak.
+variable, or `PATH`. The packages never download or embed it. It is
+published together with the LiveKit plugin under one version, so install
+the two Python packages at matching versions. This integration is built
+and maintained by LingoSpeak.
 
 The renderer program is tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and
 newer) and on Macs with Apple silicon. On Intel Macs it is built but not

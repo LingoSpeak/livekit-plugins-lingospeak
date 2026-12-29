@@ -20,6 +20,11 @@ agent stack already uses when they are in range.
 A companion renderer program is installed separately and pointed to by
 config; this package never downloads or embeds it.
 
+The two Python packages (`livekit-plugins-lingospeak` and
+`pipecat-lingospeak`) are published together under one version, so
+install them at matching versions. The install above resolves the
+current release from PyPI.
+
 ### Companion renderer program
 
 This package does not include the program that renders the avatar.
