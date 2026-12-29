@@ -3018,6 +3018,7 @@ class LingospeakVideoGenerator(
                 held_rest.extend(frames_to_hold)
                 del held_rest[: -self._idle_frames_ahead]
 
+            tail_batch = bool(self._closing_tail)
             if self._closing_tail:
                 # Closing-tail frames pumped before the interrupt (see
                 # _interrupt_local): present them first, in order, ahead
@@ -3262,10 +3263,13 @@ class LingospeakVideoGenerator(
                 if not _superseded():
                     self._closing_drain_pending = False
                 continue
-            if closing and closing[-1].ends_reply:
+            if closing and closing[-1].ends_reply and not tail_batch:
                 # Batch complete: the closing set is fully presented,
                 # so the normal path (and its loop-top reorder) may
-                # resume with what queues behind it.
+                # resume with what queues behind it. A pre-pumped
+                # closing-tail batch does not complete the set: its
+                # last picture ends the reply by construction, and the
+                # engine closing pictures still follow.
                 self._closing_drain_pending = False
             if held_rest or deferred or remainder:
                 # Deferred closing frames belong to the closed segment:
@@ -3475,20 +3479,28 @@ class LingospeakVideoGenerator(
             behind is None
             and self._last_presented_frame is not None
             and self._last_yielded_epoch != self._epoch
-            and self._last_presented_serial != self._last_yielded_serial
+            and self._last_presented_serial is not None
+            and self._last_yielded_serial is not None
+            and self._last_presented_serial < self._last_yielded_serial
             and self._last_yielded_frame is not None
         ):
-            # The repeat source would be the stale presented picture
-            # while newer yielded frames are still to present: sending
-            # it now goes backwards once those present, and yielding
-            # nothing leaves a presented gap for the whole wait. Hold
-            # the last yielded picture instead: forward, filled, and
-            # the next real frame continues from it. The closing
-            # pictures anchor at that same last yielded picture (the
-            # cut point), so the film continues forward into them.
-            repeat = self._repeat_frame(self._last_yielded_frame)
             if segment is not None:
-                return False, (self._take_held_sound(segment, repeated=True), repeat)
+                # A reply is presenting: yield nothing this slot (the
+                # caller moves on; the synchronizer holds the last
+                # presented frame meanwhile). Holding the last yielded
+                # picture here would repeat its sound pairing out of
+                # step with the presenting segment.
+                return False, None
+            # No presenting segment: the repeat source would be the
+            # stale presented picture while newer yielded frames are
+            # still to present: sending it now goes backwards once
+            # those present, and yielding nothing leaves a presented
+            # gap for the whole wait. Hold the last yielded picture
+            # instead: forward, filled, and the next real frame
+            # continues from it. The closing pictures anchor at that
+            # same last yielded picture (the cut point), so the film
+            # continues forward into them.
+            repeat = self._repeat_frame(self._last_yielded_frame)
             if pair_silence:
                 silence = self._silence_frame()
                 self.stats["audio_frames_yielded"] += 1
