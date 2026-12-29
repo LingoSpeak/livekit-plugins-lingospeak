@@ -19,6 +19,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- After an interruption, the avatar's closing pictures now present in
+  full before the rest picture, and the voice stops at the same point
+  the pictures close: sound already queued stops at the cut instead of
+  playing out behind the closing pictures, and pictures already drawn
+  for that sound present ahead of the closing pictures in order.
+  Repeated interrupt signals no longer restart or truncate the close,
+  and a stale picture from before the cut is never shown after it.
 - The release runbook no longer names the renderer program's repository,
   source layout, or build toolchain.
 - The companion renderer instructions name the helper tarballs on
