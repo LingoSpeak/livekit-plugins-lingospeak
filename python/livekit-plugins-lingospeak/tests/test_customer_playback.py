@@ -1781,6 +1781,39 @@ def test_interrupted_finish_seals_segment_against_late_schedule() -> None:
     asyncio.run(scenario())
 
 
+def test_send_finished_sends_exact_position_and_interrupted() -> None:
+    """The finished RPC payload carries the position rounded to
+    microseconds and interrupted as a JSON boolean, so the receiver's
+    exact comparison against its pushed duration never sees float
+    summation noise or a truthy non-bool flag."""
+
+    async def scenario() -> None:
+        gen = make_generator(FakeEngine(), publish_audio=False)
+        room = FakeSenderRoom()
+        config = LingospeakAvatarConfig(
+            avatar_package="unused",
+            sender_identity=BOUND,
+            publish_audio=False,
+        )
+        sender = _PlaybackScheduleSender(room, config, gen)
+        try:
+            accumulated = 0.0
+            for _ in range(86):
+                accumulated += 0.04
+            await sender._send_finished(accumulated, 1)  # type: ignore[arg-type]
+            await sender._send_finished(float("inf"), False)
+            payloads = [json.loads(call[2]) for call in room.local_participant.calls]
+            assert payloads == [
+                {"playback_position": 3.44, "interrupted": True},
+                {"playback_position": 0.0, "interrupted": False},
+            ]
+        finally:
+            sender.close()
+            await gen.aclose()
+
+    asyncio.run(scenario())
+
+
 class _BlockingLoopbackParticipant(FakeSenderParticipant):
     """Records RPCs, blocks every send until released, then loops back."""
 
