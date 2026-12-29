@@ -2095,6 +2095,8 @@ class LingospeakVideoGenerator(
                 self._closing_drain_pending
                 and not self._fatal
                 and self._yield_segment() is None
+                and all(frame.idle for frame in self._queue)
+                and all(frame.idle for frame in self._pending)
             ):
                 # An interrupt landed after the interrupted segment's
                 # end was already processed — its end yielded as a
@@ -2104,11 +2106,14 @@ class LingospeakVideoGenerator(
                 # signal aborted an earlier drain. Present the
                 # closing pictures now, before any further queued or
                 # idle frame, so rest never cuts in ahead of them.
-                # Gated on no live segment: with a reply presenting,
-                # its own segment-end drain follows in due course and
-                # interleaving this drain ahead of its queued frames
-                # disturbs their presentation order.
-                async for closing_frame in self._drain_closing_frames():
+                # Gated on no live segment and no speech queued: with
+                # a reply presenting, its own segment-end drain
+                # follows in due course and interleaving this drain
+                # ahead of its queued frames disturbs their
+                # presentation order.
+                async for closing_frame in self._drain_closing_frames(
+                    suppress_repeats=True
+                ):
                     if self._tap is not None:
                         self._tap.video(closing_frame, idle=False, segment_seq=None)
                     yield closing_frame
@@ -2885,7 +2890,9 @@ class LingospeakVideoGenerator(
 
         self._topup_task = asyncio.ensure_future(_topup())
 
-    async def _drain_closing_frames(self) -> AsyncIterator[rtc.VideoFrame]:
+    async def _drain_closing_frames(
+        self, *, suppress_repeats: bool = False
+    ) -> AsyncIterator[rtc.VideoFrame]:
         """Yields the engine's post-interrupt closing frames as video-only frames.
 
         The helper answers an interrupt with closing frames: the model's
@@ -2924,6 +2931,8 @@ class LingospeakVideoGenerator(
             # jump the film ahead of the anchored closing. Yield
             # nothing then: the synchronizer holds the last presented
             # frame on screen through the wait either way.
+            if suppress_repeats:
+                return None
             if (
                 self._last_presented_frame is not None
                 and self._last_yielded_serial != self._last_presented_serial
