@@ -30,7 +30,7 @@ coverage==7.18.0
     # via -r requirements-dev.txt
 cryptography==51.0.1 ; platform_machine != 'ppc64le' and platform_machine != 's390x' and sys_platform == 'linux'
     # via secretstorage
-docutils==0.23.1
+docutils==0.23.2
     # via readme-renderer
 id==1.6.1
     # via twine
@@ -56,7 +56,7 @@ keyring==25.7.0 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via twine
 lazy-importer==0.1.0 ; python_full_version < '3.12' and platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via importlib-metadata
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
     # via
     #   -c constraints.txt
     #   rich
@@ -83,7 +83,7 @@ pycparser==3.12 ; implementation_name != 'PyPy' and platform_machine != 'ppc64le
     # via
     #   -c constraints.txt
     #   cffi
-pygments==2.21.0
+pygments==2.21.1
     # via
     #   -c constraints.txt
     #   pytest

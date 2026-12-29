@@ -487,3 +487,39 @@ def test_a_flush_releases_a_push_waiting_for_feed_credit():
             await gen.aclose()
 
     asyncio.run(scenario())
+
+
+def test_two_sessions_stalling_together_insert_no_silence():
+    """Two sessions at once, both engines pausing mid-reply.
+
+    Each generator has its own executor, so the pauses stand in for the
+    slowed draws of a loaded two-call host: neither session may buy its
+    late pictures with silence, and both mouths must be back in step at
+    the reply's last picture.
+    """
+    first, second = _speech(75), _speech(75, start=7000)
+
+    async def one(pcm, pauses):
+        async with _Run(PausingEngine(pauses)) as run:
+            await _push(run.gen, pcm)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=15)
+        return run
+
+    async def scenario():
+        return await asyncio.gather(
+            one(first, {12: 0.5, 30: 0.5, 48: 0.5}),
+            one(second, {20: 0.5, 40: 0.5, 60: 0.5}),
+        )
+
+    run_a, run_b = asyncio.run(scenario())
+    for run, pcm in ((run_a, first), (run_b, second)):
+        sound, _ = run.sound()
+        assert run.silence_inside_voice(pcm) == 0
+        assert sound == _published(pcm)
+        assert run.gen.stats["held_sound_frames"] > 0
+        mouth = run.mouth()
+        assert all(picture <= slot for _, slot, picture in mouth)
+        assert mouth[-1][1] == mouth[-1][2] == 74 + TAIL
+        assert [e.playback_position for e in run.finished] == [pytest.approx(3.4)]
+        assert not run.finished[0].interrupted

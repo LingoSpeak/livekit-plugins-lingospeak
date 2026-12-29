@@ -11,9 +11,10 @@ This package is the Pipecat counterpart of
 [`livekit-plugins-lingospeak`](../livekit-plugins-lingospeak). Both render
 through the same companion renderer program, installed separately for your
 platform and pointed to by config, the `LINGOSPEAK_HELPER_BIN` environment
-variable, or `PATH`. The packages never download or embed it. It carries the
-same version as the LiveKit plugin it builds on, and the two are tested
-against each other.
+variable, or `PATH`. The packages never download or embed it. It is
+published together with the LiveKit plugin under one version, so install
+the two Python packages at matching versions. This integration is built
+and maintained by LingoSpeak.
 
 The renderer program is tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and
 newer) and on Macs with Apple silicon. On Intel Macs it is built but not
@@ -21,17 +22,23 @@ tested. Linux ARM and Windows are not supported.
 
 ## Install
 
-This package is not yet published to a registry. Until it is, install it
-from this repository checkout, beside the plugin package itself:
+Install from PyPI:
 
 ```sh
-pip install ./python/livekit-plugins-lingospeak ./python/pipecat-lingospeak
+pip install pipecat-lingospeak
 ```
 
 Requires a Pipecat AI version in the supported range (declared in
 [`pyproject.toml`](pyproject.toml); the install resolves compatible versions
 beside the stack you already run) and Python 3.11 to 3.14. Tested with
 `pipecat-ai` 1.19.0 on Python 3.12.
+
+To install from this repository checkout instead, beside the plugin
+package itself:
+
+```sh
+pip install ./python/livekit-plugins-lingospeak ./python/pipecat-lingospeak
+```
 
 ## Usage
 
@@ -65,6 +72,26 @@ A complete runnable bot is in
 [`examples/video-avatar-lingospeak-service.py`](examples/video-avatar-lingospeak-service.py).
 Set `LINGOSPEAK_AVATAR_PACKAGE` to the avatar package to render. Keep every
 provider API key in the environment of your server process only.
+
+## Run the example
+
+From a checkout of this repository, with the package and its plugin
+installed, the provider keys the example uses set in your environment,
+`LINGOSPEAK_AVATAR_PACKAGE` pointing at the avatar package to render, and
+the companion renderer program installed and pointed to by
+`LINGOSPEAK_HELPER_BIN` or `PATH`:
+
+```sh
+python python/pipecat-lingospeak/examples/video-avatar-lingospeak-service.py
+```
+
+## License and support
+
+MIT. See [LICENSE](LICENSE). Report issues on the
+[repository's issues page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/issues);
+for suspected vulnerabilities, follow the
+[security policy](https://github.com/LingoSpeak/livekit-plugins-lingospeak/blob/main/SECURITY.md)
+instead of opening a public issue.
 
 ## How it behaves in the pipeline
 

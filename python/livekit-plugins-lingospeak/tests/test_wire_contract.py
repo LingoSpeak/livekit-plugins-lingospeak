@@ -505,6 +505,53 @@ def test_sender_finishes_segment_for_bound_avatar_despite_bad_payloads() -> None
     asyncio.run(scenario())
 
 
+def test_sender_finish_with_summation_error_position_is_not_repaired(caplog) -> None:
+    """A normal finish whose position differs from the pushed duration
+    only by float-summation error (the two sides sum the same total from
+    differently chunked frames) finishes the segment without a repair
+    warning; a deviation of one frame still repairs and logs."""
+    import logging
+
+    async def scenario() -> None:
+        import json as _json
+
+        room = FakeRoom(connected=False)
+        session = LingospeakAvatarSession(
+            LingospeakAvatarConfig(avatar_package="unused", identity="my-avatar")
+        )
+        output = session.create_audio_output(room)
+        output._pushed_duration = 3.44
+        calls: list = []
+        output.on_playback_finished = lambda **kw: calls.append(kw)  # type: ignore[method-assign]
+
+        def finished(payload: str) -> str:
+            return output._handle_playback_finished(
+                SimpleNamespace(caller_identity="my-avatar", payload=payload)
+            )
+
+        with caplog.at_level(logging.WARNING, logger="livekit.plugins.lingospeak"):
+            # Supervisor-side sum of 86 x 0.04 s frames.
+            accumulated = 0.0
+            for _ in range(86):
+                accumulated += 0.04
+            assert accumulated != 3.44
+            assert finished(
+                _json.dumps({"playback_position": accumulated, "interrupted": False})
+            ) == "ok"
+            assert calls == [{"playback_position": 3.44, "interrupted": False}]
+            assert not [r for r in caplog.records if "repaired" in r.getMessage()]
+
+            caplog.clear()
+            calls.clear()
+            assert finished(
+                _json.dumps({"playback_position": 3.48, "interrupted": False})
+            ) == "ok"
+            assert calls == [{"playback_position": 3.44, "interrupted": False}]
+            assert [r for r in caplog.records if "repaired" in r.getMessage()]
+
+    asyncio.run(scenario())
+
+
 def _stream_attributes(rate: int) -> dict[str, str]:
     return {
         AUDIO_STREAM_SAMPLE_RATE_ATTRIBUTE: str(rate),

@@ -20,14 +20,19 @@ agent stack already uses when they are in range.
 A companion renderer program is installed separately and pointed to by
 config; this package never downloads or embeds it.
 
+The two Python packages (`livekit-plugins-lingospeak` and
+`pipecat-lingospeak`) are published together under one version, so
+install them at matching versions. The install above resolves the
+current release from PyPI.
+
 ### Companion renderer program
 
 This package does not include the program that renders the avatar.
 Install it separately for your platform: download a renderer tarball
 (macOS universal or Linux x86_64) from this repository's
 [releases page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases).
-Today the helper tarballs are attached to release v0.3.0 (helper 0.2.73,
-with SHA256SUMS); helper 0.2.73 is verified to run with plugin 0.3.15.
+The helper tarballs are attached to release v0.3.0 (helper 0.2.73,
+with SHA256SUMS); they are verified to run with plugin 0.3.16.
 Verify the download against the sums, and point the plugin at it with
 `LingospeakAvatarConfig(helper_binary=...)`, the
 `LINGOSPEAK_HELPER_BIN` environment variable, or by putting the program on

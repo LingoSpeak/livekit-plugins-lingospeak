@@ -6,13 +6,21 @@ tracks. The plugin is avatar-only. It includes no speech-to-text, language
 model, text-to-speech or voice activity detection, so bring your own
 providers, or push speech audio directly.
 
-This repository holds two packages on one shared version:
+This repository holds three packages. In this checkout they carry one
+shared version, derived from a single source (see
+[`scripts/sync_version.py`](scripts/sync_version.py)):
 
 - **Python** ([`python/livekit-plugins-lingospeak`](python/livekit-plugins-lingospeak)),
   published to PyPI as `livekit-plugins-lingospeak`. It carries both the
   sender side and the avatar worker. Requires Python 3.11 to 3.14. Its
   [README](python/livekit-plugins-lingospeak/README.md) covers install,
   the full quickstart, usage, and the credential rules.
+- **Pipecat** ([`python/pipecat-lingospeak`](python/pipecat-lingospeak)),
+  published to PyPI as `pipecat-lingospeak`. It builds on the LiveKit
+  plugin package above and is published together with it under one
+  version. Requires Python 3.11 to 3.14. Its
+  [README](python/pipecat-lingospeak/README.md) covers
+  install, usage in a Pipecat pipeline, and how to run its example.
 - **Node** ([`nodejs/livekit-plugins-lingospeak`](nodejs/livekit-plugins-lingospeak)),
   published to npm as
   [`@lingospeak/livekit-plugin-lingospeak`](https://www.npmjs.com/package/@lingospeak/livekit-plugin-lingospeak).
@@ -21,7 +29,15 @@ This repository holds two packages on one shared version:
   [README](nodejs/livekit-plugins-lingospeak/README.md) covers install,
   usage, options, and defaults.
 
-Use matching versions of the two packages. They are released together and
+The two Python packages are published together under one version, so
+install them at matching versions. The Node package is published to npm
+on its own track and its version numbers are independent of the Python
+packages': install the current release of each package from its
+registry; the numbers need not match. The Node sender and the Python
+worker communicate over the wire contract in the
+[Python README](python/livekit-plugins-lingospeak/README.md#standalone-worker-audio-wire-contract),
+using the same stream topic and RPC names. From a checkout of this
+repository, all three packages carry the shared version above and are
 tested against each other.
 
 ## Install
@@ -55,8 +71,8 @@ in the Python README, and the
 [platforms guide](https://docs.lingospeak.ai/platforms/livekit) for
 supported platforms. The renderer tarballs are on this repository's
 [releases page](https://github.com/LingoSpeak/livekit-plugins-lingospeak/releases)
-(today attached to release v0.3.0 as helper 0.2.73, verified to run with
-plugin 0.3.15).
+(attached to release v0.3.0 as helper 0.2.73, with SHA256SUMS, and
+verified to run with plugin 0.3.16).
 
 The renderer program is tested on Linux x86_64 (Ubuntu 24.04 or Debian 13 and
 newer) and on Macs with Apple silicon. On Intel Macs it is built but not

@@ -152,8 +152,13 @@ Differences from the Python sender, recorded rather than worked around:
 
 ## Compatibility
 
-This package and the Python package are released together and tested
-against each other. Use matching versions of the two packages.
+This package is published to npm on its own track: its version numbers
+are independent of the Python package's and need not match it. Install
+the current release of each package from its registry. The two
+communicate over the wire contract in the
+[Python README](https://github.com/LingoSpeak/livekit-plugins-lingospeak/blob/main/python/livekit-plugins-lingospeak/README.md#standalone-worker-audio-wire-contract)
+(same stream topic and RPC names). From a checkout of this repository
+the packages carry one shared, tested version.
 
 ## Credentials
 
