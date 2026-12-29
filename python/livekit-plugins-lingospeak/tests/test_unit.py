@@ -3,7 +3,7 @@
 The fake implements the same engine protocol as the helper subprocess, turning fed
 40 ms chunks into tagged frames. These tests pin the generator contract (segment
 endings, interruption with no stale frames, bounded queue drop-oldest, teardown)
-without a Rust binary, an avatar package, or a network.
+without a helper binary, an avatar package, or a network.
 """
 
 from __future__ import annotations

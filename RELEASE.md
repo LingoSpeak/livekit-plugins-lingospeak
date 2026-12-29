@@ -46,12 +46,12 @@ no longer turns the workflow red. Until the variable is set, Steps
 | Python wheel | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>-py3-none-any.whl` |
 | Python sdist | `python/livekit-plugins-lingospeak/` | `livekit_plugins_lingospeak-<VERSION>.tar.gz` |
 | Pipecat wheel and sdist | `python/pipecat-lingospeak/` | `pipecat_lingospeak-<VERSION>-py3-none-any.whl`, `pipecat_lingospeak-<VERSION>.tar.gz` |
-| macOS helper tarball | `lingospeak-runtime` `scripts/build-helper-macos.sh` at the recorded runtime commit | `lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz` |
-| Linux helper tarball | `lingospeak-runtime` `scripts/build-helper-linux.sh` run in a Linux container at the recorded runtime commit | `lingospeak-avatar-helper-<HELPER_VERSION>-linux-x86_64.tar.gz` |
+| macOS helper tarball | the renderer program's repository, its macOS helper build script at the recorded runtime commit | `lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz` |
+| Linux helper tarball | the renderer program's repository, its Linux helper build script run in a Linux container at the recorded runtime commit | `lingospeak-avatar-helper-<HELPER_VERSION>-linux-x86_64.tar.gz` |
 | Node tarball | `nodejs/livekit-plugins-lingospeak/` via `npm pack`; attached to the GitHub Release and published to npm (Step 8) | `@lingospeak/livekit-plugin-lingospeak` scoped tarball name from `npm pack` |
 | `SHA256SUMS` | hashes of the exact files above | `SHA256SUMS` |
 
-`<HELPER_VERSION>` is the runtime workspace version at the recorded
+`<HELPER_VERSION>` is the renderer program version at the recorded
 runtime commit; it differs from the plugin `<VERSION>` on most cuts.
 `<VERSION>` is the bare SemVer string with no `v` prefix;
 the `v` belongs only to the tag and release name. The `v0.1.0` cut shipped
@@ -171,7 +171,7 @@ each missing item, when they are not.
 
 Record the runtime commit the helper will be built from:
 `git -C <RUNTIME> rev-parse HEAD` -> `RUNTIME_COMMIT`. The `v0.1.0` notes
-record the runtime commit, the exact build command, and rustc version this
+record the runtime commit, the exact build command, and compiler version this
 way.
 
 ## Step 1: version commit
@@ -250,14 +250,14 @@ node -e "import('@lingospeak/livekit-plugin-lingospeak').then(() => console.log(
 
 ## Step 4: helper tarballs (macOS universal and Linux x86_64, from RUNTIME_COMMIT)
 
-The helper source is `crates/lingospeak-avatar/src/bin/lingospeak-avatar-helper.rs`
-in `lingospeak-runtime` (length-prefixed stdio subprocess protocol; the
+The helper source is the companion renderer program in the maintainer's
+runtime checkout (length-prefixed stdio subprocess protocol; the
 Python package never downloads or embeds it, per the Python README).
 
 macOS (local, shipped script, no feature flags):
 
 ```sh
-cd <RUNTIME>                      # lingospeak-runtime checkout at RUNTIME_COMMIT
+cd <RUNTIME>                      # runtime checkout at RUNTIME_COMMIT
 git rev-parse HEAD                # must equal recorded RUNTIME_COMMIT
 scripts/build-helper-macos.sh
 lipo -archs dist-macos-helper/lingospeak-avatar-helper   # must list both: arm64 x86_64
@@ -266,7 +266,7 @@ tar -czf lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz -C dis
 tar -tzf lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz   # exactly one entry: lingospeak-avatar-helper
 ```
 
-The script builds both Apple targets with plain `cargo build --release`
+The script builds both Apple targets with a plain release build
 (no `--features` flags) and lipo-merges them into one universal binary.
 
 Linux (inside a Debian trixie container, so no build host is needed;
@@ -274,9 +274,7 @@ the script header lists the apt packages it needs):
 
 ```sh
 # in a trixie container with the runtime checkout mounted at /work:
-# apt-get install -y --no-install-recommends build-essential \
-#   ca-certificates clang cmake file golang-go libclang-dev libssl-dev \
-#   ninja-build perl pkg-config
+# apt-get install -y --no-install-recommends <the packages the script header lists>
 cd /work
 scripts/build-helper-linux.sh
 tar -czf lingospeak-avatar-helper-<HELPER_VERSION>-linux-x86_64.tar.gz -C dist-linux-helper lingospeak-avatar-helper

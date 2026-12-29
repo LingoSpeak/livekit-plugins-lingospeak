@@ -19,6 +19,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The release runbook no longer names the renderer program's repository,
+  source layout, or build toolchain.
 - `AvatarWorker.start` now renews the hosted lease while it is still joining
   the room, so a slow join no longer lets the lease run out. A first room
   join that fails or has not finished after 2.5 seconds is given up, and
@@ -99,8 +101,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Added public compatibility checks covering the supported Python
   and Node versions, the Pipecat package, package metadata, and the
   open-source LiveKit server.
-- Added the offline quality gate step to the local check, using the
-  generation 2 corpus.
+- Added the offline quality gate step to the local check.
 
 ### Changed
 
