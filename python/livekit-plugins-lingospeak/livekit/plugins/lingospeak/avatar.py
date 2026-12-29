@@ -3454,13 +3454,25 @@ class LingospeakVideoGenerator(
             and self._last_presented_frame is not None
             and self._last_yielded_epoch != self._epoch
             and self._last_presented_serial != self._last_yielded_serial
+            and self._last_yielded_frame is not None
         ):
-            # The repeat would hold the last presented picture while
-            # newer yielded frames are still to present: sending it
-            # now goes backwards once those present. Yield nothing
-            # this slot (the caller moves on; the synchronizer holds
-            # the last presented frame meanwhile).
-            return False, None
+            # The repeat source would be the stale presented picture
+            # while newer yielded frames are still to present: sending
+            # it now goes backwards once those present, and yielding
+            # nothing leaves a presented gap for the whole wait. Hold
+            # the last yielded picture instead: forward, filled, and
+            # the next real frame continues from it. The closing
+            # pictures anchor at that same last yielded picture (the
+            # cut point), so the film continues forward into them.
+            repeat = self._repeat_frame(self._last_yielded_frame)
+            if segment is not None:
+                return False, (self._take_held_sound(segment, repeated=True), repeat)
+            if pair_silence:
+                silence = self._silence_frame()
+                self.stats["audio_frames_yielded"] += 1
+                self.stats["audio_samples_yielded"] += silence.samples_per_channel
+                return False, (silence, repeat)
+            return False, repeat
         self.stats["idle_frames"] += 1
         if self.metering is not None:
             ok = self.metering.record_frame(speech=segment is not None, idle=segment is None)
