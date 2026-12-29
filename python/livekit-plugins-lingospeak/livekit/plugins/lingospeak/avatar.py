@@ -2185,6 +2185,19 @@ class LingospeakVideoGenerator(
                                 yield tail
                             self._note_ends_reply(segment)
                     continue
+                # A held-back picture requeued behind newer frames
+                # (closing pictures queued ahead of the interrupted
+                # segment's rest) must not yield after them: its serial
+                # already passed, and showing it now sends the film
+                # backwards. Frames requeued before ever yielding carry
+                # newer serials and pass.
+                frame_serial = getattr(frame, "_lingospeak_serial", None)
+                if (
+                    frame_serial is not None
+                    and self._last_yielded_serial is not None
+                    and frame_serial <= self._last_yielded_serial
+                ):
+                    continue
                 if not frame.idle:
                     self._behind = self._previewed = None
                     if (shown := self._yield_segment()) is not None:
