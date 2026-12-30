@@ -3065,6 +3065,25 @@ class LingospeakVideoGenerator(
                 # of anything the engine still hands out.
                 frames = list(self._closing_tail)
                 self._closing_tail.clear()
+            elif queued_frames := [
+                frame
+                for frame in (*self._queue, *self._pending)
+                if not frame.idle and not frame.is_speech
+            ]:
+                # Closing pictures a top-up poke already queued while
+                # this drain was presenting: earlier pictures than
+                # anything the next poke hands out, so present them
+                # first in queue order instead of poking past them and
+                # stranding them behind later closing frames (where
+                # the passed-serial guard would drop them).
+                queued_ids = {id(frame) for frame in queued_frames}
+                self._queue = deque(
+                    frame for frame in self._queue if id(frame) not in queued_ids
+                )
+                self._pending = deque(
+                    frame for frame in self._pending if id(frame) not in queued_ids
+                )
+                frames = queued_frames
             else:
                 # Awaited inline, this poke would starve capture behind
                 # every executor item already queued ahead of it (the
