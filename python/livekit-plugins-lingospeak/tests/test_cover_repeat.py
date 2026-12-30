@@ -22,6 +22,7 @@ from livekit.agents.voice.avatar import AudioSegmentEnd
 from livekit.plugins.lingospeak._engine import EngineFrame
 from test_presentation_delay import (
     _CapturingSynchronizer,
+    _next_item,
     _presented_runner,
     _wait_until,
 )
@@ -289,7 +290,7 @@ def test_second_stop_drops_the_closing_pictures_it_supersedes() -> None:
         sent: list = []
 
         async def next_item():
-            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            item = await _next_item(agen)
             if isinstance(item, rtc.VideoFrame):
                 gen.note_presented_frame(item)
                 sent.append(item)
@@ -365,7 +366,7 @@ def test_stop_during_a_pump_wait_sends_closing_pictures_before_idle(
         sent: list = []
 
         async def next_item():
-            item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+            item = await _next_item(agen)
             if isinstance(item, rtc.VideoFrame):
                 gen.note_presented_frame(item)
                 sent.append(item)
@@ -389,7 +390,7 @@ def test_stop_during_a_pump_wait_sends_closing_pictures_before_idle(
                     if engine.empty_first == 0:
                         break
             release.set()
-            await _wait_until(engine.landed.is_set)
+            await _wait_until(engine.landed.is_set, progress=lambda: engine.position)
             await asyncio.sleep(0.05)
             gen.clear_buffer()
             target = len(sent) + 12
@@ -435,7 +436,7 @@ def test_waiting_late_picture_is_not_sent_after_a_newer_one() -> None:
             for frame in tone_frames(24000, 0.32):
                 await gen.push_audio(frame)
             while len(sent) < 30:
-                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                item = await _next_item(agen)
                 if isinstance(item, rtc.VideoFrame):
                     gen.note_presented_frame(item)
                     sent.append(item)

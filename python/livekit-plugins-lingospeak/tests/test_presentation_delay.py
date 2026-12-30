@@ -547,45 +547,45 @@ def _video_tags(frames) -> list[int]:
 
 
 async def _wait_until(predicate, timeout: float = 5.0, progress=None) -> None:
-    """Waits until `predicate` holds.
+    """Waits until `predicate` holds, counting loop turns, not wall time.
 
-    Without `progress`, the whole wait must finish within `timeout`
-    wall seconds. With `progress` (a callable returning a producer
-    liveness quantity: a count that changes whenever the producer
-    makes any forward motion, not only motion toward the predicate),
-    `timeout` bounds only the loop turns without progress: each poll
-    is one turn (a nominal 1 ms sleep), so the allowance is `timeout`
-    thousand turns, and each change to the measured quantity resets
-    it. Turns, not wall seconds, because a loaded runner deschedules
-    the whole process — loop and engine-executor thread together —
-    and wall time spent descheduled is not evidence of a standstill:
-    when the process resumes, the next piece of progress may still be
-    one draw away, past a wall deadline that expired during the
-    stall. No turns run while the process is stalled, so the
-    allowance survives it; a loop that keeps turning with the
-    measured quantity stopped still exhausts the allowance and fails.
+    The allowance is `timeout` thousand poll turns (each poll is a
+    nominal 1 ms sleep), with or without `progress`. Turns, not wall
+    seconds, because a loaded runner deschedules the whole process —
+    loop and engine-executor thread together — and wall time spent
+    descheduled is not evidence of a standstill: when the process
+    resumes, the next piece of progress may still be one draw away,
+    past a wall deadline that expired during the stall. No turns run
+    while the process is stalled, so the allowance survives it; a
+    loop that keeps turning with nothing arriving still exhausts the
+    allowance and fails.
+
+    With `progress` (a callable returning a producer liveness
+    quantity: a count that changes whenever the producer makes any
+    forward motion, not only motion toward the predicate), each
+    change to the measured quantity resets the no-progress allowance,
+    and a total cap of fifty budgets bounds the other side: progress
+    that flows without the predicate ever arriving still fails, just
+    later than a standstill. Without `progress`, the budget is the
+    total number of turns.
 
     Liveness must be the broad measure, not the predicate's own
     quantity: healthy stretches where the producer sends only other
     frames (an earlier reply's draws draining after a stop, closing
     or rest frames between replies) freeze the narrow count for
-    wall durations that scale with machine speed — backlog length
-    times draw time, on a runner whose executor thread is slow to
-    be scheduled while the loop keeps polling — and the poll-rate
-    allowance burns out during the drain although the producer is
-    alive throughout. A total cap of fifty budgets bounds the other
-    side: progress that flows without the predicate ever arriving
-    still fails, just later than a standstill.
+    durations that scale with draw backlog and runner speed, while
+    the loop keeps polling — and a turn allowance keyed to the narrow
+    count burns out during the drain although the producer is alive
+    throughout. Callers whose predicate count can freeze that way
+    pass the broad count as `progress`.
     """
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
     last = progress() if progress is not None else None
     turns_without_progress = 0
     total_turns = 0
     turn_budget = max(1, round(timeout * 1000))
     while not predicate():
+        total_turns += 1
         if progress is not None:
-            total_turns += 1
             assert total_turns <= turn_budget * 50, "condition never became true"
             value = progress()
             if value != last:
@@ -595,8 +595,32 @@ async def _wait_until(predicate, timeout: float = 5.0, progress=None) -> None:
                 turns_without_progress += 1
                 assert turns_without_progress <= turn_budget, "condition never became true"
         else:
-            assert loop.time() < deadline, "condition never became true"
+            assert total_turns <= turn_budget, "condition never became true"
         await asyncio.sleep(0.001)
+
+
+async def _next_item(agen, timeout: float = 5.0):
+    """Awaits the next item from `agen`, counting turns, not wall time.
+
+    The hang guard is the same turn budget as `_wait_until` without
+    `progress`: `timeout` thousand one-millisecond polls of the
+    pending item, so a runner stall that runs no loop turns cannot
+    expire it, while an item that never arrives still fails. The
+    pending item is cancelled when the budget runs out.
+    """
+    task = asyncio.ensure_future(agen.__anext__())
+    turn_budget = max(1, round(timeout * 1000))
+    turns = 0
+    try:
+        while not task.done():
+            turns += 1
+            assert turns <= turn_budget, "next item never arrived"
+            await asyncio.sleep(0.001)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    return task.result()
 
 
 def test_wait_until_with_progress_outlasts_the_timeout_while_moving() -> None:
@@ -680,8 +704,74 @@ def test_wait_until_with_progress_fails_when_progress_never_reaches_the_predicat
     asyncio.run(scenario())
 
 
+def test_wait_until_without_progress_survives_a_loop_stall() -> None:
+    async def scenario() -> None:
+        value = 0
+
+        async def advance_after_stall() -> None:
+            nonlocal value
+            # Blocking sleep stands in for a runner that deschedules the
+            # whole process: wall time passes with no loop turns at all,
+            # and the condition lands only after the loop resumes.
+            time.sleep(0.2)
+            await asyncio.sleep(0.01)
+            value += 1
+
+        task = asyncio.create_task(advance_after_stall())
+        # Past the 0.05 s timeout in wall time, inside a few turns.
+        await _wait_until(lambda: value >= 1, timeout=0.05)
+        await task
+
+    asyncio.run(scenario())
+
+
+def test_wait_until_without_progress_still_fails_on_a_standstill() -> None:
+    async def scenario() -> None:
+        with pytest.raises(AssertionError, match="condition never became true"):
+            await _wait_until(lambda: False, timeout=0.05)
+
+    asyncio.run(scenario())
+
+
+def test_next_item_survives_a_loop_stall() -> None:
+    async def scenario() -> None:
+        async def items():
+            # Blocking sleep stands in for a runner that deschedules
+            # the whole process while the item is being produced.
+            time.sleep(0.2)
+            await asyncio.sleep(0.01)
+            yield 1
+
+        agen = items()
+        try:
+            # Past a 0.05 s wall deadline, inside a few turns.
+            assert await _next_item(agen, timeout=0.05) == 1
+        finally:
+            await aclose_quietly(agen)
+
+    asyncio.run(scenario())
+
+
+def test_next_item_still_fails_when_no_item_arrives() -> None:
+    async def scenario() -> None:
+        async def items():
+            await asyncio.sleep(60)
+            yield 1
+
+        agen = items()
+        try:
+            with pytest.raises(AssertionError, match="next item never arrived"):
+                await _next_item(agen, timeout=0.05)
+        finally:
+            await aclose_quietly(agen)
+
+    asyncio.run(scenario())
+
+
 async def _wait_for_engine_interrupt(fake: FakeEngine) -> None:
-    await _wait_until(lambda: fake.interrupts >= 1)
+    await _wait_until(
+        lambda: fake.interrupts >= 1, progress=lambda: fake.index + fake.interrupts
+    )
 
 
 def _closing_frames(count: int) -> list[EngineFrame]:
@@ -719,7 +809,10 @@ def test_presented_closing_completes_before_rest_after_interrupt() -> None:
             for frame in tone_frames(24000, 1.0):
                 await gen.push_audio(frame)
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-            await _wait_until(lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3)
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3,
+                progress=lambda: len(sync.pushed),
+            )
             sync.capture_pending()
 
             # Force the generator behind on speech: block the forward
@@ -728,11 +821,17 @@ def test_presented_closing_completes_before_rest_after_interrupt() -> None:
             # still queued behind it when the interrupt lands. The
             # interrupt itself runs on the (idle) engine executor.
             sync.arm_push_gate()
-            await _wait_until(lambda: sync.blocked_pushes >= 1)
+            await _wait_until(
+                lambda: sync.blocked_pushes >= 1,
+                progress=lambda: sync.blocked_pushes + len(sync.pushed),
+            )
             runner._on_clear_buffer()
             await _wait_for_engine_interrupt(fake)
             sync.release_push_gate()
-            await _wait_until(lambda: len([t for t in _video_tags(sync.pending) if t == 255]) >= 2)
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pending) if t == 255]) >= 2,
+                progress=lambda: len(sync.pushed) + len(sync.pending),
+            )
             sync.capture_pending()
         finally:
             sync.release_push_gate()
@@ -772,10 +871,16 @@ def test_runner_clear_names_last_yielded_serial_at_the_cut() -> None:
         try:
             for frame in tone_frames(24000, 1.0):
                 await gen.push_audio(frame)
-            await _wait_until(lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3)
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pushed) if t < 200]) >= 3,
+                progress=lambda: len(sync.pushed),
+            )
             sync.capture_pending()
             sync.arm_push_gate()
-            await _wait_until(lambda: sync.blocked_pushes >= 1)
+            await _wait_until(
+                lambda: sync.blocked_pushes >= 1,
+                progress=lambda: sync.blocked_pushes + len(sync.pushed),
+            )
             pushed_serials = [
                 getattr(frame, "_lingospeak_serial", None)
                 for frame in sync.pushed
@@ -879,7 +984,10 @@ def test_presented_rest_after_interrupted_tiny_reply_without_closing_frames() ->
         await _wait_for_engine_interrupt(fake)
         forward = asyncio.create_task(runner._forward_video())
         try:
-            await _wait_until(lambda: len([t for t in _video_tags(sync.pushed) if t == 255]) >= 3)
+            await _wait_until(
+                lambda: len([t for t in _video_tags(sync.pushed) if t == 255]) >= 3,
+                progress=lambda: len(sync.pushed),
+            )
             sync.capture_pending()
         finally:
             forward.cancel()
@@ -1280,7 +1388,7 @@ def test_direct_idle_frame_still_sends_last_yielded_serial() -> None:
             assert len(videos) == 1
             idles = []
             while len(idles) < 2:
-                item = await asyncio.wait_for(agen.__anext__(), timeout=5)
+                item = await _next_item(agen)
                 if isinstance(item, rtc.VideoFrame):
                     idles.append(item)
             assert all(bytes(i.data)[0] == 255 for i in idles)
@@ -1400,7 +1508,10 @@ def test_film_goes_forward_one_picture_at_a_time_after_a_stop(
             for frame in tone_frames(24000, 0.8):
                 await gen.push_audio(frame)
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-            await _wait_until(lambda: paces >= max(stops) + 12)
+            await _wait_until(
+                lambda: paces >= max(stops) + 12,
+                progress=lambda: paces + len(sync.pushed),
+            )
         finally:
             forward.cancel()
             await gen.aclose()
@@ -1426,11 +1537,17 @@ def test_film_goes_on_until_a_late_first_speech_picture() -> None:
         runner = _presented_runner(gen, sync)
         forward = asyncio.create_task(runner._forward_video())
         try:
-            await _wait_until(lambda: len(_video_tags(sync.pushed)) >= 3)
+            await _wait_until(
+                lambda: len(_video_tags(sync.pushed)) >= 3,
+                progress=lambda: len(sync.pushed),
+            )
             for frame in tone_frames(24000, 0.4):
                 await gen.push_audio(frame)
             await gen.push_audio(AudioSegmentEnd(interrupted=False))
-            await _wait_until(lambda: len(_video_tags(sync.pushed)) >= 45)
+            await _wait_until(
+                lambda: len(_video_tags(sync.pushed)) >= 45,
+                progress=lambda: len(sync.pushed),
+            )
         finally:
             forward.cancel()
             await gen.aclose()
