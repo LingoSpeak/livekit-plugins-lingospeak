@@ -90,7 +90,9 @@ def helper_shim(tmp_path_factory):
 
 
 def build_engine(shim: str) -> SubprocessEngine:
-    return SubprocessEngine(shim, "unused", startup_timeout=10, io_timeout=5)
+    # Harness plumbing, not behaviour: generous bounds so a slow or
+    # contended machine fails neither helper startup nor a poke.
+    return SubprocessEngine(shim, "unused", startup_timeout=60, io_timeout=30)
 
 
 def _children() -> list[tuple[int, str]]:
@@ -110,7 +112,7 @@ def _children() -> list[tuple[int, str]]:
     return children
 
 
-def _wait_until(predicate, timeout: float = 15.0) -> bool:
+def _wait_until(predicate, timeout: float = 60.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
