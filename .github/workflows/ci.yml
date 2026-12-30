@@ -19,9 +19,12 @@
 # shows up there within a day instead of on a pull request.
 #
 # The two macOS legs (Python 3.13 and Node 22) run on a pull request
-# only when files they exercise changed. They always run on pushes to
-# main, on manual runs, and in the daily workflow, so a change that
-# skips them here still gets the full macOS coverage within a day.
+# only when files they exercise changed, on manual runs, and in the
+# daily workflow. Pushes to main do not demand macOS runners: hosted
+# Mac capacity is scarce and a queued Mac job that no runner acquires
+# is cancelled by GitHub, while the daily workflow still gives every
+# push full macOS coverage within a day. The macOS legs share one job
+# concurrency group, so any run demands one Mac runner at a time.
 
 name: CI
 
@@ -34,9 +37,12 @@ on:
 permissions:
   contents: read
 
+# One group per workflow and commit (per pull request for PR runs):
+# a newer run never cancels a different commit's run, and main is
+# never cancelled. Only a superseded pull request run is cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -126,10 +132,13 @@ jobs:
 
   python-macos:
     name: Python 3.13 (macos-latest)
-    if: github.event_name != 'pull_request' || needs.changes.outputs.python == 'true'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.python == 'true')
     needs: [changes]
     runs-on: macos-latest
     timeout-minutes: 25
+    concurrency:
+      group: macos-legs
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -216,10 +225,13 @@ jobs:
 
   node-macos:
     name: Node 22 (macos-latest)
-    if: github.event_name != 'pull_request' || needs.changes.outputs.node == 'true'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.node == 'true')
     needs: [changes]
     runs-on: macos-latest
     timeout-minutes: 20
+    concurrency:
+      group: macos-legs
+      cancel-in-progress: false
     defaults:
       run:
         working-directory: nodejs/livekit-plugins-lingospeak
