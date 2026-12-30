@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from array import array
 from collections import deque
 from dataclasses import dataclass
@@ -39,6 +40,18 @@ CMD_STATE = 6
 CMD_SHUTDOWN = 11
 
 log = logging.getLogger("livekit.plugins.lingospeak")
+
+# Helper exit collection bounds. Ending a helper waits briefly for the
+# graceful shutdown first, then terminates, then kills; a process that
+# still has not exited after the kill wait is handed to a daemon reaper
+# thread (see `_collect_helper`) so collection is guaranteed without
+# delaying the caller. The exit code is logged once per helper process.
+_CLOSE_SHUTDOWN_SELECT_S = 0.5
+_CLOSE_GRACEFUL_WAIT_S = 2.0
+_CLOSE_TERMINATE_WAIT_S = 1.0
+_CLOSE_KILL_WAIT_S = 2.0
+_HELPER_REAPER_NAME = "lingospeak-helper-reaper"
+_reap_log_lock = threading.Lock()
 
 # Helper stderr forwarding bounds. The drain thread forwards each helper
 # stderr line to this logger at INFO so helper decision lines (the
@@ -244,6 +257,159 @@ def _parse_frame(payload: bytes) -> EngineFrame:
     )
 
 
+def _proc_is_stopped(proc: subprocess.Popen | None) -> bool:
+    """True when `proc` sits in SIGSTOP state (Linux /proc)."""
+    pid = getattr(proc, "pid", None)
+    if pid is None:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return False
+    try:
+        state = stat.rsplit(b")", 1)[1].split()[0]
+    except (IndexError, ValueError):
+        return False
+    return state == b"T"
+
+
+def _log_helper_exit_once(proc: subprocess.Popen) -> None:
+    """Logs the helper exit code once, after the process has been reaped."""
+    if proc.returncode is None:
+        return
+    with _reap_log_lock:
+        if getattr(proc, "_lingospeak_exit_logged", False):
+            return
+        proc._lingospeak_exit_logged = True  # type: ignore[attr-defined]
+    log.info("lingospeak helper exited (exit %s)", proc.returncode)
+
+
+def _start_helper_reaper(proc: subprocess.Popen) -> None:
+    """Hands an unreaped helper to a daemon thread that waits for it.
+
+    Used when the bounded kill wait expires: the caller never waits
+    longer, but the process is still collected (never a zombie) and
+    its exit code logged once when it does exit.
+    """
+    with _reap_log_lock:
+        if getattr(proc, "_lingospeak_reaper_started", False):
+            return
+        proc._lingospeak_reaper_started = True  # type: ignore[attr-defined]
+
+    def _reap() -> None:
+        try:
+            proc.wait()
+        except OSError:
+            pass
+        _log_helper_exit_once(proc)
+
+    threading.Thread(target=_reap, name=_HELPER_REAPER_NAME, daemon=True).start()
+
+
+def _wait_helper(proc: subprocess.Popen, timeout: float) -> None:
+    try:
+        proc.wait(timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _signal_helper(proc: subprocess.Popen, how: str) -> None:
+    try:
+        getattr(proc, how)()
+    except OSError:
+        pass
+
+
+def _collect_helper(
+    proc: subprocess.Popen, *, graceful: bool, state_supported: bool = False
+) -> None:
+    """Ends one helper process and reaps it, under bounded waits.
+
+    Graceful collection writes the shutdown command, waits briefly,
+    then terminates, then kills. Immediate collection (restart,
+    abandoned engine, failed start) kills outright: the process is
+    dead, stopped or desynced, and a stopped process would not act
+    on SIGTERM. A helper still unreaped after the kill wait goes to
+    a daemon reaper thread instead of delaying the caller. The exit
+    code is logged once, here or in the reaper.
+    """
+    if proc.poll() is None and graceful:
+        if _proc_is_stopped(proc):
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+            except OSError:
+                pass
+        try:
+            assert proc.stdin is not None
+            fd = proc.stdin.fileno()
+            _, writable, _ = select.select([], [fd], [], _CLOSE_SHUTDOWN_SELECT_S)
+            if writable:
+                kind = CMD_SHUTDOWN if state_supported else CMD_STATE
+                os.write(fd, _HEADER.pack(kind, 0))
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        _wait_helper(proc, _CLOSE_GRACEFUL_WAIT_S)
+    if proc.poll() is None and graceful:
+        _signal_helper(proc, "terminate")
+        _wait_helper(proc, _CLOSE_TERMINATE_WAIT_S)
+    if proc.poll() is None:
+        _signal_helper(proc, "kill")
+        _wait_helper(proc, _CLOSE_KILL_WAIT_S)
+    if proc.poll() is None:
+        _start_helper_reaper(proc)
+    else:
+        _log_helper_exit_once(proc)
+
+
+def _close_helper_streams(proc: subprocess.Popen) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+
+def _close_abandoned_helper(proc: subprocess.Popen, thread: threading.Thread | None) -> None:
+    """`weakref.finalize` callback for an engine dropped without `close()`.
+
+    The callback receives only the process and thread, never the
+    engine, so it cannot keep the engine alive; when it runs, the
+    helper is killed and collected and its pipes closed instead of
+    leaking a running process, a thread and three fds per session.
+    """
+    try:
+        _collect_helper(proc, graceful=False)
+    finally:
+        _close_helper_streams(proc)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
+
+
+def _drain_helper_stderr(proc: subprocess.Popen, lines: deque, engine_ref) -> None:
+    """Forwards helper stderr lines into `lines` and the plugin log.
+
+    Holds no strong reference to the engine (only `engine_ref`), so
+    an engine abandoned without `close()` can be collected and its
+    finalize callback can end the helper; the drain then sees EOF
+    and exits. Lines arriving after the engine is gone still land
+    in the deque.
+    """
+    assert proc.stderr is not None
+    try:
+        for line in proc.stderr:
+            text = line.decode("utf-8", "replace").strip()
+            lines.append(text)
+            if text:
+                engine = engine_ref()
+                if engine is not None:
+                    engine._log_helper_stderr_line(text)
+    except (OSError, ValueError):
+        # The stream was closed under this thread (restart or
+        # engine close); the drain simply ends.
+        return
+
+
 class SubprocessEngine:
     """Owns one helper process. Every operation is serialized on one lock.
 
@@ -256,6 +422,10 @@ class SubprocessEngine:
     _broken: bool = False
     _closed = False
     _io_timeout: float = DEFAULT_IO_TIMEOUT
+    # Serializes close() so the collect ladder and exit-code log run
+    # once even under concurrent closes; a real instance shadows this
+    # shared default in __init__.
+    _close_lock: threading.Lock = threading.Lock()
     # Restart counters as class defaults so an engine assembled
     # without __init__ (test doubles) reads sane zeros; a real
     # instance shadows them in __init__ and _restart_locked.
@@ -287,6 +457,7 @@ class SubprocessEngine:
         the call at once.
         """
         self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._closed = False
         self._io_timeout = io_timeout
         self._startup_timeout = startup_timeout
@@ -330,6 +501,7 @@ class SubprocessEngine:
         except BaseException:
             self.close()
             raise
+        self._arm_abandon_finalizer()
 
     def _spawn(self, ready_timeout: float) -> None:
         """Starts one helper process and waits for its ready message."""
@@ -347,8 +519,8 @@ class SubprocessEngine:
             ) from e
         self._proc = proc
         self._stderr_thread = threading.Thread(
-            target=self._drain_stderr,
-            args=(proc,),
+            target=_drain_helper_stderr,
+            args=(proc, self._stderr_lines, weakref.ref(self)),
             name="lingospeak-helper-stderr",
             daemon=True,
         )
@@ -356,16 +528,27 @@ class SubprocessEngine:
         try:
             self._await_ready(ready_timeout)
         except BaseException:
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
+            _collect_helper(proc, graceful=False)
+            _close_helper_streams(proc)
             raise
+
+    def _arm_abandon_finalizer(self) -> None:
+        """Registers the safety net for an engine dropped without close().
+
+        Detaches any previous registration (a restart replaced the
+        process and thread), then registers `_close_abandoned_helper`
+        with the current process and thread only, so the finalizer
+        itself never keeps the engine alive. `close()` detaches it.
+        """
+        finalizer = getattr(self, "_abandon_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+        self._abandon_finalizer = weakref.finalize(
+            self,
+            _close_abandoned_helper,
+            self._proc,
+            getattr(self, "_stderr_thread", None),
+        )
 
     def _await_ready(self, timeout: float) -> None:
         assert self._proc.stdout is not None
@@ -403,17 +586,7 @@ class SubprocessEngine:
             proc = getattr(self, "_proc", None)
         if proc is None:
             return
-        assert proc.stderr is not None
-        try:
-            for line in proc.stderr:
-                text = line.decode("utf-8", "replace").strip()
-                self._stderr_lines.append(text)
-                if text:
-                    self._log_helper_stderr_line(text)
-        except (OSError, ValueError):
-            # The stream was closed under this thread (restart or
-            # engine close); the drain simply ends.
-            return
+        _drain_helper_stderr(proc, self._stderr_lines, weakref.ref(self))
 
     def _log_helper_stderr_line(self, text: str) -> None:
         now = time.monotonic()
@@ -439,18 +612,7 @@ class SubprocessEngine:
 
     def _proc_stopped(self) -> bool:
         """True when the helper process sits in SIGSTOP state (Linux /proc)."""
-        pid = getattr(self._proc, "pid", None)
-        if pid is None:
-            return False
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_bytes()
-        except OSError:
-            return False
-        try:
-            state = stat.rsplit(b")", 1)[1].split()[0]
-        except (IndexError, ValueError):
-            return False
-        return state == b"T"
+        return _proc_is_stopped(getattr(self, "_proc", None))
 
     def _death_like(self) -> bool:
         """True when the helper is gone, stopped, or its stream desynced.
@@ -488,22 +650,10 @@ class SubprocessEngine:
             RESTART_WINDOW_S,
             self._restarts,
         )
-        if old.poll() is None:
-            try:
-                old.kill()
-            except OSError:
-                pass
-            try:
-                old.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                pass
-        for stream in (old.stdin, old.stdout, old.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        old_thread.join(timeout=2)
+        _collect_helper(old, graceful=False)
+        _close_helper_streams(old)
+        if old_thread is not threading.current_thread():
+            old_thread.join(timeout=2)
         self._broken = False
         self._state_supported = False
         try:
@@ -513,6 +663,7 @@ class SubprocessEngine:
         except BaseException as exc:
             self._broken = True
             raise EngineError(f"the helper restart failed: {exc}") from exc
+        self._arm_abandon_finalizer()
         log.info(
             "lingospeak helper restarted (helper %s, generation base %d)",
             self.helper_version or "unreported",
@@ -843,66 +994,38 @@ class SubprocessEngine:
             self._run_locked(_send_state)
 
     def close(self) -> None:
-        """Shuts the helper down deterministically. Safe to call more than once.
+        """Ends the helper and collects it. Safe to call more than once.
 
-        A live helper is always terminated, even when the engine is broken: the
-        shutdown write is skipped then because the stream is desynchronized, but
-        the terminate and kill fallback still run. The wait ladder is bounded by
-        the 1 s shutdown select, a 5 s graceful wait, a 3 s terminate wait, a 3 s
-        kill wait, and the 2 s stderr join in the finally block (8 s worst case
-        for a broken engine, which skips the shutdown write and graceful wait).
+        A live helper is always ended, even when the engine is broken:
+        the shutdown write is skipped then because the stream is
+        desynchronized, and the helper is killed outright. Otherwise
+        the ladder is a short graceful wait after the shutdown write,
+        then terminate, then kill (see `_collect_helper`); a helper
+        still unreaped after the kill wait is handed to a daemon
+        reaper thread, so `close()` never waits unboundedly and the
+        process is still collected. The exit code is logged once.
+        Worst case is about 7.5 s; a helper that answers shutdown
+        ends in milliseconds. The abandon finalizer is detached:
+        collection has happened here.
         """
-        if self._closed:
-            return
-        self._closed = True
-        proc = getattr(self, "_proc", None)
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None and self._proc_stopped():
-                try:
-                    os.kill(proc.pid, signal.SIGCONT)
-                except OSError:
-                    pass
-            if proc.poll() is None and not self._broken:
-                try:
-                    assert proc.stdin is not None
-                    fd = proc.stdin.fileno()
-                    _, writable, _ = select.select([], [fd], [], 1.0)
-                    if writable:
-                        if self._state_supported:
-                            os.write(fd, _HEADER.pack(CMD_SHUTDOWN, 0))
-                        else:
-                            os.write(fd, _HEADER.pack(CMD_STATE, 0))
-                except (BrokenPipeError, OSError, ValueError):
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        pass
-        finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            thread = getattr(self, "_stderr_thread", None)
-            if thread is not None:
-                thread.join(timeout=2)
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            proc = getattr(self, "_proc", None)
+            if proc is None:
+                return
+            try:
+                _collect_helper(
+                    proc,
+                    graceful=not self._broken,
+                    state_supported=self._state_supported,
+                )
+            finally:
+                _close_helper_streams(proc)
+                thread = getattr(self, "_stderr_thread", None)
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(timeout=2)
+                finalizer = getattr(self, "_abandon_finalizer", None)
+                if finalizer is not None:
+                    finalizer.detach()
