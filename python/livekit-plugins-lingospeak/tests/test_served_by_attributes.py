@@ -18,7 +18,6 @@ import asyncio
 import hashlib
 import types
 
-import pytest
 from livekit import rtc
 
 from livekit.plugins.lingospeak import (
