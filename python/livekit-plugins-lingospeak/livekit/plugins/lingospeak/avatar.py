@@ -4093,6 +4093,18 @@ class _CodecAvatarRunner(AvatarRunner):
         """
         async for frame in self._video_gen:
             if isinstance(frame, AudioSegmentEnd):
+                if getattr(self, "_first_sound_logged", False):
+                    # No slot-0 picture was pushed for this answer (left
+                    # out past the lag bound, or the segment ended
+                    # first): still emit its first-picture line, marked
+                    # slot=-1, and re-arm the first-sound line for the
+                    # next answer.
+                    log.info(
+                        "firstpicturepushed seg=%d t=%.3f slot=-1 delta_after_firstsound_ms=-2",
+                        getattr(self, "_first_sound_seg", -1),
+                        time.monotonic(),
+                    )
+                    self._first_sound_logged = False
                 if frame.interrupted:
                     # One cut point: speech pictures already held were
                     # drawn for sound already handed to the synchronizer,
