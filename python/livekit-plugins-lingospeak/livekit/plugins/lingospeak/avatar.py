@@ -325,12 +325,21 @@ SEGMENT_HEAD_SOUND_HOLD_MAX_S = 0.25
 # and well under SEGMENT_END_IDLE_GRACE_FRAMES of stall.
 MIDSEGMENT_PUMP_WAIT_MAX_FRAMES = 4
 # A late picture does not stop the sound: the reply's next 40 ms plays
-# under the newest picture that has arrived. Older pictures for sound
-# already played are dropped, so a slow engine still moves the mouth at
-# the rate it draws. After this many frames of sound with no picture
-# received from the engine (2 s) the helper counts as stuck and the held
-# picture goes out with silence.
+# under the newest picture that has arrived, within the lag bound
+# below. Older pictures for sound already played are dropped, so a
+# slow engine still moves the mouth at the rate it draws. After this
+# many frames of sound with no picture received from the engine (2 s)
+# the helper counts as stuck and the held picture goes out with silence.
 HELD_SOUND_MAX_FRAMES = 50
+# Most frame slots a late picture may lag the sound it plays beside
+# (80 ms at the 25 fps frame period). A late picture older than this
+# is left out and the last picture holds instead: while the engine
+# draws behind realtime no picture for the current sound exists yet,
+# and showing each late picture in turn keeps the mouth that far
+# behind the sound for as long as the deficit lasts and past its end.
+# Leaving the old ones out lets the first picture drawn for sound not
+# yet played present in step at once when the engine recovers.
+LATE_PICTURE_MAX_LAG_SLOTS = 2
 # How long a push waits for its feed command. A feed queued behind a
 # drawing poke completes later, so the audio behind it keeps arriving and
 # can play while that picture is late.
@@ -1258,8 +1267,9 @@ class LingospeakVideoGenerator(
         self._unheard: deque[tuple[_SegmentState, int, array]] = deque()
         self._sound_ahead = 0
         self._held_run = 0
-        # The newest picture that arrived after its sound had played.
-        self._behind: tuple[_SegmentState, Any] | None = None
+        # The newest picture that arrived after its sound had played,
+        # with the slot index of its sound within its segment.
+        self._behind: tuple[_SegmentState, Any, int] | None = None
         # The same for a poke still drawing: the picture messages read so
         # far, the epoch it was started in, how many have been counted, and
         # the one shown early.
@@ -2247,7 +2257,15 @@ class LingospeakVideoGenerator(
                     segment = self._yield_segment()
                     if segment is not None:
                         if not stale:
-                            self._behind = (segment, frame)
+                            # This picture's sound slot: the oldest
+                            # played sound still awaiting its picture
+                            # (`_sound_ahead` was decremented above, so
+                            # it is heard minus ahead minus one). The
+                            # repeat-slot bound in `_take_behind` uses
+                            # it to leave out pictures that fell too
+                            # far behind their sound.
+                            slot = segment.heard_frames - self._sound_ahead - 1
+                            self._behind = (segment, frame, slot)
                         segment.idle_after_reply_end = 0
                         if frame.ends_reply:
                             tail = self._finish_resampler()
@@ -3708,9 +3726,18 @@ class LingospeakVideoGenerator(
         return False, repeat
 
     def _take_behind(self) -> Any:
-        """The newest late picture of the presenting segment, once."""
+        """The newest late picture of the presenting segment, once.
+
+        A picture whose sound played more than
+        `LATE_PICTURE_MAX_LAG_SLOTS` slots before the next sound to
+        play is left out (it stays counted as dropped): the last
+        picture holds this slot instead, and the first picture drawn
+        for sound not yet played presents in step when it arrives.
+        """
         behind, self._behind = self._behind, None
         if behind is None or behind[0] is not self._yield_segment() or behind[0].end_pending:
+            return None
+        if behind[0].heard_frames - behind[2] > LATE_PICTURE_MAX_LAG_SLOTS:
             return None
         return behind[1]
 
@@ -3747,6 +3774,13 @@ class LingospeakVideoGenerator(
         # Only pictures whose sound has played: never ahead of the voice.
         index = min(count, self._sound_ahead) - 1
         if index < 0 or self._drawing_epoch != self._epoch or self._queue or self._pending:
+            return None
+        # The picture at `index` pairs with the sound at that index of
+        # the played-but-unpictured run, which is `_sound_ahead - index`
+        # slots behind the next sound to play. Past the lag bound it is
+        # left out like an old behind picture (see `_take_behind`); it
+        # is counted when its batch pops it as late.
+        if self._sound_ahead - index > LATE_PICTURE_MAX_LAG_SLOTS:
             return None
         # Tagged only when the poke returns, in this order.
         serial = self._next_serial + index

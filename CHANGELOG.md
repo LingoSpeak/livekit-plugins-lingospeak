@@ -19,6 +19,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- When the engine draws behind realtime for a while, pictures drawn for
+  sound that already played more than two frame slots earlier are now
+  left out instead of being shown in turn, so the mouth no longer stays
+  behind the voice for the rest of the reply after the engine recovers.
+  The sound is unchanged.
 - At a segment's start, the first sound now waits for the next speaking
   picture for up to 250 ms instead of playing under a repeated picture
   while a cold engine draws its first batch. Mid-segment behaviour is

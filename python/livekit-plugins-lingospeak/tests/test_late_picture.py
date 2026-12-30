@@ -11,7 +11,6 @@ import asyncio
 import logging
 import time
 from array import array
-from itertools import groupby
 
 import pytest
 from livekit import rtc
@@ -31,7 +30,10 @@ from livekit.plugins.lingospeak._resample import (
     float_to_int16_bytes,
     int16_to_float,
 )
-from livekit.plugins.lingospeak.avatar import HELD_SOUND_MAX_FRAMES
+from livekit.plugins.lingospeak.avatar import (
+    HELD_SOUND_MAX_FRAMES,
+    LATE_PICTURE_MAX_LAG_SLOTS,
+)
 
 RATE = 24000
 CHUNK = RATE // 25
@@ -251,7 +253,7 @@ class SlotEngine(PausingEngine):
         return super().pump_frames()
 
 
-def test_a_slow_engine_keeps_the_mouth_moving_and_the_sound_whole():
+def test_a_slow_engine_keeps_the_mouth_in_step_and_the_sound_whole():
     pcm = _speech(100)
 
     async def scenario():
@@ -269,10 +271,20 @@ def test_a_slow_engine_keeps_the_mouth_moving_and_the_sound_whole():
     assert run.silence_inside_voice(pcm) == 0
     assert sound == _published(pcm)
     mouth = run.mouth()
-    pictures = [picture for _, _, picture in mouth]
-    # No picture stays on screen for more than a few slots.
-    assert max(len(list(same)) for _, same in groupby(pictures)) <= 5
+    # Every new picture shows within the lag bound of its sound;
+    # while the engine draws behind realtime the last picture holds
+    # instead of the mouth falling behind the sound (see
+    # LATE_PICTURE_MAX_LAG_SLOTS).
+    first_shown: dict[int, int] = {}
+    for _, slot, picture in mouth:
+        first_shown.setdefault(picture, slot)
+    assert all(
+        slot - picture <= LATE_PICTURE_MAX_LAG_SLOTS
+        for picture, slot in first_shown.items()
+        if picture != 255
+    )
     assert run.gen.stats["held_sound_frames"] > 0
+    assert run.gen.stats["late_pictures_dropped"] > 0
     assert all(picture <= slot for _, slot, picture in mouth)
     # In step again once the engine is fast.
     assert mouth[-1][1] == mouth[-1][2] == 99 + TAIL
@@ -331,8 +343,18 @@ def test_a_slow_batch_shows_its_pictures_before_it_returns():
     assert sound == _published(pcm)
     mouth = run.mouth()
     pictures = [picture for _, _, picture in mouth]
-    assert max(len(list(same)) for _, same in groupby(pictures)) <= 6
+    # Pictures present in order, each within the lag bound of its
+    # sound; those past the bound are left out, counted as dropped.
     assert pictures == sorted(pictures)
+    first_shown: dict[int, int] = {}
+    for _, slot, picture in mouth:
+        first_shown.setdefault(picture, slot)
+    assert all(
+        slot - picture <= LATE_PICTURE_MAX_LAG_SLOTS
+        for picture, slot in first_shown.items()
+        if picture != 255
+    )
+    assert run.gen.stats["late_pictures_dropped"] > 0
     assert all(picture <= slot for _, slot, picture in mouth)
     assert mouth[-1][1] == mouth[-1][2] == 99 + TAIL
 
@@ -520,9 +542,21 @@ def test_two_sessions_stalling_together_insert_no_silence():
         assert run.gen.stats["held_sound_frames"] > 0
         mouth = run.mouth()
         assert all(picture <= slot for _, slot, picture in mouth)
+        assert _new_picture_lags(mouth) <= LATE_PICTURE_MAX_LAG_SLOTS
         assert mouth[-1][1] == mouth[-1][2] == 74 + TAIL
         assert [e.playback_position for e in run.finished] == [pytest.approx(3.4)]
         assert not run.finished[0].interrupted
+
+
+def _new_picture_lags(mouth) -> int:
+    """Largest slot lag of any picture when it first shows (255 = idle)."""
+    first_shown: dict[int, int] = {}
+    for _, slot, picture in mouth:
+        first_shown.setdefault(picture, slot)
+    return max(
+        (slot - picture for picture, slot in first_shown.items() if picture != 255),
+        default=0,
+    )
 
 
 def test_segment_head_holds_first_sound_for_its_picture():
@@ -549,3 +583,156 @@ def test_segment_head_holds_first_sound_for_its_picture():
     mouth = run.mouth()
     assert all(picture <= slot for _, slot, picture in mouth)
     assert mouth[-1][1] == mouth[-1][2] == 49 + TAIL
+
+
+def test_a_stall_at_the_start_leaves_no_lag_behind():
+    """A 1.2 s stall on the third picture, past the head-hold cap.
+
+    The held sound runs on under the held picture, pictures drawn
+    after the stall for sound already played are left out, and the
+    first picture drawn for sound not yet played lands in step: the
+    reply ends whole and in step.
+    """
+    pcm = _speech(75)
+
+    async def scenario():
+        async with _Run(PausingEngine({2: 1.2})) as run:
+            await _push(run.gen, pcm)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=15)
+        return run
+
+    run = asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+    sound, _ = run.sound()
+    assert run.silence_inside_voice(pcm) == 0
+    assert sound == _published(pcm)
+    mouth = run.mouth()
+    assert all(picture <= slot for _, slot, picture in mouth)
+    assert _new_picture_lags(mouth) <= LATE_PICTURE_MAX_LAG_SLOTS
+    assert run.gen.stats["late_pictures_dropped"] > 0
+    assert mouth[-1][1] == mouth[-1][2] == 74 + TAIL
+    assert [e.playback_position for e in run.finished] == [pytest.approx(3.4)]
+
+
+def test_a_stall_in_the_middle_recovers_within_a_second():
+    """Offset over time around a mid-reply stall (pause at picture 30).
+
+    Before the stall every new picture shows in step. During the
+    stall the sound runs on under the held picture. After the engine
+    draws normally again, a new picture is in step (lag at most
+    LATE_PICTURE_MAX_LAG_SLOTS) within 25 slots (1 s) of the first
+    post-stall draw, and every later new picture stays in step.
+    """
+    pcm = _speech(100)
+
+    async def scenario():
+        async with _Run(PausingEngine({30: 1.2})) as run:
+            await _push(run.gen, pcm)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=15)
+        return run
+
+    run = asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+    sound, _ = run.sound()
+    assert run.silence_inside_voice(pcm) == 0
+    assert sound == _published(pcm)
+    mouth = run.mouth()
+    assert all(picture <= slot for _, slot, picture in mouth)
+    first_shown: dict[int, int] = {}
+    for _, slot, picture in mouth:
+        first_shown.setdefault(picture, slot)
+    # In step before the stall.
+    assert all(slot - pic <= LATE_PICTURE_MAX_LAG_SLOTS for pic, slot in first_shown.items() if pic < 30)
+    # Back in step within 1 s (25 slots) of the stall ending: the
+    # first new picture at or after slot 30+30 recovered in step, and
+    # no new picture after it is late.
+    recovered = [
+        pic
+        for pic, slot in sorted(first_shown.items(), key=lambda kv: kv[1])
+        if pic >= 30 and slot - pic <= LATE_PICTURE_MAX_LAG_SLOTS
+    ]
+    assert recovered, "no in-step picture after the stall"
+    # The 1.2 s stall plays about 30 sound slots (30..60); in step
+    # again within 25 slots (1 s) of its end.
+    assert first_shown[recovered[0]] <= 60 + 25
+    assert all(
+        slot - pic <= LATE_PICTURE_MAX_LAG_SLOTS
+        for pic, slot in first_shown.items()
+        if pic >= recovered[0] and pic != 255
+    )
+    assert mouth[-1][1] == mouth[-1][2] == 99 + TAIL
+
+
+def test_a_stall_at_the_end_still_ends_the_reply_whole():
+    """A stall on the last speech pictures: the tail may be late, the
+    reply's sound and end position stay exact and uncut."""
+    pcm = _speech(60)
+
+    async def scenario():
+        async with _Run(PausingEngine({55: 1.0})) as run:
+            await _push(run.gen, pcm)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=15)
+        return run
+
+    run = asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+    sound, _ = run.sound()
+    assert sound == _published(pcm)
+    mouth = run.mouth()
+    assert all(picture <= slot for _, slot, picture in mouth)
+    assert _new_picture_lags(mouth) <= LATE_PICTURE_MAX_LAG_SLOTS
+    assert mouth[-1][1] == mouth[-1][2] == 59 + TAIL
+    assert [e.playback_position for e in run.finished] == [pytest.approx(2.8)]
+    assert not run.finished[0].interrupted
+
+
+def test_an_interrupt_right_after_a_stall_recovers_cleanly():
+    """Stall, recover in step, then interrupt: the cut lands at the
+    heard frontier, no stale sound follows it, and the next reply is
+    whole and in step."""
+    first, second = _speech(75), _speech(25, start=7000)
+
+    async def scenario():
+        async with _Run(PausingEngine({12: 0.8})) as run:
+            await _push(run.gen, first[: 50 * CHUNK * 2])
+            # Wait until the stall has passed and a post-stall picture
+            # (drawn for sound not yet played) has shown in step, then
+            # interrupt at once.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                seen: dict[int, int] = {}
+                for _, slot, pic in run.mouth():
+                    seen.setdefault(pic, slot)
+                if any(
+                    pic >= 25 and slot - pic <= LATE_PICTURE_MAX_LAG_SLOTS
+                    for pic, slot in seen.items()
+                ):
+                    break
+                await asyncio.sleep(0.005)
+            heard_ms = run.gen.clear()
+            await asyncio.wait_for(run.ended.wait(), timeout=5)
+            before = len(run.items)
+            run.ended.clear()
+            await asyncio.sleep(0.8)
+            await _push(run.gen, second)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=10)
+        return run, heard_ms, before
+
+    run, heard_ms, before = asyncio.run(asyncio.wait_for(scenario(), timeout=25))
+    cut = next(i for i, (_, item) in enumerate(run.items) if isinstance(item, AudioSegmentEnd))
+    heard = [
+        item
+        for _, item in run.items[:cut]
+        if isinstance(item, rtc.AudioFrame) and not hasattr(item, "_lingospeak_silence")
+    ]
+    assert heard_ms == len(heard) * 40
+    assert run.finished[0].interrupted
+    assert run.finished[0].playback_position == pytest.approx(heard_ms / 1000)
+    after = b"".join(
+        bytes(item.data)
+        for _, item in run.items[before:]
+        if isinstance(item, rtc.AudioFrame) and not hasattr(item, "_lingospeak_silence")
+    )
+    assert after == _published(second)
+    assert run.gen.stats["late_pictures_dropped"] > 0
