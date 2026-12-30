@@ -9,8 +9,9 @@
 // framework audio path.
 //
 // Prerequisites:
-// - the package built (`npm run build` in this directory), so the
-//   `../dist/index.js` import below resolves;
+// - the published package installed (`npm install
+//   @lingospeak/livekit-plugin-lingospeak` in your project), which is
+//   what the import below resolves to;
 // - an avatar worker participant running in the room (the Python
 //   package's worker, publishing as `lingospeak-avatar` by default);
 // - LIVEKIT_URL and LIVEKIT_TOKEN in the environment. Mint the token
@@ -22,7 +23,7 @@
 
 import { AgentSession, initializeLogger } from "@livekit/agents";
 import { Room } from "@livekit/rtc-node";
-import { LingospeakAvatarSession } from "../dist/index.js";
+import { LingospeakAvatarSession } from "@lingospeak/livekit-plugin-lingospeak";
 
 const { LIVEKIT_URL, LIVEKIT_TOKEN } = process.env;
 if (!LIVEKIT_URL || !LIVEKIT_TOKEN) {

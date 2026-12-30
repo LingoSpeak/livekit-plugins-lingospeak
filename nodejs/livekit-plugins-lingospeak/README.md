@@ -169,14 +169,14 @@ secret belongs) and pass the connected room to `start()`.
 ## Example
 
 A runnable raw-PCM sender example is in
-[`examples/avatar-sender.mjs`](examples/avatar-sender.mjs). Build the
-package first, set `LIVEKIT_URL` and `LIVEKIT_TOKEN` (a token minted
-server-side for a room where the avatar worker participant is running),
-then run it from this directory:
+[`examples/avatar-sender.mjs`](examples/avatar-sender.mjs). It imports
+the published package, so install that first, set `LIVEKIT_URL` and
+`LIVEKIT_TOKEN` (a token minted server-side for a room where the avatar
+worker participant is running), then run it from a directory where the
+package is installed:
 
 ```sh
-npm install
-npm run build
+npm install @lingospeak/livekit-plugin-lingospeak
 LIVEKIT_URL=wss://your-server.example LIVEKIT_TOKEN=... node examples/avatar-sender.mjs
 ```
 
