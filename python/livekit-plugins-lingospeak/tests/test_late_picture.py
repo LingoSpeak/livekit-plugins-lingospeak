@@ -216,7 +216,9 @@ def test_late_pictures_leave_the_sound_whole_and_the_mouth_catches_up():
         async with _Run(engine) as run:
             await _push(run.gen, pcm)
             await run.gen.flush_segment()
-            await asyncio.wait_for(run.ended.wait(), timeout=10)
+            # Hang guard only: completion is the segment-end event,
+            # reached by slot counts however slow the machine is.
+            await asyncio.wait_for(run.ended.wait(), timeout=120)
         return run
 
     run = asyncio.run(scenario())
@@ -250,8 +252,10 @@ class SlotEngine(PausingEngine):
         chunks, flushed = self.replies[0] if self.replies else ([], False)
         if self.drawn in self.slots and len(chunks) >= self.position + (1 if flushed else 3):
             target = self.published + self.slots[self.drawn]
-            # The clock only keeps a broken generator from hanging the test.
-            give_up = time.monotonic() + 5
+            # The clock only keeps a broken generator from hanging the
+            # test; the delay itself is counted in published slots, so
+            # a descheduled machine does not draw the picture early.
+            give_up = time.monotonic() + 120
             while self.published < target and time.monotonic() < give_up:
                 time.sleep(0.001)
         return super().pump_frames()
