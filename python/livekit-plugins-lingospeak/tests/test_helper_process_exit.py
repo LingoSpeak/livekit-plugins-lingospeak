@@ -161,9 +161,15 @@ def test_twenty_sessions_leave_no_helper_behind(helper_shim, monkeypatch) -> Non
         elif kind == 2:
             os.kill(first_pid, signal.SIGKILL)
             # The crashed helper sits as a zombie until close collects it.
+            # The stat string varies (plain "Z", or "Z" with modifier
+            # letters), so match its first letter and dump the
+            # children if it never appears.
             assert _wait_until(
-                lambda: (first_pid, "Z") in _children() or all(p != first_pid for p, _ in _children())
-            )
+                lambda: any(
+                    pid == first_pid and stat.startswith("Z") for pid, stat in _children()
+                )
+                or all(p != first_pid for p, _ in _children())
+            ), f"helper pid {first_pid} neither zombie nor gone: {_children()}"
             engine.close()
         else:
             del engine
