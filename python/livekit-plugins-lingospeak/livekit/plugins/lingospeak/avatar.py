@@ -2267,10 +2267,24 @@ class LingospeakVideoGenerator(
                     if digest in self._presented_closing:
                         continue
                     self._presented_closing.add(digest)
+                elif frame.idle and self._presented_closing:
+                    # A rest frame drawn after a second stop rewound
+                    # the helper to the same anchor repeats a closing
+                    # picture already presented in this episode (the
+                    # same bytes): presenting it sends the film
+                    # backwards and would end the episode for the
+                    # regenerated closing batch behind it. Drop it and
+                    # keep the episode; a rest frame drawn past the
+                    # presented set has a new digest and presents,
+                    # ending the episode as before.
+                    digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                    if digest in self._presented_closing:
+                        continue
+                    self._presented_closing.clear()
                 elif self._presented_closing:
-                    # Speech or rest presented again: the closing
-                    # episode is over, so a later interrupt's closing
-                    # pictures may present afresh.
+                    # Speech presented again: the closing episode is
+                    # over, so a later interrupt's closing pictures
+                    # may present afresh.
                     self._presented_closing.clear()
                 if not frame.idle:
                     self._behind = self._previewed = None
