@@ -1246,6 +1246,11 @@ class LingospeakVideoGenerator(
         self._next_due: float | None = None
         self._epoch = 0
         self._closing_drain_pending = False
+        # Digests of closing pictures already presented in the current
+        # drain episode, so a regenerated closing batch (a second
+        # interrupt rewound the engine to the same anchor) never
+        # presents the same pictures twice.
+        self._presented_closing: set[bytes] = set()
         self._closing_tail: deque = deque()
         # Handed-out frame serials for anchored interrupts: every frame the
         # engine hands this generator takes the next serial (frames dropped
@@ -1772,6 +1777,8 @@ class LingospeakVideoGenerator(
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
+        if not self._closing_drain_pending:
+            self._presented_closing.clear()
         self._closing_drain_pending = True
         # A reply flushed before this interrupt has its closing tail
         # already pumped into the queues: rest-drawn non-speech frames
@@ -2166,10 +2173,12 @@ class LingospeakVideoGenerator(
                 if not frame.idle:
                     # Only the segment being presented: the closing-tail
                     # pictures past its audio take nothing, least of all
-                    # the next reply's.
+                    # the next reply's. Closing pictures carry no sound,
+                    # so the late drop (a speech-sync mechanism) never
+                    # applies to them: they present in queue order.
                     if self._unheard and self._unheard[0][0] is self._yield_segment():
                         self._unheard.popleft()
-                        late = self._sound_ahead > 0
+                        late = self._sound_ahead > 0 and frame.is_speech
                 if late:
                     # Its sound has played: take no frame slot, so the
                     # mouth gets back in step. It is shown only if a slot
@@ -2208,6 +2217,15 @@ class LingospeakVideoGenerator(
                     and frame_serial <= self._last_yielded_serial
                 ):
                     continue
+                if not frame.idle and not frame.is_speech:
+                    # A closing picture already presented in this drain
+                    # episode (a second interrupt regenerated the same
+                    # closing batch from the same anchor): showing it
+                    # again would send the film backwards.
+                    digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                    if digest in self._presented_closing:
+                        continue
+                    self._presented_closing.add(digest)
                 if not frame.idle:
                     self._behind = self._previewed = None
                     if (shown := self._yield_segment()) is not None:
@@ -3273,6 +3291,10 @@ class LingospeakVideoGenerator(
                         time.monotonic(),
                         len(self._queue),
                     )
+                digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                if digest in self._presented_closing:
+                    continue
+                self._presented_closing.add(digest)
                 self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
                 self._note_yielded(frame)
                 self._log_frame_yield("closing", frame)
