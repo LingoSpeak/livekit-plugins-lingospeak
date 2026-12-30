@@ -19,6 +19,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- At a segment's start, the first sound now waits for the next speaking
+  picture for up to 250 ms instead of playing under a repeated picture
+  while a cold engine draws its first batch. Mid-segment behaviour is
+  unchanged.
 - After an interruption, the avatar's closing pictures now present in
   full before the rest picture, and the voice stops at the same point
   the pictures close: sound already queued stops at the cut instead of

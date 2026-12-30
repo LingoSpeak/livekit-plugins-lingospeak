@@ -523,3 +523,29 @@ def test_two_sessions_stalling_together_insert_no_silence():
         assert mouth[-1][1] == mouth[-1][2] == 74 + TAIL
         assert [e.playback_position for e in run.finished] == [pytest.approx(3.4)]
         assert not run.finished[0].interrupted
+
+
+def test_segment_head_holds_first_sound_for_its_picture():
+    """A slow second draw at the segment head must not run sound ahead.
+
+    The first sound waits (silence-paired repeats) for the next speaking
+    picture up to SEGMENT_HEAD_SOUND_HOLD_MAX_S; after the cap the held
+    sound plays as before. The reply's sound stays whole either way.
+    """
+    pcm = _speech(50)
+
+    async def scenario():
+        engine = PausingEngine({1: 0.6})
+        async with _Run(engine) as run:
+            await _push(run.gen, pcm)
+            await run.gen.flush_segment()
+            await asyncio.wait_for(run.ended.wait(), timeout=15)
+        return run
+
+    run = asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+    assert run.gen.stats["head_sound_holds"] >= 2
+    sound, _ = run.sound()
+    assert sound == _published(pcm)
+    mouth = run.mouth()
+    assert all(picture <= slot for _, slot, picture in mouth)
+    assert mouth[-1][1] == mouth[-1][2] == 49 + TAIL
