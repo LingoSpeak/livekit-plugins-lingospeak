@@ -336,7 +336,12 @@ _PLAYBACK_POSITION_TOLERANCE_S = 1e-6
 # Closing-frame drain bounds: the helper's closing run is five frames, and
 # the drain must never delay the interrupted segment's aftermath beyond
 # that contract, whatever a misbehaving helper sends.
-CLOSING_DRAIN_MAX_FRAMES = 5
+# Bound on closing frames presented in-loop per drain; frames beyond it
+# defer to the normal queue path. A closing set is a handful of frames
+# (five for the current helpers), so the bound sits well above one set:
+# at exactly one set's size the last frame always deferred, and on a
+# slow runner it presented behind rest frames drawn meanwhile.
+CLOSING_DRAIN_MAX_FRAMES = 25
 CLOSING_DRAIN_MAX_SECONDS = 0.2
 # Upper bound on waiting for the closing pictures after an interrupt,
 # presenting the last yielded picture paced meanwhile: fifty frame
