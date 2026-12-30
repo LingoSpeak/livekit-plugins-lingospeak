@@ -1777,8 +1777,6 @@ class LingospeakVideoGenerator(
     def _interrupt_local(self) -> None:
         """Drops all queued and partial audio locally. The engine interrupt is separate."""
         self._epoch += 1
-        if not self._closing_drain_pending:
-            self._presented_closing.clear()
         self._closing_drain_pending = True
         # A reply flushed before this interrupt has its closing tail
         # already pumped into the queues: rest-drawn non-speech frames
@@ -2226,6 +2224,11 @@ class LingospeakVideoGenerator(
                     if digest in self._presented_closing:
                         continue
                     self._presented_closing.add(digest)
+                elif self._presented_closing:
+                    # Speech or rest presented again: the closing
+                    # episode is over, so a later interrupt's closing
+                    # pictures may present afresh.
+                    self._presented_closing.clear()
                 if not frame.idle:
                     self._behind = self._previewed = None
                     if (shown := self._yield_segment()) is not None:
