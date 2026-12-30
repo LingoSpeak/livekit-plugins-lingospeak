@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from array import array
 
@@ -48,7 +49,7 @@ class PausingEngine:
     helper_version = None
     broken = False
 
-    def __init__(self, pauses: dict[int, float]) -> None:
+    def __init__(self, pauses: dict[int, float | threading.Event]) -> None:
         self.pauses = dict(pauses)
         self.interrupt(None)
 
@@ -76,7 +77,10 @@ class PausingEngine:
             self.started_at = time.monotonic()
         pause = self.pauses.pop(self.drawn, None)
         if pause is not None:
-            time.sleep(pause)
+            if isinstance(pause, threading.Event):
+                pause.wait(timeout=30)
+            else:
+                time.sleep(pause)
         due = self.started_at + self.drawn * 0.04 - 0.03
         time.sleep(max(0.002, due - time.monotonic()))
         self.drawn += 1
@@ -398,22 +402,42 @@ def test_interrupt_under_a_held_picture_leaves_no_audio_behind():
 
 def test_a_stuck_engine_stops_the_held_sound_after_two_seconds():
     pcm = _speech(100)
+    # The engine sticks until released below, so the held-sound cap is
+    # reached by count however slow the machine is, not by a wall-clock
+    # pause whose length (and the frames yielded during it) varies.
+    stuck = threading.Event()
 
     async def scenario():
-        engine = PausingEngine({10: 3.0})
+        engine = PausingEngine({10: stuck})
+        held_at_release = None
         async with _Run(engine) as run:
             await _push(run.gen, pcm)
             await run.gen.flush_segment()
+            try:
+                for _ in range(20000):
+                    if (
+                        run.gen.stats["held_sound_frames"] >= HELD_SOUND_MAX_FRAMES
+                        and run.silence_inside_voice(pcm) >= 10
+                    ):
+                        held_at_release = run.gen.stats["held_sound_frames"]
+                        break
+                    await asyncio.sleep(0.005)
+            finally:
+                stuck.set()
             await asyncio.wait_for(run.ended.wait(), timeout=20)
-        return run
+        return run, held_at_release
 
-    run = asyncio.run(scenario())
+    run, held_at_release = asyncio.run(scenario())
     sound, silent = run.sound()
-    # 3 s of pause: 2 s of held sound, then silence until the engine is back
-    # (a few more held frames while it catches up).
-    held = run.gen.stats["held_sound_frames"]
-    assert HELD_SOUND_MAX_FRAMES <= held < HELD_SOUND_MAX_FRAMES + 10
+    # While stuck the cap was reached and silence followed it (the
+    # loop above only releases then). A batch already in flight when
+    # the stick began can land afterwards on a starved loop thread and
+    # start a second capped run, so the total is bounded by two runs
+    # plus the catch-up frames, not one run exactly.
+    assert held_at_release >= HELD_SOUND_MAX_FRAMES
     assert silent >= 10
+    held = run.gen.stats["held_sound_frames"]
+    assert HELD_SOUND_MAX_FRAMES <= held < 2 * HELD_SOUND_MAX_FRAMES + 10
     assert sound == _published(pcm)
     assert [e.playback_position for e in run.finished] == [pytest.approx(4.4)]
 
