@@ -540,12 +540,13 @@ def test_a_flush_releases_a_push_waiting_for_feed_credit():
 
 
 class _StarvingRestEngine(PausingEngine):
-    """Draws three speech pictures, one rest-drawn picture with the idle
-    picture's bytes, then the idle (rest) picture on every poke."""
+    """Draws three speech pictures, then rest pictures with the idle
+    picture's bytes on every poke, rest-drawn and idle alternating."""
 
     def __init__(self) -> None:
         super().__init__({})
         self.rest_drawn = False
+        self.alternate = False
 
     def pump_frames(self, presented=None):
         chunks, flushed = self.replies[0] if self.replies else ([], False)
@@ -553,24 +554,27 @@ class _StarvingRestEngine(PausingEngine):
             k = self.position
             self.position += 1
             return [self._frame(k, chunks[k], speech=True)]
-        if self.position >= 3 and not self.rest_drawn:
+        if self.position >= 3:
             self.rest_drawn = True
-            return [self._frame(255, array("f", bytes(4 * CHUNK)), speech=False)]
-        return [self.idle_frame()]
+            self.alternate = not self.alternate
+            if self.alternate:
+                return [self._frame(255, array("f", bytes(4 * CHUNK)), speech=False)]
+            return [self.idle_frame()]
+        return []
 
     def idle_frame(self, presented=None):
         return self._frame(255, array("f", bytes(4 * CHUNK)), idle=True)
 
 
 def test_a_reply_starved_with_only_rest_pictures_still_presents():
-    """Mid-reply, a presented rest-drawn picture opens the closing
-    episode; a starved engine then hands the same rest bytes on every
-    poke. Presenting those rest pictures paced (instead of dropping
-    each repeat) keeps the reply presenting."""
+    """Mid-reply, a starved engine hands the same rest bytes on every
+    poke, rest-drawn and idle alike. Presenting those rest pictures
+    paced (instead of dropping each repeat as a closing duplicate)
+    keeps the reply presenting."""
 
     async def scenario():
-        async with _Run(_StarvingRestEngine()) as run:
-            await _push(run.gen, _speech(10))
+        engine = _StarvingRestEngine()
+        async with _Run(engine) as run:
 
             async def until(predicate, timeout=30):
                 # Wait for the state itself, however long the machine
@@ -582,7 +586,12 @@ def test_a_reply_starved_with_only_rest_pictures_still_presents():
                     await asyncio.sleep(0.02)
                 return predicate()
 
-            assert await until(lambda: bool(run.gen._presented_closing))
+            # Feeding past the credit bound needs presentations and
+            # held-sound takes to keep crediting; a starved reply whose
+            # rest pictures are all dropped never credits them and
+            # this push never returns.
+            await asyncio.wait_for(_push(run.gen, _speech(40)), timeout=30)
+            assert await until(lambda: engine.rest_drawn and len(run.items) >= 8)
             seen = len(run.items)
             assert await until(lambda: len(run.items) >= seen + 3, timeout=15)
         return run
