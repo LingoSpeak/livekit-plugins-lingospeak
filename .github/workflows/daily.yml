@@ -136,6 +136,10 @@ jobs:
 
   node-macos:
     name: Daily Node 22 (macOS)
+    # Runs after the newest-LiveKit macOS job whatever its result, so
+    # the daily run demands one Mac runner at a time.
+    if: always()
+    needs: [newest-livekit-agents-macos]
     runs-on: macos-latest
     timeout-minutes: 20
     defaults:
