@@ -3001,9 +3001,18 @@ class LingospeakVideoGenerator(
 
         while self._closing_drain_pending and time.monotonic() < poke_deadline:
             segment = self._yield_segment()
-            if segment is not None and segment.end_pending and segment.end_interrupted:
+            if (
+                segment is not None
+                and segment.started
+                and segment.end_pending
+                and segment.end_interrupted
+            ):
                 # A newer stop: its segment end goes first, as that end drops
                 # the video the runner holds. The loop head drains after it.
+                # An implicit idle-only segment (never started) does not
+                # supersede: the same interrupt signalled twice marks it
+                # too, and returning here would strand the closing batch
+                # mid-set on slow runners.
                 return
             # The pending flag stays set across poke batches: the drain
             # keeps poking until a batch completes the closing set
