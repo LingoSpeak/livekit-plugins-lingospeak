@@ -1,0 +1,9 @@
+# v0.3.19 inspected file hashes, 2026-12-30. Built locally from the
+# release tree with SOURCE_DATE_EPOCH=1798588800 and normalized mtimes,
+# reproduced byte-identical in a Linux container. The release workflow
+# refuses to publish files that do not match these hashes.
+6a68dd9a36a3622f8958d6ca97acb5b82ce24d9815efee5373cbcc4fa86ca912  livekit_plugins_lingospeak-0.3.19-py3-none-any.whl
+b15baa11b7b8c9bdb3f7a8094564fd4c5b0ed3de70ac17c21897cdeda3836432  livekit_plugins_lingospeak-0.3.19.tar.gz
+698e7625ba9b6ffc39199f980b0e55c4c24608391f543f90bcfd8594a49adb94  pipecat_lingospeak-0.3.19-py3-none-any.whl
+4207edab0e38d077e73f77c79e65b8a7b5b145965a5a1f11b8a9d42fbb9c2530  pipecat_lingospeak-0.3.19.tar.gz
+df214a0e63591cd998f9357522f2ec60c0680f22fc4e35ca51019cf304b55883  lingospeak-livekit-plugin-lingospeak-0.3.19.tgz
