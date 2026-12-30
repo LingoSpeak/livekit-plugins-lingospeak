@@ -2924,7 +2924,7 @@ class LingospeakVideoGenerator(
         over. The runner flushes its held speech pictures at the
         interrupted end, so by the time closing pictures present, the
         viewer has seen exactly up to this serial and the closing
-        morph continues from it — sound and pictures end together.
+        pictures continue from it — sound and pictures end together.
         Anchoring at the last presented instead let the flushed held
         pictures step past the closing base and back. Older helpers
         get the legacy empty payload and keep the preserved-tail
