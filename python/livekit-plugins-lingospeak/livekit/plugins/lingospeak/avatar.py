@@ -336,7 +336,12 @@ _PLAYBACK_POSITION_TOLERANCE_S = 1e-6
 # Closing-frame drain bounds: the helper's closing run is five frames, and
 # the drain must never delay the interrupted segment's aftermath beyond
 # that contract, whatever a misbehaving helper sends.
-CLOSING_DRAIN_MAX_FRAMES = 5
+# Bound on closing frames presented in-loop per drain; frames beyond it
+# defer to the normal queue path. A closing set is a handful of frames
+# (five for the current helpers), so the bound sits well above one set:
+# at exactly one set's size the last frame always deferred, and on a
+# slow runner it presented behind rest frames drawn meanwhile.
+CLOSING_DRAIN_MAX_FRAMES = 25
 CLOSING_DRAIN_MAX_SECONDS = 0.2
 # Upper bound on waiting for the closing pictures after an interrupt,
 # presenting the last yielded picture paced meanwhile: fifty frame
@@ -1241,6 +1246,11 @@ class LingospeakVideoGenerator(
         self._next_due: float | None = None
         self._epoch = 0
         self._closing_drain_pending = False
+        # Digests of closing pictures already presented in the current
+        # drain episode, so a regenerated closing batch (a second
+        # interrupt rewound the engine to the same anchor) never
+        # presents the same pictures twice.
+        self._presented_closing: set[bytes] = set()
         self._closing_tail: deque = deque()
         # Handed-out frame serials for anchored interrupts: every frame the
         # engine hands this generator takes the next serial (frames dropped
@@ -2161,10 +2171,12 @@ class LingospeakVideoGenerator(
                 if not frame.idle:
                     # Only the segment being presented: the closing-tail
                     # pictures past its audio take nothing, least of all
-                    # the next reply's.
+                    # the next reply's. Closing pictures carry no sound,
+                    # so the late drop (a speech-sync mechanism) never
+                    # applies to them: they present in queue order.
                     if self._unheard and self._unheard[0][0] is self._yield_segment():
                         self._unheard.popleft()
-                        late = self._sound_ahead > 0
+                        late = self._sound_ahead > 0 and frame.is_speech
                 if late:
                     # Its sound has played: take no frame slot, so the
                     # mouth gets back in step. It is shown only if a slot
@@ -2203,6 +2215,20 @@ class LingospeakVideoGenerator(
                     and frame_serial <= self._last_yielded_serial
                 ):
                     continue
+                if not frame.idle and not frame.is_speech:
+                    # A closing picture already presented in this drain
+                    # episode (a second interrupt regenerated the same
+                    # closing batch from the same anchor): showing it
+                    # again would send the film backwards.
+                    digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                    if digest in self._presented_closing:
+                        continue
+                    self._presented_closing.add(digest)
+                elif self._presented_closing:
+                    # Speech or rest presented again: the closing
+                    # episode is over, so a later interrupt's closing
+                    # pictures may present afresh.
+                    self._presented_closing.clear()
                 if not frame.idle:
                     self._behind = self._previewed = None
                     if (shown := self._yield_segment()) is not None:
@@ -3039,6 +3065,25 @@ class LingospeakVideoGenerator(
                 # of anything the engine still hands out.
                 frames = list(self._closing_tail)
                 self._closing_tail.clear()
+            elif queued_frames := [
+                frame
+                for frame in (*self._queue, *self._pending)
+                if not frame.idle and not frame.is_speech
+            ]:
+                # Closing pictures a top-up poke already queued while
+                # this drain was presenting: earlier pictures than
+                # anything the next poke hands out, so present them
+                # first in queue order instead of poking past them and
+                # stranding them behind later closing frames (where
+                # the passed-serial guard would drop them).
+                queued_ids = {id(frame) for frame in queued_frames}
+                self._queue = deque(
+                    frame for frame in self._queue if id(frame) not in queued_ids
+                )
+                self._pending = deque(
+                    frame for frame in self._pending if id(frame) not in queued_ids
+                )
+                frames = queued_frames
             else:
                 # Awaited inline, this poke would starve capture behind
                 # every executor item already queued ahead of it (the
@@ -3268,6 +3313,10 @@ class LingospeakVideoGenerator(
                         time.monotonic(),
                         len(self._queue),
                     )
+                digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                if digest in self._presented_closing:
+                    continue
+                self._presented_closing.add(digest)
                 self._last_yielded_frame = (frame.bgra, frame.width, frame.height)
                 self._note_yielded(frame)
                 self._log_frame_yield("closing", frame)
