@@ -2351,19 +2351,35 @@ class LingospeakVideoGenerator(
                         continue
                     self._presented_closing.add(digest)
                 elif frame.idle and self._presented_closing:
-                    # A rest frame drawn after a second stop rewound
-                    # the helper to the same anchor repeats a closing
-                    # picture already presented in this episode (the
-                    # same bytes): presenting it sends the film
-                    # backwards and would end the episode for the
-                    # regenerated closing batch behind it. Drop it and
-                    # keep the episode; a rest frame drawn past the
-                    # presented set has a new digest and presents,
-                    # ending the episode as before.
-                    digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
-                    if digest in self._presented_closing:
-                        continue
-                    self._presented_closing.clear()
+                    segment = self._yield_segment()
+                    if (
+                        segment is not None
+                        and segment.started
+                        and not segment.end_pending
+                    ):
+                        # A reply is still presenting: this rest frame
+                        # is a starved engine's stand-in at a frozen
+                        # anchor, handed out again on every poke with
+                        # the same bytes. Dropping each repeat would
+                        # loop idle draws forever with no yield and no
+                        # feed credit, starving the reply it belongs
+                        # to. Present it paced like any idle frame and
+                        # end the episode.
+                        self._presented_closing.clear()
+                    else:
+                        # A rest frame drawn after a second stop rewound
+                        # the helper to the same anchor repeats a closing
+                        # picture already presented in this episode (the
+                        # same bytes): presenting it sends the film
+                        # backwards and would end the episode for the
+                        # regenerated closing batch behind it. Drop it and
+                        # keep the episode; a rest frame drawn past the
+                        # presented set has a new digest and presents,
+                        # ending the episode as before.
+                        digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                        if digest in self._presented_closing:
+                            continue
+                        self._presented_closing.clear()
                 elif self._presented_closing:
                     # Speech presented again: the closing episode is
                     # over, so a later interrupt's closing pictures

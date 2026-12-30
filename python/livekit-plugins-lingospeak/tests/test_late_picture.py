@@ -539,6 +539,52 @@ def test_a_flush_releases_a_push_waiting_for_feed_credit():
     asyncio.run(scenario())
 
 
+class _StarvingRestEngine(PausingEngine):
+    """Draws three speech pictures, one rest-drawn picture with the idle
+    picture's bytes, then the idle (rest) picture on every poke."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+        self.rest_drawn = False
+
+    def pump_frames(self, presented=None):
+        chunks, flushed = self.replies[0] if self.replies else ([], False)
+        if self.position < 3 and len(chunks) > self.position:
+            k = self.position
+            self.position += 1
+            return [self._frame(k, chunks[k], speech=True)]
+        if self.position >= 3 and not self.rest_drawn:
+            self.rest_drawn = True
+            return [self._frame(255, array("f", bytes(4 * CHUNK)), speech=False)]
+        return [self.idle_frame()]
+
+    def idle_frame(self, presented=None):
+        return self._frame(255, array("f", bytes(4 * CHUNK)), idle=True)
+
+
+def test_a_reply_starved_with_only_rest_pictures_still_presents():
+    """Mid-reply, a presented rest-drawn picture opens the closing
+    episode; a starved engine then hands the same rest bytes on every
+    poke. Presenting those rest pictures paced (instead of dropping
+    each repeat) keeps the reply presenting."""
+
+    async def scenario():
+        async with _Run(_StarvingRestEngine()) as run:
+            await _push(run.gen, _speech(10))
+            for _ in range(100):
+                if run.gen._presented_closing:
+                    break
+                await asyncio.sleep(0.05)
+            assert run.gen._presented_closing
+            await asyncio.sleep(0.5)
+            seen = len(run.items)
+            await asyncio.sleep(1.5)
+            assert len(run.items) >= seen + 3
+        return run
+
+    asyncio.run(scenario())
+
+
 def test_two_sessions_stalling_together_insert_no_silence():
     """Two sessions at once, both engines pausing mid-reply.
 

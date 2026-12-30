@@ -19,6 +19,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A reply whose engine falls behind and hands out the same rest
+  picture on every poke no longer loops on those repeats without
+  presenting: while the reply is still speaking they now present
+  paced like any idle picture, so feeding and presentation keep
+  moving. The rest-picture drop after an interrupt is unchanged.
 - When the engine draws behind realtime for a while, pictures drawn for
   sound that already played more than two frame slots earlier are now
   left out instead of being shown in turn, so the mouth no longer stays
