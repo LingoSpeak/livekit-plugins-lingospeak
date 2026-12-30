@@ -2231,6 +2231,39 @@ class LingospeakVideoGenerator(
                 # last frame while the engine drew).
                 self._start_topup_poke()
             if self._queue:
+                queued = self._queue[0]
+                if (
+                    getattr(queued, "is_speech", False)
+                    and self._next_due is not None
+                    and self._next_due < time.monotonic() - self._pace_interval()
+                    and self._unheard
+                    and self._unheard[0][0] is self._yield_segment()
+                    and self._held_sound_segment() is not None
+                ):
+                    # Pacing debt past one interval: leave the queued
+                    # picture out for now and play the next sound under
+                    # the held picture at the anchored pace instead.
+                    # The picture stays queued and pops as late once
+                    # its sound has played (dropped within the lag
+                    # bound); normal presentation resumes when due
+                    # times are in step again. Showing it at once would
+                    # either burst pictures faster than the frame rate
+                    # to make the debt up, or re-base the due times and
+                    # let the debt grow iteration by iteration.
+                    stop, item = await self._repeat_frame_paced(
+                        "repeat-pacing-debt",
+                        pair_silence=True,
+                    )
+                    if item is not None:
+                        for _paired in item if isinstance(item, tuple) else (item,):
+                            if self._tap is not None and isinstance(_paired, rtc.VideoFrame):
+                                self._tap.video(_paired, idle=True, segment_seq=None)
+                            if self._tap is not None and isinstance(_paired, rtc.AudioFrame):
+                                self._tap.audio(_paired, segment_seq=None)
+                            yield _paired
+                    if stop:
+                        return
+                    continue
                 frame = self._queue.popleft()
                 late = False
                 if not frame.idle:
@@ -3513,17 +3546,35 @@ class LingospeakVideoGenerator(
         self._queue_pumped(frames)
         return True
 
+    def _pace_interval(self) -> float:
+        return 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
+
     async def _pace(self) -> None:
-        interval = 1.0 / self._config.fps if self._config.fps > 0 else FRAME_SECONDS
+        """Waits until the next anchored due time, then advances it one interval.
+
+        Due times stay anchored to the first due time instead of being
+        re-based on the current time whenever this call is entered
+        late. Re-basing forgave the debt every iteration, so when the
+        work between pace calls (yielding, pushing to the sources,
+        scheduling) averaged even slightly over one interval, every
+        yield took that long and the pacing debt grew without bound
+        until the synchronizer's own clock reset past 300 ms. Here the
+        debt is capped at one interval: at most one picture is made
+        up by yielding at once, never a burst over more than one
+        interval, and the queue pop leaves pictures out (held sound
+        plays instead) while the debt is past one interval, until due
+        times are in step again.
+        """
+        interval = self._pace_interval()
         now = time.monotonic()
-        if self._next_due is None or self._next_due < now - 0.25:
+        if self._next_due is None:
             self._next_due = now
+        elif self._next_due < now - interval:
+            self._next_due = now - interval
         delay = self._next_due - now
         if delay > 0:
             await asyncio.sleep(delay)
-            self._next_due += interval
-        else:
-            self._next_due = max(self._next_due, time.monotonic()) + interval
+        self._next_due += interval
 
     def _running_poke_task(self) -> asyncio.Future | None:
         """The background poke currently holding the engine executor, if any."""

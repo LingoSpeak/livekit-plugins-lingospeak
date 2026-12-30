@@ -736,3 +736,82 @@ def test_an_interrupt_right_after_a_stall_recovers_cleanly():
     )
     assert after == _published(second)
     assert run.gen.stats["late_pictures_dropped"] > 0
+
+
+def test_pace_caps_its_debt_at_one_interval():
+    """Anchored due times: work over one interval per iteration must not
+    become the spacing. The debt after each pace call stays within one
+    interval (plus a small scheduling tolerance), so at most one picture
+    is ever made up at once and yields never burst over more than one
+    interval to catch up."""
+    async def scenario():
+        config = LingospeakAvatarConfig(avatar_package="unused", width=2, height=2)
+        gen = LingospeakVideoGenerator(config, engine=PausingEngine({}))
+        debts = []
+        for _ in range(30):
+            await gen._pace()
+            debts.append(time.monotonic() - gen._next_due)
+            await asyncio.sleep(0.045)  # work overrunning the 40 ms interval
+        await gen.aclose()
+        return debts
+
+    debts = asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+    assert max(debts) <= 0.04 + 0.015
+    assert min(debts) >= -0.04 - 0.015
+
+
+def test_a_slow_consumer_leaves_pictures_out_and_keeps_the_sound_whole():
+    """A consumer taking 55 ms per item puts pacing debt past one
+    interval: queued pictures are then left out (held sound plays,
+    late pictures drop within the lag bound) instead of presentation
+    bursting or re-basing its due times. The sound stays whole and
+    the mouth ends in step."""
+    pcm = _speech(75)
+    items: list = []
+
+    async def scenario():
+        config = LingospeakAvatarConfig(avatar_package="unused", width=2, height=2)
+        gen = LingospeakVideoGenerator(config, engine=PausingEngine({}))
+        finished: list = []
+        gen.on("playback_finished", finished.append)
+        ended = asyncio.Event()
+
+        async def consume():
+            async for item in gen:
+                items.append((time.monotonic(), item))
+                if isinstance(item, AudioSegmentEnd):
+                    ended.set()
+                    return
+                await asyncio.sleep(0.055)
+
+        task = asyncio.create_task(consume())
+        await asyncio.sleep(0.1)
+        await _push(gen, pcm)
+        await gen.flush_segment()
+        await asyncio.wait_for(ended.wait(), timeout=20)
+        await gen.aclose()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return gen, finished
+
+    gen, finished = asyncio.run(asyncio.wait_for(scenario(), timeout=25))
+    frames = [item for _, item in items if isinstance(item, rtc.AudioFrame)]
+    silent = [hasattr(f, "_lingospeak_silence") for f in frames]
+    first = silent.index(False)
+    last = len(silent) - 1 - silent[::-1].index(False)
+    sound = b"".join(bytes(f.data) for f in frames[first : last + 1] if not hasattr(f, "_lingospeak_silence"))
+    assert sound == _published(pcm)
+    assert gen.stats["held_sound_frames"] > 0 or gen.stats["late_pictures_dropped"] > 0
+    samples = 0
+    mouth = []
+    for _when, item in items:
+        if isinstance(item, AudioSegmentEnd):
+            break
+        if isinstance(item, rtc.AudioFrame) and not hasattr(item, "_lingospeak_silence"):
+            samples += item.samples_per_channel
+        elif isinstance(item, rtc.VideoFrame) and samples:
+            mouth.append((round(samples / SLOT_SAMPLES) - 1, item.data[0]))
+    assert all(picture <= slot for slot, picture in mouth)
+    assert _new_picture_lags([(0, s, p) for s, p in mouth]) <= LATE_PICTURE_MAX_LAG_SLOTS
+    assert mouth[-1] == (74 + TAIL, 74 + TAIL)
+    assert [e.playback_position for e in finished] == [pytest.approx(3.4)]

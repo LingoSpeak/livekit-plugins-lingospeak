@@ -24,6 +24,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   left out instead of being shown in turn, so the mouth no longer stays
   behind the voice for the rest of the reply after the engine recovers.
   The sound is unchanged.
+- Presentation pacing now keeps its due times anchored instead of
+  re-basing them whenever a frame runs late, so a consistently loaded
+  host no longer stretches every frame interval a little and lets the
+  picture drift behind the sound until the synchronizer clock resets.
+  At most one picture is made up at once; while the pacing debt is
+  past one frame interval, pictures are left out and the held sound
+  plays instead, until presentation is in step again.
 - At a segment's start, the first sound now waits for the next speaking
   picture for up to 250 ms instead of playing under a repeated picture
   while a cold engine draws its first batch. Mid-segment behaviour is
