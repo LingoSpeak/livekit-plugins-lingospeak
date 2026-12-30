@@ -3215,7 +3215,13 @@ class LingospeakVideoGenerator(
                     deadline, time.monotonic() + CLOSING_DRAIN_MAX_SECONDS
                 )
             if epoch != self._epoch:
-                continue
+                if _superseded():
+                    continue
+                # The same interrupt signalled twice while the poke was
+                # in flight (no newer segment supersedes): adopt the
+                # new epoch and present this batch instead of dropping
+                # it on the floor.
+                epoch = self._epoch
             closing = []
             remainder = []
             for index, frame in enumerate(frames):
@@ -3260,13 +3266,13 @@ class LingospeakVideoGenerator(
             if epoch != self._epoch:
                 # A newer stop supersedes this batch, as it does the queue:
                 # its own closing frames come from the engine next. The
-                # dropped frames keep their serials. Unless no newer
-                # segment superseded: this abort already consumed the
-                # pending drain, so a later drain for the same epoch must
-                # not poke a second closing batch (the mouth would
-                # reopen through the anticipation frames again).
-                if not _superseded():
-                    self._closing_drain_pending = False
+                # dropped frames keep their serials. When no newer segment
+                # superseded, the pending flag stays set on purpose: the
+                # loop head drains again at once and pokes the regenerated
+                # closing batch (anchored at the last yielded picture, so
+                # it continues this batch's run) before any rest frame
+                # presents. Clearing it here would strand that batch to
+                # the normal queue path, behind pumped rest frames.
                 continue
             if closing:
                 # Progress: the next closing batch gets the same poke
