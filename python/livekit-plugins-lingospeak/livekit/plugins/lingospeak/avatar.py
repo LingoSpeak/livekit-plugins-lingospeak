@@ -311,6 +311,14 @@ ENGINE_LOOKAHEAD_FRAMES = 3
 # deadlock the producer against a poke that draws nothing.
 SEGMENT_START_FEED_FRAMES = ENGINE_LOOKAHEAD_FRAMES + 2
 SEGMENT_START_GATE_MAX_S = 0.6
+# Segment-head sound hold, in seconds: at a segment's start, while no
+# newer speaking picture has been drawn yet, the first sound waits for
+# its picture instead of playing under a repeated one, up to this long.
+# A cold engine's first batch draw is the slowest draw of the call, so
+# without the hold the greeting's sound runs ahead of the mouth.
+# Past the cap the held sound plays as before; nothing is bent or
+# faded, and mid-segment held sound is unchanged.
+SEGMENT_HEAD_SOUND_HOLD_MAX_S = 0.25
 # Bounded producer-branch wait/retry while fed-ahead frames are merely in
 # flight (see the producer branch in `_generate_loop`): at most this many
 # pace intervals with no yield, under the 5-identical-pair frozen floor
@@ -1164,6 +1172,9 @@ class _SegmentState:
     ends_reply_yielded: bool = False
     idle_after_reply_end: int = 0
     started: bool = False
+    # Monotonic time of the first speech yield (the segment head), for
+    # the segment-head sound hold; None until started.
+    head_started_mono_s: float | None = None
     fed_chunks: int = 0
     start_gate_expired: bool = False
     heard_frames: int = 0
@@ -1270,6 +1281,7 @@ class LingospeakVideoGenerator(
             "audio_frames_yielded": 0,
             "audio_samples_yielded": 0,
             "held_sound_frames": 0,
+            "head_sound_holds": 0,
             "longest_held_sound_ms": 0,
             "late_pictures_dropped": 0,
             "scheduled_frames": 0,
@@ -2350,6 +2362,7 @@ class LingospeakVideoGenerator(
                 if not frame.idle:
                     if not segment.started:
                         segment.started = True
+                        segment.head_started_mono_s = time.monotonic()
                         self._release_segment_start_gate()
                         self.emit(
                             "playback_started",
@@ -2925,7 +2938,7 @@ class LingospeakVideoGenerator(
         over. The runner flushes its held speech pictures at the
         interrupted end, so by the time closing pictures present, the
         viewer has seen exactly up to this serial and the closing
-        morph continues from it — sound and pictures end together.
+        pictures continue from it — sound and pictures end together.
         Anchoring at the last presented instead let the flushed held
         pictures step past the closing base and back. Older helpers
         get the legacy empty payload and keep the preserved-tail
@@ -3649,9 +3662,23 @@ class LingospeakVideoGenerator(
                 self.stats["audio_samples_yielded"] += silence.samples_per_channel
                 return False, (silence, repeat)
             return False, repeat
+        # Segment-head hold: no newer picture drawn yet and no held
+        # sound played yet, within the cap from the segment's start.
+        # The slot pairs silence with the repeat below instead of
+        # playing the next sound under the repeated picture.
+        head_holding = (
+            segment is not None
+            and behind is None
+            and segment.heard_frames <= 1
+            and segment.head_started_mono_s is not None
+            and time.monotonic() - segment.head_started_mono_s < SEGMENT_HEAD_SOUND_HOLD_MAX_S
+        )
         self.stats["idle_frames"] += 1
         if self.metering is not None:
-            ok = self.metering.record_frame(speech=segment is not None, idle=segment is None)
+            ok = self.metering.record_frame(
+                speech=segment is not None and not head_holding,
+                idle=segment is None or head_holding,
+            )
             if not ok:
                 lease_segment = await self._lease_stop_pending_end()
                 if lease_segment is None:
@@ -3669,9 +3696,11 @@ class LingospeakVideoGenerator(
             repeat = self._repeat_frame(self._repeat_source())
         else:
             repeat = self._show_behind(behind, serial)
-        if segment is not None:
+        if segment is not None and not head_holding:
             return False, (self._take_held_sound(segment, repeated=behind is None), repeat)
         if pair_silence:
+            if head_holding:
+                self.stats["head_sound_holds"] += 1
             silence = self._silence_frame()
             self.stats["audio_frames_yielded"] += 1
             self.stats["audio_samples_yielded"] += silence.samples_per_channel
