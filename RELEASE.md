@@ -7,9 +7,15 @@ not directly evidenced in those sources or in the published `v0.1.0`
 GitHub Release is marked `[INFERENCE]`. Publishing credentials are never
 named here: use your own PyPI and npm credentials for Steps 7 and 8.
 
-There is no release script in this repository. Every release step below
-is run by hand from a clean checkout; the CI and daily workflows run
-checks only and publish nothing. `scripts/sync_version.py` derives and checks the Pipecat and Node
+There is no release script in this repository. The local steps below
+(the version commit and the Steps 2 and 3 builds for the hash
+manifest) run by hand from a clean checkout. Publishing happens in
+the tag run of `.github/workflows/release.yml` (Step 6): it rebuilds
+the five package files, refuses any file whose hash differs from the
+committed manifest, publishes the Node package to npm with
+provenance, and attaches the five files to the GitHub release.
+Step 7 then uploads the Python files from that same run.
+`scripts/sync_version.py` derives and checks the Pipecat and Node
 version surfaces from `version.py` (see "Single version source" below).
 
 ## Trusted publishing and the hash gate
@@ -309,48 +315,59 @@ SHA-256 from Step 4, and each artifact's byte size.
 
 ## Step 6: tag and GitHub Release
 
+Create the release and its tag in one step, aimed at the release
+commit, with no file arguments:
+
 ```sh
-TAGOBJ=$(gh api repos/LingoSpeak/livekit-plugins-lingospeak/git/tags -X POST -f tag=v<VERSION> -f type=commit -f object="$BUILD_COMMIT" -f message="livekit-plugins-lingospeak v<VERSION>" --jq .object.sha)
-gh api repos/LingoSpeak/livekit-plugins-lingospeak/git/refs -X POST -f ref=refs/tags/v<VERSION> -f sha="$TAGOBJ"
-gh api repos/LingoSpeak/livekit-plugins-lingospeak/git/refs/tags/v<VERSION>   # deref must resolve to BUILD_COMMIT
 gh release create v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak \
+  --target "$BUILD_COMMIT" \
   --title "livekit-plugins-lingospeak v<VERSION>" \
-  --notes-file release-notes-v<VERSION>.md \
-  python/livekit-plugins-lingospeak/dist/* \
-  python/pipecat-lingospeak/dist/* \
-  lingospeak-avatar-helper-<HELPER_VERSION>-macos-universal.tar.gz \
-  lingospeak-avatar-helper-<HELPER_VERSION>-linux-x86_64.tar.gz \
-  lingospeak-livekit-plugin-lingospeak-<VERSION>.tgz SHA256SUMS
-gh release view v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak --json tagName,assets,targetCommitish
+  --notes-file release-notes-v<VERSION>.md
+gh release view v<VERSION> --repo LingoSpeak/livekit-plugins-lingospeak --json tagName,targetCommitish
 ```
 
-Tag form: the published `v0.1.0` is an annotated tag (tag object at the
-release commit); this runbook follows the `v0.1.0` precedent. Release
-notes must contain: changes since the previous tag; artifact names, sizes
-and SHA-256 for every asset (including the inner helper binary hash);
-`BUILD_COMMIT` and `RUNTIME_COMMIT`; platforms/slices (e.g. "macOS, arm64 +
-x86_64 helper") and known non-goals; a Supersedes line if this replaces a
-defective release. After creating the release, re-download one asset and
-re-hash it against `SHA256SUMS` before announcing. If
-release creation fails after the tag is pushed, do not move or delete the
-tag; fix the release creation instead `[INFERENCE]`.
+`--target` must resolve to `BUILD_COMMIT` (check `targetCommitish`
+in the output). Creating the release creates the `v<VERSION>` tag
+and starts the release workflow on it. The workflow rebuilds the
+five package files with the same fixed timestamps as Steps 2 and 3,
+refuses to publish any file whose SHA-256 differs from
+`.github/release-hashes/v<VERSION>.sha256`, publishes the Node
+tarball to npm with provenance, and attaches exactly the five
+manifest files to this release. No local files are attached by
+hand, and compiled helper programs are never attached. A hash
+mismatch fails the run and publishes nothing; the tag is never
+moved or reused, so fix forward with a new version (Step 9).
+
+Release notes must contain: changes since the previous tag; the
+five artifact names; `BUILD_COMMIT`; platforms and known non-goals;
+a Supersedes line if this replaces a defective release. After the
+run succeeds, re-download the run artifacts and re-hash them
+against the manifest before Step 7.
 
 ## Step 7: PyPI publish
 
-Upload the recorded assets with no rebuild, using your own PyPI API
-token (never committed or printed). Upload one package at a time and
-verify it before the next, so a refusal on the second leaves the first
-cleanly published and named:
+PyPI trusted publishing is not registered yet, so the workflow's
+PyPI jobs are skipped and the Python files are uploaded here from
+the exact files the tag run built, with no rebuild. Download the
+run artifacts and re-verify every hash against the manifest first;
+any mismatch stops the release. Then upload one package at a
+time, pipecat first, using your own PyPI API token (never
+committed or printed), and compare the registry digests before
+the next, so a refusal on the second leaves the first cleanly
+published and named:
 
 ```sh
+gh run download <RUN_ID> --repo LingoSpeak/livekit-plugins-lingospeak --dir /tmp/run-artifacts
+# re-hash every file under /tmp/run-artifacts and diff against
+# .github/release-hashes/v<VERSION>.sha256; stop on any difference
 TWINE_USERNAME=__token__ TWINE_PASSWORD=<your PyPI API token> \
-  "$BUILD_VENV/bin/twine" upload \
-  python/livekit-plugins-lingospeak/dist/*
-# verify: pip install livekit-plugins-lingospeak==<VERSION> in a clean venv
+  "$BUILD_VENV/bin/twine" upload /tmp/run-artifacts/pypi-pipecat/*
+# verify: the sha256 digests at
+# https://pypi.org/pypi/pipecat-lingospeak/<VERSION>/json match the manifest
 TWINE_USERNAME=__token__ TWINE_PASSWORD=<your PyPI API token> \
-  "$BUILD_VENV/bin/twine" upload \
-  python/pipecat-lingospeak/dist/*
-# verify: pip install pipecat-lingospeak==<VERSION> in a clean venv
+  "$BUILD_VENV/bin/twine" upload /tmp/run-artifacts/pypi-livekit/*
+# verify: the sha256 digests at
+# https://pypi.org/pypi/livekit-plugins-lingospeak/<VERSION>/json match the manifest
 ```
 
 Then verify from a clean venv: `pip install livekit-plugins-lingospeak==<VERSION>`
