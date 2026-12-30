@@ -769,17 +769,36 @@ def _start_generator_creation(
 
 
 async def _discard_generator_task(task: asyncio.Task | None) -> None:
-    """Closes a generator created by a failed start, if the thread finished one."""
+    """Closes a generator created by a failed start, if the thread finished one.
+
+    A cancellation while waiting is recorded and drained shielded:
+    the creation thread still finishes its generator, which is then
+    closed (collecting its helper) before the cancellation re-raises.
+    """
     if task is None:
         return
-    try:
-        generator = await asyncio.shield(task)
-    except BaseException:
+    failure: BaseException | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if failure is None:
+                failure = exc
+        except BaseException:
+            break
+    if not task.done() or task.cancelled() or task.exception() is not None:
+        if failure is not None:
+            raise failure
         return
     try:
-        await generator.aclose()
+        await task.result().aclose()
     except Exception:
         log.warning("failed to close generator from a failed start", exc_info=True)
+    except BaseException as exc:
+        if failure is None:
+            failure = exc
+    if failure is not None:
+        raise failure
 
 
 @dataclass
@@ -1990,7 +2009,15 @@ class LingospeakVideoGenerator(
         return segment if was_segment_open else None
 
     async def aclose(self) -> None:
-        """Closes the engine and its executor thread. Safe to call more than once."""
+        """Closes the engine and its executor thread. Safe to call more than once.
+
+        Every step is attempted even when the caller is cancelled
+        mid-close (job shutdown cancels its callbacks): a cancellation
+        during the metering close or the top-up drain is recorded, the
+        engine close still runs shielded to completion on the executor
+        so the helper process is collected, and the recorded failure
+        is re-raised only after the executor has shut down.
+        """
         if self._closed:
             return
         self._closed = True
@@ -2004,20 +2031,46 @@ class LingospeakVideoGenerator(
         self._release_feed_credit()
         if self._tap is not None:
             self._tap.close()
+        failure: BaseException | None = None
+
+        def _record(exc: BaseException) -> None:
+            nonlocal failure
+            if failure is None:
+                failure = exc
+
         try:
             if self.metering is not None:
                 try:
                     await self.metering.aclose()
                 except Exception as exc:
                     log.warning("hosted metering close failed: %s", exc)
+                except BaseException as exc:
+                    _record(exc)
             task = self._topup_task
             self._topup_task = None
             if task is not None and not task.done():
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            await self._run_engine(self._engine.close)
+                try:
+                    await asyncio.gather(task, return_exceptions=True)
+                except BaseException as exc:
+                    _record(exc)
+            try:
+                close_future = self._run_engine(self._engine.close)
+            except RuntimeError:
+                # The loop is closing (asyncgen finalizer during
+                # shutdown): run the bounded engine collect inline
+                # instead of leaving the helper behind.
+                self._engine.close()
+            else:
+                while not close_future.done():
+                    try:
+                        await asyncio.shield(close_future)
+                    except asyncio.CancelledError as exc:
+                        _record(exc)
         finally:
             self._executor.shutdown(wait=True)
+        if failure is not None:
+            raise failure
 
     def __aiter__(self) -> AsyncIterator[rtc.VideoFrame | rtc.AudioFrame | AudioSegmentEnd]:
         """Iterates published frames and segment ends (see the class docstring)."""
@@ -5841,23 +5894,26 @@ class LingospeakAvatarSession(_BaseAvatarSession):
         self._receiver = None
         worker_room, self._worker_room = self._worker_room, None
         self._started = False
-        failure: Exception | None = None
+        # BaseException, not Exception: a cancellation landing in the
+        # runner close (job shutdown cancels its callbacks) must not
+        # skip the generator close that collects the helper process.
+        failure: BaseException | None = None
         if runner is not None:
             try:
                 await runner.aclose()
-            except Exception as exc:
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         if generator is not None:
             try:
                 await generator.aclose()
-            except Exception as exc:
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         if worker_room is not None and worker_room.isconnected():
             try:
                 await worker_room.disconnect()
-            except Exception as exc:
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         if failure is not None:
@@ -6132,40 +6188,41 @@ class AvatarWorker(
         metering, self._metering = self._metering, None
         room, self._room = self._room, None
         self._started = False
-        failure: Exception | None = None
+        # BaseException, not Exception: a cancellation landing in an
+        # early close step (job shutdown cancels its callbacks) must
+        # not skip the later steps that collect the helper process.
+        failure: BaseException | None = None
         if runner is not None:
             try:
                 await runner.aclose()
-            except Exception as exc:
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         if generator is not None:
             try:
                 await generator.aclose()
-            except Exception as exc:
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         if metering is not None:
             # Already closed by the generator when there was one.
             try:
                 await metering.aclose()
-            except Exception as exc:
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         served_by_task, self._served_by_task = self._served_by_task, None
         if served_by_task is not None and not served_by_task.done():
             served_by_task.cancel()
             try:
-                await served_by_task
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
+                await asyncio.gather(served_by_task, return_exceptions=True)
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         if room is not None and room.isconnected():
             try:
                 await room.disconnect()
-            except Exception as exc:
+            except BaseException as exc:
                 if failure is None:
                     failure = exc
         if failure is not None:
