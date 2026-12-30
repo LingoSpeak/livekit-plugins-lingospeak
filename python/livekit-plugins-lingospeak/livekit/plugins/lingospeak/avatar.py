@@ -597,6 +597,14 @@ async def _connect_worker_room(
 # and when it is absent the attribute is simply not published.
 IMAGE_DIGEST_ENV_VAR = "LINGOSPEAK_IMAGE_DIGEST"
 
+# Seconds the served-by publish waits for the first picture and the
+# first sound of the call, and then for a quiet moment (the first
+# playback-finished), before it runs anyway. The whole wait is bounded
+# well under the shortest gate capture, so the values still land long
+# before the gate reads them at capture end.
+SERVED_BY_MEDIA_WAIT_S = 5.0
+SERVED_BY_QUIET_WAIT_S = 3.0
+
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -606,15 +614,39 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _prepared_helper_sha256(helper: Path) -> str | None:
+    """Helper digest prepared at image build in `<helper>.sha256`.
+
+    The file sits next to the helper binary, so the digest reaches the
+    worker without an environment name. An image build may write it
+    (and check it matches the helper); a missing or malformed file
+    yields None and the caller hashes the helper instead (long after
+    the call start; see the worker publish task).
+    """
+    try:
+        text = Path(str(helper) + ".sha256").read_text(encoding="utf-8")[:256]
+    except OSError:
+        return None
+    parts = text.strip().split()
+    if not parts:
+        return None
+    digest = parts[0].strip().lower()
+    if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+        return digest
+    return None
+
+
 def _served_by_attributes(config: LingospeakAvatarConfig) -> dict[str, str]:
     """Participant attributes identifying the build serving this worker.
 
     The keys are the flat served-by names the quality gate reads back:
-    `plugin_version` from this package, `helper_sha256` hashed from the
-    resolved helper binary at startup, and `image_digest` from the
-    `LINGOSPEAK_IMAGE_DIGEST` environment name when the deployment
-    supplied one. A value that cannot be known is omitted, never
-    invented, so a reader can refuse the call by the missing name.
+    `plugin_version` from this package, `helper_sha256` from the
+    `<helper>.sha256` file prepared at image build (hashed from the
+    resolved helper binary only when that file is missing or
+    malformed), and `image_digest` from the `LINGOSPEAK_IMAGE_DIGEST`
+    environment name when the deployment supplied one. A value that
+    cannot be known is omitted, never invented, so a reader can refuse
+    the call by the missing name.
     """
     attributes: dict[str, str] = {"plugin_version": __version__}
     try:
@@ -622,10 +654,14 @@ def _served_by_attributes(config: LingospeakAvatarConfig) -> dict[str, str]:
     except ValueError:
         helper = None
     if helper is not None:
-        try:
-            attributes["helper_sha256"] = _sha256_file(helper)
-        except OSError:
-            log.warning("served-by: helper binary %s could not be hashed", helper)
+        prepared = _prepared_helper_sha256(helper)
+        if prepared is not None:
+            attributes["helper_sha256"] = prepared
+        else:
+            try:
+                attributes["helper_sha256"] = _sha256_file(helper)
+            except OSError:
+                log.warning("served-by: helper binary %s could not be hashed", helper)
     image_digest = os.environ.get(IMAGE_DIGEST_ENV_VAR, "").strip()
     if image_digest:
         attributes["image_digest"] = image_digest
@@ -637,14 +673,21 @@ async def _publish_served_by_attributes(room, config: LingospeakAvatarConfig) ->
 
     Rooms/participants without an attribute setter (older test fakes)
     keep working unchanged; the attributes simply stay unpublished.
+    Any failure is logged and swallowed: reporting what build is
+    serving must never reach the call itself.
     """
-    setter = getattr(getattr(room, "local_participant", None), "set_attributes", None)
-    if not callable(setter):
-        return
-    attributes = await asyncio.to_thread(_served_by_attributes, config)
-    result = setter(attributes)
-    if inspect.isawaitable(result):
-        await result
+    try:
+        setter = getattr(getattr(room, "local_participant", None), "set_attributes", None)
+        if not callable(setter):
+            return
+        attributes = await asyncio.to_thread(_served_by_attributes, config)
+        result = setter(attributes)
+        if inspect.isawaitable(result):
+            await result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("served-by: attributes could not be published", exc_info=True)
 
 
 def _start_generator_creation(
@@ -3881,6 +3924,12 @@ class _CodecAvatarRunner(AvatarRunner):
             "video_pushed": 0,
             "video_flushed": 0,
         }
+        # Set once the first picture / first sound of the call has been
+        # pushed to the synchronizer. The worker's served-by publish
+        # waits on these so it never touches the helper before the
+        # call is visibly and audibly underway.
+        self._first_video_pushed = asyncio.Event()
+        self._first_audio_pushed = asyncio.Event()
 
     async def _forward_video(self) -> None:
         """The framework forwarding loop, with video held behind its audio.
@@ -3980,6 +4029,9 @@ class _CodecAvatarRunner(AvatarRunner):
                     if not synthesized:
                         self._playback_position += frame.duration
                     self._audio_playing = True
+                    _audio_ev = getattr(self, "_first_audio_pushed", None)
+                    if _audio_ev is not None:
+                        _audio_ev.set()
                 continue
 
             await self._av_sync.push(frame)
@@ -4023,6 +4075,9 @@ class _CodecAvatarRunner(AvatarRunner):
     async def _push_audio_frame(self, frame: rtc.AudioFrame) -> None:
         """Pushes one audio frame and accounts its playback position."""
         await self._av_sync.push(frame)
+        _audio_ev = getattr(self, "_first_audio_pushed", None)
+        if _audio_ev is not None:
+            _audio_ev.set()
         # Synthesized silence paired with a repeat is presented on the
         # track but was never pushed by the sender, so it does not count
         # toward the playback position reported back. (With a positive
@@ -4183,6 +4238,9 @@ class _CodecAvatarRunner(AvatarRunner):
         that a clear drops.
         """
         await self._av_sync.push(frame)
+        _video_ev = getattr(self, "_first_video_pushed", None)
+        if _video_ev is not None:
+            _video_ev.set()
         note = getattr(self._video_gen, "note_presented_frame", None)
         if callable(note):
             note(frame)
@@ -5758,6 +5816,8 @@ class AvatarWorker(
         self._disconnected: asyncio.Event | None = None
         self._started = False
         self._caller_presence_handlers: list = []
+        self._served_by_task: asyncio.Task | None = None
+        self._playback_finished_seen = asyncio.Event()
 
     @property
     def config(self) -> LingospeakAvatarConfig:
@@ -5833,7 +5893,6 @@ class AvatarWorker(
                 ),
                 _replace_room,
             )
-            await _publish_served_by_attributes(room, self._config)
             if generator_task is not None:
                 created_generator = await generator_task
                 self._runner, self._receiver, self._generator = _make_runner(
@@ -5854,13 +5913,74 @@ class AvatarWorker(
             self._caller_presence_handlers = _wire_caller_presence(
                 room, self._config, self._generator.metering
             )
+            try:
+                self.on(
+                    "playback_finished",
+                    lambda _ev: self._playback_finished_seen.set(),
+                )
+            except Exception:
+                pass
             await self._runner.start()
             self._started = True
+            # Served-by reporting runs in the background, only after
+            # the first picture and first sound are out (plus a quiet
+            # moment when one comes soon): reading the prepared digest
+            # file, any fallback hash, and the attribute round trip
+            # must not delay the first picture, shift the film start
+            # against the speech, or fail the call.
+            self._start_served_by_publish(room)
         except BaseException:
             if self._generator is None:
                 await _discard_generator_task(generator_task)
             await self.aclose()
             raise
+
+    async def _publish_served_by_background(self, room: rtc.Room) -> None:
+        """Waits for the call to be underway, then publishes served-by.
+
+        Waits until the runner has pushed the first picture and the
+        first sound (bounded by SERVED_BY_MEDIA_WAIT_S so a call
+        without speech still publishes), then until the first
+        playback-finished moment or SERVED_BY_QUIET_WAIT_S more,
+        promptly after the start either way, and never before the
+        first media is out. The publish itself never raises.
+        """
+        runner = self._runner
+        video_ev = getattr(runner, "_first_video_pushed", None)
+        audio_ev = getattr(runner, "_first_audio_pushed", None)
+        waits = [ev.wait() for ev in (video_ev, audio_ev) if ev is not None]
+        if waits:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*waits), timeout=SERVED_BY_MEDIA_WAIT_S
+                )
+            except TimeoutError:
+                pass
+        if not self._playback_finished_seen.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._playback_finished_seen.wait(),
+                    timeout=SERVED_BY_QUIET_WAIT_S,
+                )
+            except TimeoutError:
+                pass
+        await _publish_served_by_attributes(room, self._config)
+
+    def _start_served_by_publish(self, room: rtc.Room) -> None:
+        """Starts the background served-by publish if it has not run yet."""
+        if self._served_by_task is not None:
+            return
+        task = asyncio.ensure_future(self._publish_served_by_background(room))
+        self._served_by_task = task
+
+        def _done(done: asyncio.Task) -> None:
+            if done.cancelled() or done.exception() is None:
+                return
+            log.warning(
+                "served-by: background publish failed: %s", done.exception()
+            )
+
+        task.add_done_callback(_done)
 
     def _handle_generator_fatal(self) -> None:
         """Disconnects the worker room so `wait_closed()` returns promptly."""
@@ -5952,6 +6072,16 @@ class AvatarWorker(
             # Already closed by the generator when there was one.
             try:
                 await metering.aclose()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+        served_by_task, self._served_by_task = self._served_by_task, None
+        if served_by_task is not None and not served_by_task.done():
+            served_by_task.cancel()
+            try:
+                await served_by_task
+            except asyncio.CancelledError:
+                pass
             except Exception as exc:
                 if failure is None:
                     failure = exc
