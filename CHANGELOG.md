@@ -29,7 +29,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The release runbook no longer names the renderer program's repository,
   source layout, or build toolchain.
 - The companion renderer instructions name the helper tarballs on
-  release v0.3.0 (with SHA256SUMS) verified with plugin 0.3.16,
+  release v0.3.0 (with SHA256SUMS) verified with plugin 0.3.18,
   instead of a pairing that goes stale with every release.
 - When hosted metering stops (for example the billing service refuses
   an interval), the plugin now logs one error per call naming the stop
