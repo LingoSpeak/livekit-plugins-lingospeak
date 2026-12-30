@@ -314,9 +314,8 @@ SEGMENT_START_GATE_MAX_S = 0.6
 # Segment-head sound hold, in seconds: at a segment's start, while no
 # newer speaking picture has been drawn yet, the first sound waits for
 # its picture instead of playing under a repeated one, up to this long.
-# A cold engine's first batch draw is the slowest of the call (first
-# replies measured 180 ms median, worst over a second, in helper logs),
-# so without the hold the greeting's sound runs ahead of the mouth.
+# A cold engine's first batch draw is the slowest draw of the call, so
+# without the hold the greeting's sound runs ahead of the mouth.
 # Past the cap the held sound plays as before; nothing is bent or
 # faded, and mid-segment held sound is unchanged.
 SEGMENT_HEAD_SOUND_HOLD_MAX_S = 0.25
