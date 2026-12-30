@@ -539,6 +539,66 @@ def test_a_flush_releases_a_push_waiting_for_feed_credit():
     asyncio.run(scenario())
 
 
+class _StarvingRestEngine(PausingEngine):
+    """Draws three speech pictures, then rest pictures with the idle
+    picture's bytes on every poke, rest-drawn and idle alternating."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+        self.rest_drawn = False
+        self.alternate = False
+
+    def pump_frames(self, presented=None):
+        chunks, flushed = self.replies[0] if self.replies else ([], False)
+        if self.position < 3 and len(chunks) > self.position:
+            k = self.position
+            self.position += 1
+            return [self._frame(k, chunks[k], speech=True)]
+        if self.position >= 3:
+            self.rest_drawn = True
+            self.alternate = not self.alternate
+            if self.alternate:
+                return [self._frame(255, array("f", bytes(4 * CHUNK)), speech=False)]
+            return [self.idle_frame()]
+        return []
+
+    def idle_frame(self, presented=None):
+        return self._frame(255, array("f", bytes(4 * CHUNK)), idle=True)
+
+
+def test_a_reply_starved_with_only_rest_pictures_still_presents():
+    """Mid-reply, a starved engine hands the same rest bytes on every
+    poke, rest-drawn and idle alike. Presenting those rest pictures
+    paced (instead of dropping each repeat as a closing duplicate)
+    keeps the reply presenting."""
+
+    async def scenario():
+        engine = _StarvingRestEngine()
+        async with _Run(engine) as run:
+
+            async def until(predicate, timeout=30):
+                # Wait for the state itself, however long the machine
+                # takes to reach it; only the generous bound is timed.
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return True
+                    await asyncio.sleep(0.02)
+                return predicate()
+
+            # Feeding past the credit bound needs presentations and
+            # held-sound takes to keep crediting; a starved reply whose
+            # rest pictures are all dropped never credits them and
+            # this push never returns.
+            await asyncio.wait_for(_push(run.gen, _speech(40)), timeout=30)
+            assert await until(lambda: engine.rest_drawn and len(run.items) >= 8)
+            seen = len(run.items)
+            assert await until(lambda: len(run.items) >= seen + 3, timeout=15)
+        return run
+
+    asyncio.run(scenario())
+
+
 def test_two_sessions_stalling_together_insert_no_silence():
     """Two sessions at once, both engines pausing mid-reply.
 

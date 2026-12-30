@@ -2341,29 +2341,47 @@ class LingospeakVideoGenerator(
                     and frame_serial <= self._last_yielded_serial
                 ):
                     continue
+                # The closing-digest drops below belong to the drain
+                # after an interrupt, when no started segment is
+                # presenting. Mid-reply at a frozen anchor a starved
+                # engine hands out the same rest bytes on every poke,
+                # rest-drawn and idle alike; dropping each repeat
+                # there loops with no yield and no feed credit and
+                # starves the reply it belongs to, so presenting
+                # frames present paced instead.
+                presenting_segment = self._yield_segment()
+                presenting = (
+                    presenting_segment is not None
+                    and presenting_segment.started
+                    and not presenting_segment.end_pending
+                )
                 if not frame.idle and not frame.is_speech:
-                    # A closing picture already presented in this drain
-                    # episode (a second interrupt regenerated the same
-                    # closing batch from the same anchor): showing it
-                    # again would send the film backwards.
-                    digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
-                    if digest in self._presented_closing:
-                        continue
-                    self._presented_closing.add(digest)
+                    if not presenting:
+                        # A closing picture already presented in this drain
+                        # episode (a second interrupt regenerated the same
+                        # closing batch from the same anchor): showing it
+                        # again would send the film backwards.
+                        digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                        if digest in self._presented_closing:
+                            continue
+                        self._presented_closing.add(digest)
                 elif frame.idle and self._presented_closing:
-                    # A rest frame drawn after a second stop rewound
-                    # the helper to the same anchor repeats a closing
-                    # picture already presented in this episode (the
-                    # same bytes): presenting it sends the film
-                    # backwards and would end the episode for the
-                    # regenerated closing batch behind it. Drop it and
-                    # keep the episode; a rest frame drawn past the
-                    # presented set has a new digest and presents,
-                    # ending the episode as before.
-                    digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
-                    if digest in self._presented_closing:
-                        continue
-                    self._presented_closing.clear()
+                    if presenting:
+                        self._presented_closing.clear()
+                    else:
+                        # A rest frame drawn after a second stop rewound
+                        # the helper to the same anchor repeats a closing
+                        # picture already presented in this episode (the
+                        # same bytes): presenting it sends the film
+                        # backwards and would end the episode for the
+                        # regenerated closing batch behind it. Drop it and
+                        # keep the episode; a rest frame drawn past the
+                        # presented set has a new digest and presents,
+                        # ending the episode as before.
+                        digest = hashlib.blake2b(frame.bgra, digest_size=16).digest()
+                        if digest in self._presented_closing:
+                            continue
+                        self._presented_closing.clear()
                 elif self._presented_closing:
                     # Speech presented again: the closing episode is
                     # over, so a later interrupt's closing pictures
