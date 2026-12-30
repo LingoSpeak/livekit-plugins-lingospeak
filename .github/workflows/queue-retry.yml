@@ -1,0 +1,34 @@
+name: Retry jobs that never got a runner
+
+# Hosted macOS jobs are sometimes cancelled with zero steps after about
+# 15 minutes queued because no runner was ever assigned. scripts/
+# rerun_lost_runners.py reruns such a run's failed jobs once (first
+# attempt only, and only when every job that did not pass lost its
+# runner this way), so the job gets its run without masking a real
+# failure. See that script for the exact signature and guards.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: queue-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Rerun lost-runner runs once
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rerun runs whose only failed jobs never got a runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          QUEUE_RETRY_WORKFLOW: ci.yml
+        run: python3 scripts/rerun_lost_runners.py
