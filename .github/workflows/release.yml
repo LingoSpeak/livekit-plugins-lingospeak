@@ -1,25 +1,27 @@
 # Release publishing for livekit-plugins-lingospeak, on a version tag.
 #
-# Trusted publishing: no PyPI or npm credential is stored anywhere.
-# The publish jobs exchange the workflow's short-lived identity
-# token for a registry token (PyPI trusted publishing, npm trusted
-# publishing with provenance). Before the first tagged release, the
-# owner registers this workflow as a trusted publisher in both
-# registries (see the owner steps kept with the release record):
+# Trusted publishing: no npm credential is stored anywhere.
+# npm trusted publishing with provenance is registered for
+# @lingospeak/livekit-plugin-lingospeak: organization or user
+# LingoSpeak, repository livekit-plugins-lingospeak, workflow
+# release.yml, environment npm. The registration stays pending
+# until this workflow publishes once.
 #
-# - PyPI, for each project (livekit-plugins-lingospeak and
-#   pipecat-lingospeak): owner LingoSpeak, repository
-#   livekit-plugins-lingospeak, workflow release.yml,
-#   environment pypi.
-# - npm, for @lingospeak/livekit-plugin-lingospeak: organization or
-#   user LingoSpeak, repository livekit-plugins-lingospeak,
-#   workflow release.yml, environment npm.
+# PyPI trusted publishing is not registered yet (owner LingoSpeak,
+# repository livekit-plugins-lingospeak, workflow release.yml,
+# environment pypi, for livekit-plugins-lingospeak and for
+# pipecat-lingospeak). The publish-pypi jobs therefore stay gated
+# by the repository variable TRUSTED_PUBLISHING_READY and are
+# skipped; the PyPI files are uploaded separately from the exact
+# files built and hashed here (see RELEASE.md Step 7).
 #
-# The publish jobs run only when the repository variable
-# TRUSTED_PUBLISHING_READY is set to "true", which the owner sets
-# after every registration above exists. Until then the publish
-# jobs are skipped, nothing is uploaded, and the verify and build
-# jobs decide the result. See RELEASE.md.
+# Hash gate: the publish jobs consume only the files built by the
+# build jobs in this same run, and a build job fails before any
+# upload unless every built file hash-matches the committed
+# manifest .github/release-hashes/v<VERSION>.sha256. The builds
+# are reproducible (SOURCE_DATE_EPOCH and file mtimes fixed to
+# 1798588800, Node pinned), so the inspected local files and the
+# files built here are byte-identical. See RELEASE.md.
 #
 # The tag must be the bare version with a v prefix (v0.3.16), equal
 # to the single version literal in
@@ -74,13 +76,40 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Fix timestamps for reproducible bytes
+        run: |
+          find python/livekit-plugins-lingospeak python/pipecat-lingospeak \
+            -type f -not -path "*/dist/*" -not -path "*/__pycache__/*" \
+            -print0 | xargs -0 touch -d @1798588800
       - name: Build wheels and sdists, check them
+        env:
+          SOURCE_DATE_EPOCH: "1798588800"
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r python/livekit-plugins-lingospeak/requirements-dev.txt
           python -m build --outdir dist-livekit python/livekit-plugins-lingospeak
           python -m build --outdir dist-pipecat python/pipecat-lingospeak
           python -m twine check ./dist-livekit/* ./dist-pipecat/*
+      - name: Refuse files that do not match the inspected hashes
+        run: |
+          MANIFEST=".github/release-hashes/${GITHUB_REF_NAME}.sha256"
+          test -f "$MANIFEST"
+          expected=$(grep -v '^#' "$MANIFEST" | grep -v '\.tgz$' | grep -c . | tr -d ' ')
+          built=$(find dist-livekit dist-pipecat -type f | wc -l | tr -d ' ')
+          echo "manifest python files=$expected built files=$built"
+          test "$expected" = "$built"
+          while read -r want file; do
+            case "$want" in '#'*) continue;; "") continue;; esac
+            case "$file" in *.tgz) continue;; esac
+            found=""
+            for candidate in dist-livekit/* dist-pipecat/*; do
+              if [ "$(basename "$candidate")" = "$file" ]; then found="$candidate"; fi
+            done
+            test -n "$found"
+            got=$(sha256sum "$found" | cut -d' ' -f1)
+            echo "$file expected=$want built=$got"
+            test "$got" = "$want"
+          done < "$MANIFEST"
           python scripts/check_wheel_import.py
       - name: Upload the LiveKit package files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -102,7 +131,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "22.24.0"
           cache: npm
           cache-dependency-path: nodejs/livekit-plugins-lingospeak/package-lock.json
       - name: Build and pack
@@ -110,8 +139,20 @@ jobs:
         run: |
           npm ci
           npm run build
-          npm pack
+          find . -type f -not -path "./node_modules/*" -print0 \
+            | xargs -0 touch -d @1798588800
+          npm pack --ignore-scripts
           ls -l ./*.tgz
+      - name: Refuse a tarball that does not match the inspected hash
+        working-directory: nodejs/livekit-plugins-lingospeak
+        run: |
+          MANIFEST="../../.github/release-hashes/${GITHUB_REF_NAME}.sha256"
+          test -f "$MANIFEST"
+          TARBALL=$(ls ./*.tgz)
+          want=$(awk -v f="$(basename "$TARBALL")" '$1 !~ /^#/ && $2 == f {print $1}' "$MANIFEST")
+          got=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+          echo "$TARBALL expected=$want built=$got"
+          test -n "$want" && test "$got" = "$want"
       - name: Upload the Node tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -162,7 +203,6 @@ jobs:
 
   publish-npm:
     name: Publish the Node package to npm (trusted publishing)
-    if: vars.TRUSTED_PUBLISHING_READY == 'true'
     needs: build-node
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -196,7 +236,7 @@ jobs:
 
   github-release:
     name: GitHub release with the published files
-    needs: [publish-pypi-livekit, publish-pypi-pipecat, publish-npm]
+    needs: [publish-npm]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

@@ -12,32 +12,36 @@ is run by hand from a clean checkout; the CI and daily workflows run
 checks only and publish nothing. `scripts/sync_version.py` derives and checks the Pipecat and Node
 version surfaces from `version.py` (see "Single version source" below).
 
-## Trusted publishing (prepared, not yet registered)
+## Trusted publishing and the hash gate
 
-`.github/workflows/release.yml` publishes on a `vX.Y.Z` tag with no
-stored credential: PyPI trusted publishing for both Python projects
-(environment `pypi`) and npm trusted publishing with provenance for
-the Node package (environment `npm`). It builds the same wheels,
-sdists and Node tarball as the steps below, verifies that the tag
-equals `version.py`, and attaches the files to the GitHub release.
-The renderer tarballs still come from the steps below, built from
-the runtime repository.
+`.github/workflows/release.yml` publishes on a `vX.Y.Z` tag. The npm
+publish job uses npm trusted publishing with provenance (registered:
+owner `LingoSpeak`, repository `livekit-plugins-lingospeak`, workflow
+`release.yml`, environment `npm`); no npm credential is stored
+anywhere, and no token is set in the publish environment. PyPI
+trusted publishing is not registered yet (same owner, repository,
+workflow, and environment `pypi`, for both Python projects), so the
+workflow's PyPI publish jobs stay gated by the repository variable
+`TRUSTED_PUBLISHING_READY` and are skipped; the PyPI files are
+uploaded separately in Step 7 from the exact files the workflow
+built. The owner registers the PyPI trusted publishers once, after
+which the variable is set to `true` and the workflow publishes to
+PyPI itself. The workflow builds the same wheels, sdists and Node
+tarball as the steps below, verifies that the tag equals
+`version.py`, and attaches the files to the GitHub release. Compiled
+helper programs are never attached to a release.
 
-Owner registration, once, before the first tagged release (no
-registration exists yet): PyPI pending trusted publisher for
-`livekit-plugins-lingospeak` and for `pipecat-lingospeak` (owner
-`LingoSpeak`, repository `livekit-plugins-lingospeak`, workflow
-`release.yml`, environment `pypi`), and an npm trusted-publisher
-configuration for `@lingospeak/livekit-plugin-lingospeak` (same
-owner, repository, workflow, and environment `npm`).
-
-The publish jobs run only when the repository variable
-`TRUSTED_PUBLISHING_READY` is set to `true` (repository Settings,
-Variables). The owner sets it once, after all of the registrations
-above exist; until then the publish jobs are skipped and a tag run
-is decided by the verify and build jobs alone, so an ordinary tag
-no longer turns the workflow red. Until the variable is set, Steps
-7 and 8 below remain the manual fallback.
+Hash gate, before the tag: build the five package files locally
+(Steps 2 and 3) with timestamps fixed to epoch 1798588800
+(`SOURCE_DATE_EPOCH=1798588800` for the Python builds, every package
+file's mtime set to that epoch before building or packing, Node
+pinned to 22.24.0 for the pack), inspect the files, and commit their
+SHA-256 list as `.github/release-hashes/v<VERSION>.sha256`
+(comments start with `#`). That manifest file is not shipped in any
+package. In the tag run, each build job rebuilds with the same fixed
+timestamps and refuses to continue unless every built file's hash
+matches the manifest; the publish jobs then publish only the files
+built in that same run. A mismatch publishes nothing.
 
 ## Artifacts in one cut
 
@@ -354,7 +358,9 @@ and import prints `<VERSION>`; likewise for `pipecat-lingospeak`.
 
 ## Step 8: npm publish
 
-Publish the recorded tarball under the scoped name
+Fallback only: the normal route is the release workflow's trusted
+publish of the recorded tarball (no stored credential). To publish
+by hand instead, publish the recorded tarball under the scoped name
 `@lingospeak/livekit-plugin-lingospeak` (already the name in
 `package.json`), using your own npm credentials. With a token in
 `NODE_AUTH_TOKEN`, npm reads it only through an `.npmrc` mapping —

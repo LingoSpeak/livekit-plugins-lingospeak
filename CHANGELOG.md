@@ -54,6 +54,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`playback_position`, `synchronized_transcript`), the form the avatar
   worker sends.
 
+## [0.3.19] - 2026-12-30
+
+### Changed
+
+- The served-by notice is published after the first picture and sound
+  instead of during start, so reporting can no longer delay the first
+  frame. A helper digest file prepared next to the helper program is
+  used when present.
+
+### Fixed
+
+- If the avatar helper program dies during a call, the plugin now
+  restarts it inside the same call, bounded by a one-minute window,
+  instead of the session ending with it.
+- After an interruption, queued closing pictures now present in the
+  order they were drawn and never twice in one close, including when
+  a second interruption lands while a close is presenting. On slow
+  machines the close no longer loses pictures behind rest frames.
+
 ## [0.3.16] - 2026-12-28
 
 ### Fixed
