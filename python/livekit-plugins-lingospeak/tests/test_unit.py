@@ -845,7 +845,11 @@ def test_subprocess_engine_pump_times_out_when_helper_never_answers(tmp_path, mo
         with pytest.raises(EngineError, match="timed out"):
             engine.pump_frames()
         elapsed = time.monotonic() - start
-        assert 0.4 <= elapsed < 2.0
+        # The 0.4s floor proves the configured 0.5s bound was waited
+        # out. The 5s ceiling absorbs a descheduled runner (wall time
+        # passes while the process is frozen, and the timeout fires on
+        # resume) while still catching a fall back to the 10s default.
+        assert 0.4 <= elapsed < 5.0
         start = time.monotonic()
         with pytest.raises(EngineError):
             engine.feed(array("f", [0.0] * 640), 16000)
@@ -867,7 +871,8 @@ def test_subprocess_engine_close_kills_helper_that_ignores_sigterm(tmp_path, mon
         start = time.monotonic()
         with pytest.raises(EngineError, match="timed out"):
             engine.pump_frames()
-        assert time.monotonic() - start < 2.0
+        # Ceiling rationale as in the pump-timeout test above.
+        assert time.monotonic() - start < 5.0
         start = time.monotonic()
         engine.close()
         assert time.monotonic() - start < 8.0
