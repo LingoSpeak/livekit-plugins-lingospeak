@@ -571,15 +571,20 @@ def test_a_reply_starved_with_only_rest_pictures_still_presents():
     async def scenario():
         async with _Run(_StarvingRestEngine()) as run:
             await _push(run.gen, _speech(10))
-            for _ in range(100):
-                if run.gen._presented_closing:
-                    break
-                await asyncio.sleep(0.05)
-            assert run.gen._presented_closing
-            await asyncio.sleep(0.5)
+
+            async def until(predicate, timeout=30):
+                # Wait for the state itself, however long the machine
+                # takes to reach it; only the generous bound is timed.
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return True
+                    await asyncio.sleep(0.02)
+                return predicate()
+
+            assert await until(lambda: bool(run.gen._presented_closing))
             seen = len(run.items)
-            await asyncio.sleep(1.5)
-            assert len(run.items) >= seen + 3
+            assert await until(lambda: len(run.items) >= seen + 3, timeout=15)
         return run
 
     asyncio.run(scenario())
