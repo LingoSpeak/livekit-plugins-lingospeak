@@ -761,12 +761,12 @@ def test_pace_caps_its_debt_at_one_interval():
 
 
 def test_a_slow_consumer_leaves_pictures_out_and_keeps_the_sound_whole():
-    """A consumer taking 55 ms per item puts pacing debt past one
-    interval: queued pictures are then left out (held sound plays,
+    """A consumer taking 95 ms per item puts pacing debt past two
+    intervals: queued pictures are then left out (held sound plays,
     late pictures drop within the lag bound) instead of presentation
     bursting or re-basing its due times. The sound stays whole and
     the mouth ends in step."""
-    pcm = _speech(75)
+    pcm = _speech(50)
     items: list = []
 
     async def scenario():
@@ -782,7 +782,7 @@ def test_a_slow_consumer_leaves_pictures_out_and_keeps_the_sound_whole():
                 if isinstance(item, AudioSegmentEnd):
                     ended.set()
                     return
-                await asyncio.sleep(0.055)
+                await asyncio.sleep(0.095)
 
         task = asyncio.create_task(consume())
         await asyncio.sleep(0.1)
@@ -813,5 +813,5 @@ def test_a_slow_consumer_leaves_pictures_out_and_keeps_the_sound_whole():
             mouth.append((round(samples / SLOT_SAMPLES) - 1, item.data[0]))
     assert all(picture <= slot for slot, picture in mouth)
     assert _new_picture_lags([(0, s, p) for s, p in mouth]) <= LATE_PICTURE_MAX_LAG_SLOTS
-    assert mouth[-1] == (74 + TAIL, 74 + TAIL)
-    assert [e.playback_position for e in finished] == [pytest.approx(3.4)]
+    assert mouth[-1] == (49 + TAIL, 49 + TAIL)
+    assert [e.playback_position for e in finished] == [pytest.approx(2.4)]

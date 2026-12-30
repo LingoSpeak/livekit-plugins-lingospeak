@@ -2235,14 +2235,16 @@ class LingospeakVideoGenerator(
                 if (
                     getattr(queued, "is_speech", False)
                     and self._next_due is not None
-                    and self._next_due < time.monotonic() - self._pace_interval()
+                    and self._next_due
+                    < time.monotonic() - 2 * self._pace_interval()
                     and self._unheard
                     and self._unheard[0][0] is self._yield_segment()
                     and self._held_sound_segment() is not None
                 ):
-                    # Pacing debt past one interval: leave the queued
-                    # picture out for now and play the next sound under
-                    # the held picture at the anchored pace instead.
+                    # Pacing debt past two intervals (80 ms): leave the
+                    # queued picture out for now and play the next
+                    # sound under the held picture at the anchored
+                    # pace instead.
                     # The picture stays queued and pops as late once
                     # its sound has played (dropped within the lag
                     # bound); normal presentation resumes when due
