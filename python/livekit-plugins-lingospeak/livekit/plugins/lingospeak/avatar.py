@@ -3958,6 +3958,9 @@ class LingospeakVideoGenerator(
         serial = getattr(frame, "_lingospeak_serial", None)
         if serial is not None:
             setattr(video, "_lingospeak_serial", serial)
+        _seg = self._yield_segment()
+        if _seg is not None and not frame.idle:
+            setattr(video, "_lingospeak_slot", _seg.heard_frames - 1)
         return video
 
     def _to_audio_frame(self, frame) -> rtc.AudioFrame | None:
@@ -4204,6 +4207,20 @@ class _CodecAvatarRunner(AvatarRunner):
 
     async def _push_audio_frame(self, frame: rtc.AudioFrame) -> None:
         """Pushes one audio frame and accounts its playback position."""
+        if not getattr(frame, "_lingospeak_silence", False) and not getattr(
+            self, "_first_sound_logged", False
+        ):
+            # One ordinary line per answer: when the first sound was
+            # handed to the synchronizer, the played-sound reference
+            # the first-picture line below is measured against.
+            self._first_sound_logged = True
+            self._first_sound_t = time.monotonic()
+            self._first_sound_seg = getattr(self, "_first_sound_seg", -1) + 1
+            log.info(
+                "firstsoundplayed seg=%d t=%.3f",
+                self._first_sound_seg,
+                self._first_sound_t,
+            )
         await self._av_sync.push(frame)
         _audio_ev = getattr(self, "_first_audio_pushed", None)
         if _audio_ev is not None:
@@ -4368,6 +4385,16 @@ class _CodecAvatarRunner(AvatarRunner):
         that a clear drops.
         """
         await self._av_sync.push(frame)
+        if getattr(frame, "_lingospeak_slot", None) == 0:
+            _t = time.monotonic()
+            _delta = (_t - self._first_sound_t) * 1000 if hasattr(self, "_first_sound_t") else -1
+            log.info(
+                "firstpicturepushed seg=%d t=%.3f slot=0 delta_after_firstsound_ms=%.0f",
+                getattr(self, "_first_sound_seg", -1),
+                _t,
+                _delta,
+            )
+            self._first_sound_logged = False
         _video_ev = getattr(self, "_first_video_pushed", None)
         if _video_ev is not None:
             _video_ev.set()
