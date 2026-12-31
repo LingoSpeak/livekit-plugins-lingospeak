@@ -115,7 +115,11 @@ def main():
         if run.get("conclusion") not in ("failure", "cancelled"):
             continue
         candidates.append(run)
-    candidates.sort(key=lambda run: run.get("created_at") or "")
+    # Freshest first: a lost run someone is waiting on (usually a pull
+    # request) must not sit behind older lost runs when the per-tick
+    # rerun cap is reached. Older lost runs stay inside the lookback
+    # window and are picked up by later ticks.
+    candidates.sort(key=lambda run: run.get("created_at") or "", reverse=True)
 
     reruns = 0
     for run in candidates:
