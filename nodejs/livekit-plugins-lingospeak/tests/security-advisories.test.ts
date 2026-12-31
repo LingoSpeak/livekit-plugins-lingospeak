@@ -54,7 +54,10 @@ describe("advisory overrides", () => {
     };
     // glob carries no direct override: the tool that brings it in is
     // pinned instead, so the glob jump comes from that tool's own range.
-    expect(manifest.overrides?.glob, "glob must not be overridden directly").toBeUndefined();
+    expect(
+      manifest.overrides?.glob,
+      "glob must not be overridden directly",
+    ).toBeUndefined();
     const toolOverride = manifest.overrides?.[GLOB_TOOL];
     expect(toolOverride, `missing override for ${GLOB_TOOL}`).toBeDefined();
     expect(toolOverride).toMatch(/^\d+\.\d+\.\d+$/);
