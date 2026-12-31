@@ -29,6 +29,7 @@ CHUNK = RATE * 40 // 1000
 LOOKAHEAD = 4
 PLAYOUT = 2
 SLOW_DRAW = 0.35
+COLD_DRAW = 0.5
 
 
 def _frame(tag, *, speech=False, idle=False, ends=False):
@@ -275,11 +276,21 @@ def test_midsegment_slow_poke_does_not_stall_capture():
     # (300-850 ms behind-schedule lines on prod, 2026-12-18 sweep);
     # the producer branch must keep presenting paced repeats until
     # the background poke queues real frames.
+    # Measured past the loop delay in the same window, like the
+    # first-speech test above: a stuttering runner delays the recording
+    # consumer and the probe alike, while the unfixed ~0.7 s hole came
+    # from a poke queued in the executor, which leaves the loop free,
+    # so the excess (and the 2 * SLOW_DRAW drawing bound) still fails it.
+    delays = []
     video_times, video_tags, audio_count, marks = asyncio.run(
-        _run_scenario(SlowTransitionEngine(slow_mid=True))
+        _run_scenario(SlowTransitionEngine(slow_mid=True), delays=delays)
     )
     gap = _max_gap(video_times, marks["push1"] + 1.5, marks["push1"] + 3.5)
-    assert gap < 0.2, f"mid-segment slow-poke gap {gap:.3f}s"
+    _assert_gap_is_cadence(
+        gap,
+        _max_loop_delay(delays, marks["push1"] + 1.5, marks["push1"] + 3.5),
+        2 * SLOW_DRAW,
+    )
     assert audio_count > 0
     presented_speech = {
         tag
@@ -661,14 +672,14 @@ class ColdEngine(SlowTransitionEngine):
     def pump_frames(self, presented=None):
         if self._cold_pump_pending:
             self._cold_pump_pending = False
-            time.sleep(0.5)
+            time.sleep(COLD_DRAW)
             return [_frame(255, idle=True)]
         return super().pump_frames(presented)
 
     def idle_frame(self, presented=None):
         if self._cold_idle_pending:
             self._cold_idle_pending = False
-            time.sleep(0.5)
+            time.sleep(COLD_DRAW)
         return super().idle_frame(presented)
 
 
@@ -694,22 +705,35 @@ def test_warmup_pays_cold_draws_before_first_frame():
                     if len(times) >= 6:
                         return
 
+        delays = []
+        probe_stop = asyncio.Event()
         consumer = asyncio.create_task(consume())
+        probe_task = asyncio.create_task(_record_loop_delays(delays, probe_stop))
         started = time.monotonic()
         try:
             await asyncio.wait_for(consumer, timeout=10)
         finally:
+            probe_stop.set()
             await gen.aclose()
             if not consumer.done():
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
-        return started, times
+            await asyncio.gather(probe_task, return_exceptions=True)
+        return started, times, delays
 
-    started, times = asyncio.run(scenario())
+    started, times, delays = asyncio.run(scenario())
     assert len(times) >= 6
     assert times[0] - started >= 0.8
+    # Past the loop delay in the same window, like the tests above: a
+    # stuttering runner delays the recording consumer and the probe
+    # alike. The unfixed post-warmup gap waited out the COLD_DRAW idle
+    # draw (0.5 s plus a pace slot), so it fails the excess bound when
+    # the draw was awaited in the executor and the COLD_DRAW drawing
+    # bound when the draw blocked the loop itself.
     gap = _max_gap(times, times[0], times[-1])
-    assert gap < 0.2, f"post-warmup yield gap {gap:.3f}s"
+    _assert_gap_is_cadence(
+        gap, _max_loop_delay(delays, times[0], times[-1]), COLD_DRAW
+    )
 
 
 def test_slow_idle_draw_does_not_stall_capture():
