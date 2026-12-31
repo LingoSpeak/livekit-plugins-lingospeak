@@ -869,7 +869,9 @@ def test_subprocess_engine_close_kills_helper_that_ignores_sigterm(tmp_path, mon
     engine = SubprocessEngine(_write_fake_helper(tmp_path), "unused.lsavatar", io_timeout=0.5)
     try:
         start = time.monotonic()
-        with pytest.raises(EngineError, match="timed out"):
+        # The message names the configured 0.5s io timeout used on every
+        # attempt, whatever the runner's wall clock did meanwhile.
+        with pytest.raises(EngineError, match="timed out after 0.5s"):
             engine.pump_frames()
         # Ceiling rationale as in the pump-timeout test above.
         assert time.monotonic() - start < 5.0
