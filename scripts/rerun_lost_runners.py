@@ -96,11 +96,14 @@ def _gh_api(path, write=False):
 def main():
     repo = os.environ["GITHUB_REPOSITORY"]
     workflow = os.environ.get("QUEUE_RETRY_WORKFLOW", "ci.yml")
-    window_hours = float(os.environ.get("QUEUE_RETRY_WINDOW_HOURS", "6"))
+    # Scheduled ticks can arrive many hours late (or not at all), so the
+    # lookback must span well over a day: a 6-hour window expires before
+    # the next delivered tick and the lost run is never revisited.
+    window_hours = float(os.environ.get("QUEUE_RETRY_WINDOW_HOURS", "48"))
     max_reruns = int(os.environ.get("QUEUE_RETRY_MAX_PER_TICK", "3"))
 
     listing = _gh_api(
-        f"repos/{repo}/actions/workflows/{workflow}/runs?per_page=30"
+        f"repos/{repo}/actions/workflows/{workflow}/runs?per_page=100"
     )
     if listing is None:
         return 1
