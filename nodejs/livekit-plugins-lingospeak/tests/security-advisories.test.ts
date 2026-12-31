@@ -1,12 +1,15 @@
 /**
  * Dependency advisory regression test.
  *
- * Two moderate advisories affected a transitive dependency used only by an
- * upstream package's build-time checking (see SECURITY.md at the repo
- * root for the reachability note). The fix declared here is exact-version
- * install overrides, reflected in the lockfile. This test fails if the
- * overrides are dropped, if the lockfile resolves the affected packages
- * back into a vulnerable range, or if shipped source ever imports them.
+ * Moderate and low advisories affected a transitive dependency used only
+ * by an upstream package's build-time checking (see SECURITY.md at the
+ * repo root for the reachability note). The fix declared here is
+ * exact-version install overrides, reflected in the lockfile: glob is
+ * not overridden directly; the build tool that brings it in,
+ * @livekit/throws-transformer, is pinned to the release that depends on
+ * a fixed glob range. This test fails if the overrides are dropped, if
+ * the lockfile resolves the affected packages back into a vulnerable
+ * range, or if shipped source ever imports them.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -17,11 +20,18 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const NODE_DIR = join(REPO_ROOT, "nodejs/livekit-plugins-lingospeak");
 const SRC_DIR = join(NODE_DIR, "src");
 
-// First fixed releases: glob > 14.0.5, minimatch > 11.0.7.
+// First fixed releases: glob >= 15.0.14, minimatch > 11.0.7. The glob
+// floor is the later of its two fixed releases: one advisory covers
+// ranges up to 15.0.4, the other everything below 15.0.14.
 const FIXED_FROM: Record<string, [number, number, number]> = {
-  glob: [14, 0, 6],
+  glob: [15, 0, 14],
   minimatch: [11, 0, 8],
 };
+
+// The build tool that brings glob in, pinned to its first release that
+// depends on a fixed glob range (glob ^15.0.1, resolving to >= 15.0.14).
+const GLOB_TOOL = "@livekit/throws-transformer";
+const GLOB_TOOL_MINIMUM: [number, number, number] = [0, 1, 9];
 
 function parseVersion(version: string): [number, number, number] {
   const parts = version.split(".").map((part) => Number.parseInt(part, 10));
@@ -42,12 +52,17 @@ describe("advisory overrides", () => {
     const manifest = JSON.parse(readFileSync(join(NODE_DIR, "package.json"), "utf8")) as {
       overrides?: Record<string, string>;
     };
-    for (const [name, minimum] of Object.entries(FIXED_FROM)) {
-      const override = manifest.overrides?.[name];
-      expect(override, `missing override for ${name}`).toBeDefined();
-      expect(override).toMatch(/^\d+\.\d+\.\d+$/);
-      expect(atLeast(override!, minimum)).toBe(true);
-    }
+    // glob carries no direct override: the tool that brings it in is
+    // pinned instead, so the glob jump comes from that tool's own range.
+    expect(manifest.overrides?.glob, "glob must not be overridden directly").toBeUndefined();
+    const toolOverride = manifest.overrides?.[GLOB_TOOL];
+    expect(toolOverride, `missing override for ${GLOB_TOOL}`).toBeDefined();
+    expect(toolOverride).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(atLeast(toolOverride!, GLOB_TOOL_MINIMUM)).toBe(true);
+    const override = manifest.overrides?.minimatch;
+    expect(override, "missing override for minimatch").toBeDefined();
+    expect(override).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(atLeast(override!, FIXED_FROM.minimatch!)).toBe(true);
   });
 
   it("package-lock.json resolves the affected packages out of the vulnerable ranges", () => {
@@ -64,6 +79,12 @@ describe("advisory overrides", () => {
       const resolved = lock.packages[`node_modules/${name}`]?.version;
       expect(resolved, `lockfile has no node_modules/${name}`).toBeDefined();
       expect(atLeast(resolved!, minimum)).toBe(true);
+    }
+    // Directly overridden packages resolve exactly to their override;
+    // glob resolves through the pinned tool's own declared range.
+    for (const name of ["minimatch", GLOB_TOOL]) {
+      const resolved = lock.packages[`node_modules/${name}`]?.version;
+      expect(resolved, `lockfile has no node_modules/${name}`).toBeDefined();
       expect(resolved).toBe(manifest.overrides![name]);
     }
   });
