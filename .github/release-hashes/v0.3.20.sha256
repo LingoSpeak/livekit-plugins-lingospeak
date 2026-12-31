@@ -1,0 +1,10 @@
+# Inspected package files for v0.3.20, built from f8bf8f5cdf49590626f1866b30f7e91433360bbd
+# (plus the changelog entry in this change, which ships in no package).
+# Built twice, on this Mac and in a Linux container, with timestamps fixed
+# to epoch 1798588800; both builds byte-identical. The release workflow
+# rebuilds and refuses any file whose hash differs from this list.
+2dec7f5453f7dbf0ca1e0d68f457dda36341ac71715e5613792310c6b96b8951  lingospeak-livekit-plugin-lingospeak-0.3.20.tgz
+b719c708748268cfc8e6eb777cbc82896f8ab8da8f0298263d96eff792201936  livekit_plugins_lingospeak-0.3.20-py3-none-any.whl
+9dac4d8c204481c3fc821c576511bdf7bf0a9dbfe914dab62a9e2895278c4ed9  livekit_plugins_lingospeak-0.3.20.tar.gz
+978f82fc6ed1051a530c11bf7a551ee6cdcce3ad4a6ffd65624d814c345f3c30  pipecat_lingospeak-0.3.20-py3-none-any.whl
+3fd714f4a0f628afc2188584c69ae8ca892893b09d91a343c2a2f971a7686202  pipecat_lingospeak-0.3.20.tar.gz

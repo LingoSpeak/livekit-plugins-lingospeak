@@ -19,20 +19,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- A reply whose engine falls behind and hands out the same rest
-  picture on every poke no longer loops on those repeats without
-  presenting: while the reply is still speaking they now present
-  paced like any idle picture, so feeding and presentation keep
-  moving. The rest-picture drop after an interrupt is unchanged.
-- When the engine draws behind realtime for a while, pictures drawn for
-  sound that already played more than two frame slots earlier are now
-  left out instead of being shown in turn, so the mouth no longer stays
-  behind the voice for the rest of the reply after the engine recovers.
-  The sound is unchanged.
-- At a segment's start, the first sound now waits for the next speaking
-  picture for up to 250 ms instead of playing under a repeated picture
-  while a cold engine draws its first batch. Mid-segment behaviour is
-  unchanged.
 - After an interruption, the avatar's closing pictures now present in
   full before the rest picture, and the voice stops at the same point
   the pictures close: sound already queued stops at the cut instead of
@@ -63,6 +49,40 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Node: the playback-finished message is read in its snake_case form only
   (`playback_position`, `synchronized_transcript`), the form the avatar
   worker sends.
+
+## [0.3.20] - 2026-12-30
+
+### Fixed
+
+- A reply no longer freezes in the middle when the engine falls behind
+  and hands out the same rest picture again and again. Those repeats
+  were dropped without presenting anything, so the reply never
+  finished and pushing more sound blocked. While a reply is still
+  speaking they now present paced, like any other picture, and speech
+  and presentation keep moving. The rest-picture drop after an
+  interruption is unchanged.
+- After a second interruption, a rest picture that repeats a closing
+  picture already shown is no longer shown again, so the film does
+  not jump backwards and the close that follows it still presents in
+  full.
+- When the engine draws behind realtime for a while, pictures drawn for
+  sound that already played more than two frame slots earlier are now
+  left out instead of being shown in turn, so the mouth no longer stays
+  behind the voice for the rest of the reply after the engine recovers.
+  The sound is unchanged.
+- At a segment's start, the first sound now waits for the next speaking
+  picture for up to 250 ms instead of playing under a repeated picture
+  while a cold engine draws its first batch. Mid-segment behaviour is
+  unchanged.
+- The avatar helper program is now collected when a session ends,
+  including when the session ends by cancellation or the engine was
+  dropped without being closed, so no helper process is left behind.
+
+### Added
+
+- One log line per answer now records when the first sound and the
+  first picture were handed over and the time between them, so a late
+  first picture is easy to spot in the logs.
 
 ## [0.3.19] - 2026-12-30
 
