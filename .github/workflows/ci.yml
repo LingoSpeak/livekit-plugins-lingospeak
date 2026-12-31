@@ -128,7 +128,7 @@ jobs:
       - name: Type check
         run: pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
       - name: Python test suite
-        run: python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+        run: python -u -m pytest python/livekit-plugins-lingospeak/tests/ -q -o faulthandler_timeout=300 --durations=10
 
   python-macos:
     name: Python 3.13 (macos-latest)
@@ -155,7 +155,7 @@ jobs:
       - name: Type check
         run: pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
       - name: Python test suite
-        run: python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+        run: python -u -m pytest python/livekit-plugins-lingospeak/tests/ -q -o faulthandler_timeout=300 --durations=10
 
   pipecat:
     name: Pipecat Python ${{ matrix.python }}
@@ -183,7 +183,7 @@ jobs:
       - name: Type check
         run: pyright --pythonpath "$(command -v python)" -p python/pipecat-lingospeak
       - name: Pipecat test suite
-        run: python -m pytest python/pipecat-lingospeak/tests/ -q
+        run: python -u -m pytest python/pipecat-lingospeak/tests/ -q -o faulthandler_timeout=300 --durations=10
 
   node:
     name: Node ${{ matrix.node }} (${{ matrix.os }})
@@ -342,7 +342,7 @@ jobs:
       - name: Python real-server suite
         env:
           LIVEKIT_SERVER_BIN: ${{ runner.temp }}/livekit-server-bin/livekit-server
-        run: python -m pytest python/livekit-plugins-lingospeak/tests/test_real_sfu_two_agent.py -q
+        run: python -u -m pytest python/livekit-plugins-lingospeak/tests/test_real_sfu_two_agent.py -q -o faulthandler_timeout=300 --durations=10
       - name: Install the Node package
         working-directory: nodejs/livekit-plugins-lingospeak
         run: npm ci

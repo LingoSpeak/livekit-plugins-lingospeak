@@ -89,7 +89,7 @@ jobs:
         run: |
           python -m ruff check python/livekit-plugins-lingospeak
           pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
-          python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+          python -u -m pytest python/livekit-plugins-lingospeak/tests/ -q -o faulthandler_timeout=300 --durations=10
 
   newest-pipecat:
     name: Daily newest Pipecat
@@ -111,7 +111,7 @@ jobs:
         run: |
           python -m ruff check python/pipecat-lingospeak
           pyright --pythonpath "$(command -v python)" -p python/pipecat-lingospeak
-          python -m pytest python/pipecat-lingospeak/tests/ -q
+          python -u -m pytest python/pipecat-lingospeak/tests/ -q -o faulthandler_timeout=300 --durations=10
 
   newest-livekit-agents-macos:
     name: Daily newest LiveKit Agents (macOS)
@@ -132,7 +132,7 @@ jobs:
         run: |
           python -m ruff check python/livekit-plugins-lingospeak
           pyright --pythonpath "$(command -v python)" -p python/livekit-plugins-lingospeak
-          python -m pytest python/livekit-plugins-lingospeak/tests/ -q
+          python -u -m pytest python/livekit-plugins-lingospeak/tests/ -q -o faulthandler_timeout=300 --durations=10
 
   node-macos:
     name: Daily Node 22 (macOS)
