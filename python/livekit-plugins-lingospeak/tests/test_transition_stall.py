@@ -248,13 +248,23 @@ def test_leading_idle_fallbacks_do_not_stall_segment_head_capture():
     # Segment-head stall (ai111 preroll, sender-RTP gap at container
     # frame 79 in 5/5 calls): a pace slot spent on an idle-fallback frame
     # ahead of a real segment's first speech frame must still yield video.
-    # The bound is tighter than the transition bound above because the
-    # unfixed gap (121-122 ms in these two fake scenarios) sits under it.
+    # The excess bound stays tighter than the transition bound above
+    # because the unfixed gap (121-122 ms in these two fake scenarios)
+    # sits over it: pokes draw in the executor, so a blocked poke leaves
+    # the loop free and its gap shows past the loop delay. The raw bound
+    # alone failed on a stuttering hosted runner (0.187s gap, daily
+    # 2026-12-30 macOS leg), where the loop delay recorded in the same
+    # window is the same stall the consumer was delayed by. 0.09s is
+    # 2.25 pace slots at 25 fps; a fixed head gaps by about one slot.
     for engine in (SlowTransitionEngine(), SlowTransitionEngine(slow_mid=True)):
-        video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine))
+        delays = []
+        video_times, video_tags, _, marks = asyncio.run(_run_scenario(engine, delays=delays))
         first_speech = next(t for t, tag in zip(video_times, video_tags) if 10 <= tag < 200)
         gap = _max_gap(video_times, marks["push1"], first_speech)
-        assert gap < 0.09, f"segment-head yield gap {gap:.3f}s"
+        loop_delay = _max_loop_delay(delays, marks["push1"], first_speech)
+        assert gap - loop_delay < 0.09, (
+            f"segment-head yield gap {gap:.3f}s past loop delay {loop_delay:.3f}s"
+        )
 
 
 def test_midsegment_slow_poke_does_not_stall_capture():
