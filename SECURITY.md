@@ -18,7 +18,7 @@ package. Please reproduce a suspected issue against that version first.
 
 ## Accepted dependency advisories
 
-The Node package's install tree has carried two moderate advisories
+The Node package's install tree has carried four moderate advisories
 (GHSA-qxr8-q827-836c, GHSA-c6wh-w8c3-cv3g, GHSA-g3hv-75wg-m249 and
 GHSA-c859-jr93-m5j4) in a transitive dependency of an upstream package.
 That dependency is used only by the upstream package's own build-time
