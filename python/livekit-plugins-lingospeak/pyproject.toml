@@ -10,7 +10,7 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [
-    { name = "SHi-ON" },
+    { name = "LingoSpeak" },
 ]
 keywords = ["livekit", "livekit-agents", "avatar"]
 classifiers = [
